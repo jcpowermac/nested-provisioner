@@ -102,3 +102,27 @@ func TestCacheCloseIsIdempotent(t *testing.T) {
 	c.Close(context.Background())
 	c.Close(context.Background())
 }
+
+// Expiry must not break a client another reconcile is still using: it is the
+// caller's job to finish, and Close is the only place that logs out.
+func TestCacheExpiryLeavesTheOldClientUsable(t *testing.T) {
+	cfg := cfgFor(t, startVCSim(t))
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	c := NewCache(CacheOptions{TTL: time.Minute, Now: func() time.Time { return now }})
+	defer c.Close(context.Background())
+
+	old, err := c.Get(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("first Get: %v", err)
+	}
+	now = now.Add(2 * time.Minute)
+	if _, err := c.Get(context.Background(), cfg); err != nil {
+		t.Fatalf("Get after expiry: %v", err)
+	}
+
+	// The session that was evicted must still answer, because an in-flight clone
+	// on it is not the cache's to cancel.
+	if _, err := old.Finder().Datacenter(context.Background(), "DC0"); err != nil {
+		t.Fatalf("evicted client was logged out under an in-flight caller: %v", err)
+	}
+}

@@ -4,6 +4,7 @@ package vms
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -68,6 +69,9 @@ func (p *Phase) Reconcile(ctx context.Context, env *v1alpha1.NestedEnvironment, 
 		return controller.Result{}, fmt.Errorf("vms: no provisioner configured")
 	}
 	if err := p.provisioner.EnsureFolder(ctx, env, top); err != nil {
+		if errors.Is(err, ErrLeasePending) {
+			return controller.Result{RequeueAfter: retryInterval}, nil
+		}
 		return controller.Result{}, fmt.Errorf("vms: folder: %w", err)
 	}
 
@@ -88,12 +92,36 @@ func (p *Phase) Reconcile(ctx context.Context, env *v1alpha1.NestedEnvironment, 
 		})
 	}
 	if err := g.Wait(); err != nil {
-		return controller.Result{}, err
+		// Report what did converge before failing: the controller folds these in
+		// even on the error path, so a stuck host does not hide its siblings.
+		if errors.Is(err, ErrLeasePending) {
+			return controller.Result{Objects: observedObjects(results), RequeueAfter: retryInterval}, nil
+		}
+		return controller.Result{Objects: observedObjects(results)}, err
 	}
 
-	objects := make([]v1alpha1.ObservedObject, 0, len(results)+1)
+	objects := observedObjects(results)
 	hostsReady := true
+	for _, obj := range objects {
+		if obj.Address == "" || !isPoweredOn(obj) {
+			hostsReady = false
+		}
+	}
+
+	if !hostsReady {
+		return controller.Result{Objects: objects, RequeueAfter: retryInterval}, nil
+	}
+	return controller.Result{Objects: objects, Done: true}, nil
+}
+
+// observedObjects renders the hosts this pass saw. It is the phase's only output
+// channel: status belongs to the controller (design §5.4).
+func observedObjects(results []Host) []v1alpha1.ObservedObject {
+	objects := make([]v1alpha1.ObservedObject, 0, len(results))
 	for _, h := range results {
+		if h.Name == "" && h.ManagedObjectID == "" {
+			continue
+		}
 		obj := v1alpha1.ObservedObject{
 			Kind:            "VirtualMachine",
 			Name:            h.Name,
@@ -107,25 +135,9 @@ func (p *Phase) Reconcile(ctx context.Context, env *v1alpha1.NestedEnvironment, 
 			Message:            fmt.Sprintf("%s power state", h.Name),
 			LastTransitionTime: metav1.Now(),
 		}}
-		if !h.PoweredOn || h.Address == "" {
-			hostsReady = false
-		}
 		objects = append(objects, obj)
 	}
-
-	// Host readiness is a condition per host, not a phase-wide boolean: a stuck
-	// host must be identifiable from status alone.
-	for _, obj := range objects {
-		if obj.Address == "" || !isPoweredOn(obj) {
-			hostsReady = false
-		}
-	}
-	env.Status.Objects = objects
-
-	if !hostsReady {
-		return controller.Result{RequeueAfter: retryInterval}, nil
-	}
-	return controller.Result{Done: true}, nil
+	return objects
 }
 
 // isPoweredOn reads the PoweredOn condition back off the object.

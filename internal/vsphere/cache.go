@@ -4,6 +4,8 @@ import (
 	"context"
 	"sync"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 )
 
 // DefaultCacheTTL bounds how long a connection is reused before it is replaced.
@@ -37,6 +39,10 @@ type Cache struct {
 
 	mu      sync.Mutex
 	entries map[string]*cacheEntry
+	// inflight collapses concurrent connects for the same vCenter: fifteen
+	// reconciles arriving together must not open fifteen sessions and log
+	// fourteen of them out (design §14.2).
+	inflight singleflight.Group
 }
 
 // NewCache returns a cache. Close it on shutdown so sessions are logged out.
@@ -63,17 +69,25 @@ func (c *Cache) Get(ctx context.Context, cfg Config) (*Client, error) {
 			c.mu.Unlock()
 			return e.client, nil
 		}
+		// Expired. Deliberately not logged out here: another environment may be
+		// mid-clone on this client. Close() is the only place that logs out, so
+		// an expiry can never abort someone else's in-flight work.
 		delete(c.entries, key)
 		c.mu.Unlock()
-		// Expired: log out outside the lock.
-		e.client.Logout(ctx)
 	} else {
 		c.mu.Unlock()
 	}
 
-	client, err := New(ctx, cfg)
+	// Collapse the connect: one goroutine dials, the rest wait for its result.
+	v, err, _ := c.inflight.Do(key, func() (any, error) {
+		return New(ctx, cfg)
+	})
 	if err != nil {
 		return nil, err
+	}
+	client, ok := v.(*Client)
+	if !ok {
+		return nil, context.Canceled
 	}
 
 	c.mu.Lock()

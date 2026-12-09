@@ -2,6 +2,7 @@ package vms
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/vmware/govmomi/find"
 	"github.com/vmware/govmomi/object"
 	"github.com/vmware/govmomi/vim25/mo"
 
@@ -32,6 +34,10 @@ var LeaseGVK = schema.GroupVersionKind{
 
 // defaultDiskGiB is the Ansible's DISKGB default for the nested data disk.
 const defaultDiskGiB = 1024
+
+// ErrLeasePending means the Lease exists but has not been fulfilled yet. It is
+// transient: the phase requeues instead of failing the job.
+var ErrLeasePending = errors.New("vms: lease is not fulfilled yet")
 
 // VSphereProvisioner is the real Provisioner: it resolves the lease and the
 // credential Secret, then drives ensure/ and vm/ over a cached connection.
@@ -69,7 +75,7 @@ func (p *VSphereProvisioner) EnsureFolder(ctx context.Context, env *v1alpha1.Nes
 // blocks: a host that is powered on but has no address yet is reported with an
 // empty address, and the phase requeues.
 func (p *VSphereProvisioner) EnsureHost(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology, host string) (Host, error) {
-	c, err := p.connect(ctx, env)
+	c, cfg, err := p.connectWithConfig(ctx, env)
 	if err != nil {
 		return Host{}, err
 	}
@@ -82,11 +88,18 @@ func (p *VSphereProvisioner) EnsureHost(ctx context.Context, env *v1alpha1.Neste
 	cluster := clusterForHost(top, host)
 	datacenter := firstDatacenter(top)
 
+	datastore, err := p.datastore(ctx, env)
+	if err != nil {
+		return Host{}, err
+	}
+
 	spec := vm.CloneSpec{
 		Name:           host,
-		TemplatePath:   TemplateName(env.Spec.Media.ESXi.OVFURL),
+		TemplatePath:   TemplateName(env.Spec.Media.ESXi.OVFURL, cluster),
 		Datacenter:     datacenter,
 		Cluster:        cluster,
+		Datastore:      datastore,
+		Owner:          env.Name,
 		Folder:         p.Folder,
 		CPUs:           sizing.CPUs,
 		CoresPerSocket: sizing.CPUs,
@@ -97,22 +110,15 @@ func (p *VSphereProvisioner) EnsureHost(ctx context.Context, env *v1alpha1.Neste
 		DiskBytes:      sizing.DiskGiB * 1024 * 1024 * 1024,
 	}
 
-	cloned, created, err := vm.CloneFromTemplate(ctx, c.Finder(), spec)
+	cloned, _, err := vm.CloneFromTemplate(ctx, c.Finder(), spec)
 	if err != nil {
-		return Host{}, err
+		return Host{}, p.maybeAuth(ctx, cfg, err)
 	}
-	_ = created
 
-	// Unit 2 does not exist on the template, so the clone cannot size it; grow it
-	// here and treat a missing unit as already-correct.
-	if disks, err := vm.Disks(ctx, cloned); err == nil {
-		for _, d := range disks {
-			if d.UnitNumber == 2 && d.CapacityBytes < spec.DiskBytes {
-				if err := vm.ResizeDisk(ctx, cloned, 2, spec.DiskBytes); err != nil {
-					return Host{}, err
-				}
-			}
-		}
+	// Unit 2 does not exist on the template, so it is added here rather than
+	// silently skipped: a nested ESXi with no data disk is useless.
+	if err := vm.EnsureDisk(ctx, cloned, 2, spec.DiskBytes); err != nil {
+		return Host{}, p.maybeAuth(ctx, cfg, err)
 	}
 
 	state, err := vm.State(ctx, cloned)
@@ -145,7 +151,19 @@ func (p *VSphereProvisioner) DeleteHost(ctx context.Context, env *v1alpha1.Neste
 	}
 	existing, err := c.Finder().VirtualMachine(ctx, name)
 	if err != nil {
-		return nil // gone is the goal
+		if vmIsNotFound(err) {
+			return nil // gone is the goal
+		}
+		// A transient vCenter failure must not be mistaken for "gone": releasing
+		// the finalizer on that would orphan the VM while holding the lease.
+		return fmt.Errorf("vms: look up %q: %w", name, err)
+	}
+	owner, err := vm.OwnerOf(ctx, existing)
+	if err != nil {
+		return err
+	}
+	if owner != "" && owner != env.Name {
+		return fmt.Errorf("vms: refusing to delete %q: owned by %q, not %q", name, owner, env.Name)
 	}
 	task, err := existing.Destroy(ctx)
 	if err != nil {
@@ -226,10 +244,30 @@ func (p *VSphereProvisioner) endpoint(ctx context.Context, env *v1alpha1.NestedE
 			}
 		}
 	}
-	if server == "" {
-		return "", fmt.Errorf("vms: lease %q has no server", env.Spec.Lease.Name)
+	if server == "" || server == "pending" {
+		return "", fmt.Errorf("%w: lease %q has server %q", ErrLeasePending, env.Spec.Lease.Name, server)
 	}
 	return server, nil
+}
+
+// datastore is the lease's datastore, which the Ansible pins on the clone
+// (esxinested.yml:44 sets datastore: {{ vc_datastore }}).
+func (p *VSphereProvisioner) datastore(ctx context.Context, env *v1alpha1.NestedEnvironment) (string, error) {
+	lease, err := p.lease(ctx, env)
+	if err != nil {
+		return "", err
+	}
+	ds, _, _ := unstructured.NestedString(lease.Object, "status", "topology", "datastore")
+	if ds == "" {
+		pools, _, _ := unstructured.NestedSlice(lease.Object, "status", "poolInfo")
+		if len(pools) > 0 {
+			if m, ok := pools[0].(map[string]any); ok {
+				ds, _, _ = unstructured.NestedString(m, "topology", "datastore")
+			}
+		}
+	}
+	// Empty is allowed: the clone then lands on the template's datastore.
+	return path.Base(strings.TrimSuffix(ds, "/")), nil
 }
 
 // credentials reads the Secret the spec names: keys username and password, the
@@ -252,18 +290,54 @@ func (p *VSphereProvisioner) credentials(ctx context.Context, env *v1alpha1.Nest
 
 // connect returns a cached client for this environment's vCenter.
 func (p *VSphereProvisioner) connect(ctx context.Context, env *v1alpha1.NestedEnvironment) (*vsphere.Client, error) {
+	c, _, err := p.connectWithConfig(ctx, env)
+	return c, err
+}
+
+// connectWithConfig also returns the config, so a caller can invalidate the
+// cached connection when a call fails for an authentication reason.
+func (p *VSphereProvisioner) connectWithConfig(ctx context.Context, env *v1alpha1.NestedEnvironment) (*vsphere.Client, vsphere.Config, error) {
 	if p.Cache == nil {
-		return nil, fmt.Errorf("vms: no vCenter cache configured")
+		return nil, vsphere.Config{}, fmt.Errorf("vms: no vCenter cache configured")
 	}
 	server, err := p.endpoint(ctx, env)
 	if err != nil {
-		return nil, err
+		return nil, vsphere.Config{}, err
 	}
 	user, password, err := p.credentials(ctx, env)
 	if err != nil {
-		return nil, err
+		return nil, vsphere.Config{}, err
 	}
-	return p.Cache.Get(ctx, vsphere.Config{URL: server, Username: user, Password: password, Insecure: true})
+	cfg := configFor(server, user, password)
+	c, err := p.Cache.Get(ctx, cfg)
+	if err != nil {
+		return nil, cfg, p.maybeAuth(ctx, cfg, err)
+	}
+	return c, cfg, nil
+}
+
+func configFor(server, user, password string) vsphere.Config {
+	return vsphere.Config{URL: server, Username: user, Password: password, Insecure: true}
+}
+
+// maybeAuth drops a cached connection when the failure looks like an
+// authentication problem, so a rotated credential is retried on the next
+// reconcile instead of being served until the TTL expires (design §14.8).
+func (p *VSphereProvisioner) maybeAuth(_ context.Context, cfg vsphere.Config, err error) error {
+	if err == nil || p.Cache == nil {
+		return err
+	}
+	if isAuthError(err) {
+		p.Cache.Invalidate(cfg)
+	}
+	return err
+}
+
+func isAuthError(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "NotAuthenticated") ||
+		strings.Contains(msg, "InvalidLogin") ||
+		strings.Contains(msg, "incorrect user name or password")
 }
 
 func firstDatacenter(top *platform.Topology) string {
@@ -303,13 +377,28 @@ func guestAddress(ctx context.Context, vmObj *object.VirtualMachine) (string, er
 	return props.Guest.IpAddress, nil
 }
 
-// TemplateName is the inventory name of the template the OVF was imported as: the
-// OVF's base name without its extension. The import itself is M2 work; M1
-// requires the template to exist, which is what the Ansible's content-library
-// sync produced.
-func TemplateName(ovfURL string) string {
+// TemplateName is the inventory name of the template to clone, matching what the
+// Ansible produced: "<ova basename>-<cluster basename>" (esxinested.yml:37
+// clones `{{ esxiova }}-{{ vc_cluster|split('/')|last }}`). The import itself is
+// M2 work; M1 requires the template to exist.
+func TemplateName(ovfURL, cluster string) string {
 	base := path.Base(strings.TrimSuffix(ovfURL, "/"))
 	base = strings.TrimSuffix(base, ".ova")
 	base = strings.TrimSuffix(base, ".ovf")
+	// path.Base("") is ".", so an empty cluster is handled before that call.
+	trimmed := strings.TrimSuffix(strings.TrimSpace(cluster), "/")
+	if trimmed != "" {
+		if name := path.Base(trimmed); name != "." && name != "/" {
+			return base + "-" + name
+		}
+	}
 	return base
+}
+
+// vmIsNotFound reports a finder not-found, which is the only lookup failure that
+// means "the object is gone".
+func vmIsNotFound(err error) bool {
+	var notFound *find.NotFoundError
+	var defNotFound *find.DefaultNotFoundError
+	return errors.As(err, &notFound) || errors.As(err, &defNotFound)
 }

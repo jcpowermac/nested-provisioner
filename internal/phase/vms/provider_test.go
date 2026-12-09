@@ -2,8 +2,10 @@ package vms
 
 import (
 	"context"
+	"errors"
 	"testing"
 
+	"github.com/vmware/govmomi/find"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -52,17 +54,47 @@ func providerWith(t *testing.T, objs ...runtime.Object) (*VSphereProvisioner, *v
 	return NewVSphereProvisioner(c, nil), e, top
 }
 
+// The Ansible clones "<ova basename>-<cluster basename>" (esxinested.yml:37), so
+// the template name must include the cluster or the clone finds nothing.
 func TestTemplateName(t *testing.T) {
-	cases := map[string]string{
-		"http://ova-host/Nested_ESXi7.0u3q_Appliance_Template_v1.ova":     "Nested_ESXi7.0u3q_Appliance_Template_v1",
-		"http://ova-host/VMware-vCenter-Server-Appliance-8.0.2_OVF10.ova": "VMware-vCenter-Server-Appliance-8.0.2_OVF10",
-		"http://ova-host/template.ovf":                                    "template",
-		"http://ova-host/dir/":                                            "dir",
+	cases := []struct {
+		ovf, cluster, want string
+	}{
+		{"http://ova-host/Nested_ESXi7.0u3q_Appliance_Template_v1.ova", "cicluster-nested-0", "Nested_ESXi7.0u3q_Appliance_Template_v1-cicluster-nested-0"},
+		{"http://ova-host/template.ovf", "DC0_C0", "template-DC0_C0"},
+		{"http://ova-host/template.ova", "/cidatacenter-nested-0/host/cicluster-nested-3", "template-cicluster-nested-3"},
+		{"http://ova-host/template.ova", "", "template"},
 	}
-	for in, want := range cases {
-		if got := TemplateName(in); got != want {
-			t.Errorf("TemplateName(%q) = %q, want %q", in, got, want)
+	for _, tc := range cases {
+		if got := TemplateName(tc.ovf, tc.cluster); got != tc.want {
+			t.Errorf("TemplateName(%q,%q) = %q, want %q", tc.ovf, tc.cluster, got, tc.want)
 		}
+	}
+}
+
+// An unfulfilled lease is transient, not a failure: the step would otherwise
+// fail a job whose lease simply had not been allocated yet.
+func TestEndpointReportsAPendingLeaseAsTransient(t *testing.T) {
+	p, e, _ := providerWith(t, leaseObject(1, 1, "pending"))
+	_, err := p.endpoint(context.Background(), e)
+	if !errors.Is(err, ErrLeasePending) {
+		t.Fatalf("endpoint error = %v, want ErrLeasePending", err)
+	}
+}
+
+// A datastore pinned by the lease is used for the clone, as the Ansible does.
+func TestDatastoreComesFromTheLease(t *testing.T) {
+	lease := leaseObject(1, 1, "https://vc/sdk")
+	if err := unstructured.SetNestedField(lease.Object, "/DC0/datastore/dsnested", "status", "topology", "datastore"); err != nil {
+		t.Fatalf("set datastore: %v", err)
+	}
+	p, e, _ := providerWith(t, lease)
+	ds, err := p.datastore(context.Background(), e)
+	if err != nil {
+		t.Fatalf("datastore: %v", err)
+	}
+	if ds != "dsnested" {
+		t.Errorf("datastore = %q, want dsnested", ds)
 	}
 }
 
@@ -158,5 +190,16 @@ func TestEnsureHostNeedsAConnection(t *testing.T) {
 	// panic, and the controller turns it into Degraded.
 	if _, err := p.EnsureHost(context.Background(), e, top, top.Hosts[0]); err == nil {
 		t.Fatal("EnsureHost succeeded without a vCenter cache")
+	}
+}
+
+// Only a finder not-found means "gone". A transient vCenter failure must not be
+// mistaken for it, or teardown releases the finalizer while the VM still exists.
+func TestVMIsNotFoundDistinguishesFailures(t *testing.T) {
+	if vmIsNotFound(errors.New("connection refused")) {
+		t.Error("a transport failure was treated as a missing VM")
+	}
+	if !vmIsNotFound(&find.NotFoundError{}) {
+		t.Error("a finder not-found was not recognised")
 	}
 }

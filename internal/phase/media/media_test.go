@@ -136,3 +136,19 @@ func TestDeleteIsANoOp(t *testing.T) {
 		t.Fatalf("Delete: %v", err)
 	}
 }
+
+// An implementation that only probed the ESXi OVF would pass every other test
+// here, so this one names the vCenter OVF.
+func TestReconcileReportsAMissingVCenterOVF(t *testing.T) {
+	srv := ovfServer(t, map[string]int{"/esxi.ova": 200})
+	p := New(srv.Client())
+	e := env(srv.URL+"/esxi.ova", srv.URL+"/vcsa.ova")
+
+	_, err := p.Reconcile(context.Background(), e, &platform.Topology{Environment: e.Name})
+	if err == nil {
+		t.Fatal("Reconcile accepted a missing vCenter OVF")
+	}
+	if !strings.Contains(err.Error(), "media.vcenter.ovfURL") {
+		t.Errorf("error %q does not name the vCenter OVF", err)
+	}
+}

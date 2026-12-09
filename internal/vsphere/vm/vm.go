@@ -11,6 +11,7 @@ import (
 
 	"github.com/vmware/govmomi/find"
 	"github.com/vmware/govmomi/object"
+	"github.com/vmware/govmomi/vim25/mo"
 	vimtypes "github.com/vmware/govmomi/vim25/types"
 )
 
@@ -42,10 +43,18 @@ type CloneSpec struct {
 	// Networks are the portgroups for the vmxnet3 adapters.
 	Networks []string
 	// DiskUnit and DiskBytes size one disk, thinly. The Ansible resizes unit 2
-	// to DISKGB; zero DiskBytes leaves disks alone.
+	// to DISKGB; zero DiskBytes leaves disks alone. If the unit does not exist on
+	// the template it is added, because a nested ESXi without its data disk is
+	// useless (esxinested.yml:79-92 adds unit 2 on controller 0).
 	DiskUnit  int32
 	DiskBytes int64
+	// Owner is written to the VM's annotation so teardown can prove it owns the
+	// object before destroying it (design §5.3, §13.6).
+	Owner string
 }
+
+// OwnerAnnotation carries the owning environment's name on every VM we create.
+const OwnerAnnotation = "nested.openshift.io/owner"
 
 // DiskInfo is one disk of a VM.
 type DiskInfo struct {
@@ -65,6 +74,16 @@ func CloneFromTemplate(ctx context.Context, f *find.Finder, spec CloneSpec) (*ob
 	}
 
 	if existing, err := f.VirtualMachine(ctx, spec.Name); err == nil {
+		// An existing VM is only ours if it carries our owner annotation.
+		// Anything else is a collision, not an adoption: two environments must
+		// never share a VM name (design §5.3).
+		owner, err := ownerOf(ctx, existing)
+		if err != nil {
+			return nil, false, err
+		}
+		if spec.Owner != "" && owner != spec.Owner {
+			return nil, false, fmt.Errorf("vm: %q exists and is owned by %q, not %q", spec.Name, owner, spec.Owner)
+		}
 		return existing, false, nil
 	} else if !isNotFound(err) {
 		return nil, false, fmt.Errorf("vm: look up %q: %w", spec.Name, err)
@@ -87,6 +106,17 @@ func CloneFromTemplate(ctx context.Context, f *find.Finder, spec CloneSpec) (*ob
 
 	task, err := template.Clone(ctx, folder, spec.Name, cloneSpec)
 	if err != nil {
+		// Two reconciles can race on the same name (a retried job). The loser
+		// re-reads and adopts, which is the same rule as the check above.
+		if existing, lookupErr := f.VirtualMachine(ctx, spec.Name); lookupErr == nil {
+			owner, ownerErr := ownerOf(ctx, existing)
+			if ownerErr != nil {
+				return nil, false, ownerErr
+			}
+			if spec.Owner == "" || owner == spec.Owner {
+				return existing, false, nil
+			}
+		}
 		return nil, false, fmt.Errorf("vm: clone %q: %w", spec.Name, err)
 	}
 	if err := task.Wait(ctx); err != nil {
@@ -96,6 +126,20 @@ func CloneFromTemplate(ctx context.Context, f *find.Finder, spec CloneSpec) (*ob
 	created, err := f.VirtualMachine(ctx, spec.Name)
 	if err != nil {
 		return nil, false, fmt.Errorf("vm: find %q after clone: %w", spec.Name, err)
+	}
+
+	// The clone does not reliably carry the annotation (vcsim drops it, and an
+	// older vCenter can too), and teardown depends on it, so set it explicitly.
+	if spec.Owner != "" {
+		task, err := created.Reconfigure(ctx, vimtypes.VirtualMachineConfigSpec{
+			Annotation: OwnerAnnotation + "=" + spec.Owner,
+		})
+		if err != nil {
+			return nil, false, fmt.Errorf("vm: set owner annotation on %q: %w", spec.Name, err)
+		}
+		if err := task.Wait(ctx); err != nil {
+			return nil, false, fmt.Errorf("vm: wait for owner annotation on %q: %w", spec.Name, err)
+		}
 	}
 	return created, true, nil
 }
@@ -128,10 +172,12 @@ func buildCloneSpec(ctx context.Context, f *find.Finder, spec CloneSpec) (vimtyp
 	}
 	location.Folder = folderRef
 
-	if pool, err := resourcePool(ctx, f, spec); err == nil {
-		ref := pool.Reference()
-		location.Pool = &ref
+	pool, err := resourcePool(ctx, f, spec)
+	if err != nil {
+		return vimtypes.VirtualMachineCloneSpec{}, err
 	}
+	poolRef := pool.Reference()
+	location.Pool = &poolRef
 	if ds := strings.TrimSpace(spec.Datastore); ds != "" {
 		datastore, err := f.Datastore(ctx, ds)
 		if err != nil {
@@ -142,6 +188,14 @@ func buildCloneSpec(ctx context.Context, f *find.Finder, spec CloneSpec) (vimtyp
 	}
 
 	config := configSpec(spec)
+	if spec.Owner != "" {
+		config.Annotation = OwnerAnnotation + "=" + spec.Owner
+	}
+	if nics, err := nicChanges(ctx, f, spec); err != nil {
+		return vimtypes.VirtualMachineCloneSpec{}, err
+	} else {
+		config.DeviceChange = append(config.DeviceChange, nics...)
+	}
 	if spec.DiskBytes > 0 {
 		deviceChange, err := diskResizeChange(ctx, f, spec)
 		if err != nil {
@@ -210,6 +264,138 @@ func diskResizeChange(ctx context.Context, f *find.Finder, spec CloneSpec) (*vim
 		}, nil
 	}
 	return nil, nil
+}
+
+// ownerOf reads the owner annotation off a VM.
+func ownerOf(ctx context.Context, vmObj *object.VirtualMachine) (string, error) {
+	var props mo.VirtualMachine
+	if err := vmObj.Properties(ctx, vmObj.Reference(), []string{"config.annotation"}, &props); err != nil {
+		return "", fmt.Errorf("vm: read annotation of %q: %w", vmObj.Name(), err)
+	}
+	if props.Config == nil {
+		return "", nil
+	}
+	for _, line := range strings.Split(props.Config.Annotation, "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), OwnerAnnotation+"="); ok {
+			return strings.TrimSpace(v), nil
+		}
+	}
+	return "", nil
+}
+
+// OwnerOf exposes the owner annotation for teardown decisions.
+func OwnerOf(ctx context.Context, vmObj *object.VirtualMachine) (string, error) {
+	return ownerOf(ctx, vmObj)
+}
+
+// nicChanges attaches one connected vmxnet3 per network, which is what the
+// Ansible does after cloning because vmware_guest cannot enable them
+// (esxinested.yml:56-77).
+func nicChanges(ctx context.Context, f *find.Finder, spec CloneSpec) ([]vimtypes.BaseVirtualDeviceConfigSpec, error) {
+	if len(spec.Networks) == 0 {
+		return nil, nil
+	}
+	var out []vimtypes.BaseVirtualDeviceConfigSpec
+	for i, network := range spec.Networks {
+		if strings.TrimSpace(network) == "" {
+			continue
+		}
+		ref, err := f.Network(ctx, network)
+		if err != nil {
+			return nil, fmt.Errorf("vm: network %q: %w", network, err)
+		}
+		backing, err := ref.EthernetCardBackingInfo(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("vm: backing for network %q: %w", network, err)
+		}
+		card := &vimtypes.VirtualVmxnet3{}
+		card.Key = int32(-100 - i) // negative keys allocate new devices
+		card.DeviceInfo = &vimtypes.Description{Label: fmt.Sprintf("Network adapter %d", i+1)}
+		card.Backing = backing
+		connected := true
+		card.Connectable = &vimtypes.VirtualDeviceConnectInfo{Connected: connected, StartConnected: connected}
+		out = append(out, &vimtypes.VirtualDeviceConfigSpec{
+			Operation: vimtypes.VirtualDeviceConfigSpecOperationAdd,
+			Device:    card,
+		})
+	}
+	return out, nil
+}
+
+// EnsureDisk converges the disk at unit: it resizes an existing disk, and adds
+// one on a paravirtual controller when the template has none there. Silently
+// skipping a missing data disk would leave a nested ESXi with no storage.
+func EnsureDisk(ctx context.Context, vmObj *object.VirtualMachine, unit int32, sizeBytes int64) error {
+	if sizeBytes <= 0 {
+		return nil
+	}
+	devices, err := vmObj.Device(ctx)
+	if err != nil {
+		return fmt.Errorf("vm: devices of %q: %w", vmObj.Name(), err)
+	}
+	if err := ResizeDisk(ctx, vmObj, unit, sizeBytes); err == nil {
+		return nil
+	}
+
+	// The disk goes on the VM's own datastore, read from its property rather than
+	// guessed, so it lands beside the VM.
+	var props mo.VirtualMachine
+	if err := vmObj.Properties(ctx, vmObj.Reference(), []string{"datastore"}, &props); err != nil {
+		return fmt.Errorf("vm: datastore of %q: %w", vmObj.Name(), err)
+	}
+	if len(props.Datastore) == 0 {
+		return fmt.Errorf("vm: %q has no datastore to put disk %d on", vmObj.Name(), unit)
+	}
+	datastoreRef := props.Datastore[0]
+
+	controller := devices.PickController((*vimtypes.VirtualSCSIController)(nil))
+	var disk *vimtypes.VirtualDisk
+	if controller != nil {
+		disk = devices.CreateDisk(controller, datastoreRef, "")
+	} else {
+		// No paravirtual controller on the template: add the controller and the
+		// disk that hangs off it.
+		scsi := &vimtypes.ParaVirtualSCSIController{
+			VirtualSCSIController: vimtypes.VirtualSCSIController{
+				VirtualController: vimtypes.VirtualController{
+					VirtualDevice: vimtypes.VirtualDevice{
+						Key:           int32(-200),
+						DeviceInfo:    &vimtypes.Description{Label: "SCSI controller 0"},
+						ControllerKey: 100,
+					},
+					BusNumber: 0,
+				},
+			},
+		}
+		addController := &vimtypes.VirtualDeviceConfigSpec{
+			Operation: vimtypes.VirtualDeviceConfigSpecOperationAdd,
+			Device:    scsi,
+		}
+		if err := vmObj.EditDevice(ctx, addController.Device); err != nil {
+			return fmt.Errorf("vm: add scsi controller to %q: %w", vmObj.Name(), err)
+		}
+		devices, err = vmObj.Device(ctx)
+		if err != nil {
+			return fmt.Errorf("vm: devices of %q: %w", vmObj.Name(), err)
+		}
+		controller = devices.PickController((*vimtypes.VirtualSCSIController)(nil))
+		if controller == nil {
+			return fmt.Errorf("vm: no scsi controller on %q after adding one", vmObj.Name())
+		}
+		disk = devices.CreateDisk(controller, datastoreRef, "")
+	}
+	unitNumber := unit
+	disk.UnitNumber = &unitNumber
+	disk.CapacityInBytes = sizeBytes
+	disk.CapacityInKB = sizeBytes / 1024
+	if backing, ok := disk.Backing.(*vimtypes.VirtualDiskFlatVer2BackingInfo); ok {
+		backing.ThinProvisioned = vimtypes.NewBool(true)
+		disk.Backing = backing
+	}
+	if err := vmObj.EditDevice(ctx, disk); err != nil {
+		return fmt.Errorf("vm: add disk %d to %q: %w", unit, vmObj.Name(), err)
+	}
+	return nil
 }
 
 // Disks returns a VM's disks.

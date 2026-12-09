@@ -30,7 +30,7 @@ func env() (*v1alpha1.NestedEnvironment, *platform.Topology) {
 			HostsPerFailureDomain: i32(2),
 			FailureDomains: []v1alpha1.FailureDomain{
 				{Name: "zone-1", Datacenter: "cidatacenter-nested-0", Cluster: "cicluster-nested-0", Networks: []string{"VM Network"}},
-				{Name: "zone-2", Datacenter: "cidatacenter-nested-0", Cluster: "cicluster-nested-0", Networks: []string{"VM Network"}},
+				{Name: "zone-2", Datacenter: "cidatacenter-nested-0", Cluster: "cicluster-nested-3", Networks: []string{"VM Network"}},
 			},
 		},
 	}
@@ -124,10 +124,15 @@ func TestReconcileIsNotDoneWhileHostsArePoweringOn(t *testing.T) {
 	if len(f.hostCalls) != 4 {
 		t.Errorf("EnsureHost called %d times, want 4 (2 per failure domain)", len(f.hostCalls))
 	}
-	// Hosts are reported even while they are still coming up: that is the
-	// explanation CI sees.
-	if len(e.Status.Objects) != 4 {
-		t.Fatalf("status.objects = %d, want 4", len(e.Status.Objects))
+	// Hosts are reported even while they are still coming up, through Result so
+	// the controller can fold them into status.
+	if len(res.Objects) != 4 {
+		t.Fatalf("Result.Objects = %d, want 4", len(res.Objects))
+	}
+	// The phase must not write status itself: the controller merges Results and
+	// would prune anything the phase wrote directly.
+	if len(e.Status.Objects) != 0 {
+		t.Fatalf("phase wrote %d objects into status directly", len(e.Status.Objects))
 	}
 }
 
@@ -143,8 +148,15 @@ func TestReconcileDoneWhenEveryHostIsReady(t *testing.T) {
 	if !res.Done {
 		t.Fatal("Done = false with every host powered on and addressed")
 	}
-	if len(e.Status.Objects) != 4 {
-		t.Fatalf("status.objects = %d, want 4", len(e.Status.Objects))
+	if len(res.Objects) != 4 {
+		t.Fatalf("Result.Objects = %d, want 4", len(res.Objects))
+	}
+	// Object order follows the topology, which is what makes a stuck host
+	// identifiable from status.
+	for i, obj := range res.Objects {
+		if obj.Name != top.Hosts[i] {
+			t.Errorf("Result.Objects[%d] = %q, want %q", i, obj.Name, top.Hosts[i])
+		}
 	}
 	if e.Status.VCenter != nil {
 		t.Error("the vms phase set status.vcenter; that belongs to the vcenter phase (M2)")

@@ -67,6 +67,7 @@ func specFor(template string) CloneSpec {
 		MemoryMiB:      8192,
 		NestedHV:       true,
 		Networks:       []string{"DC0_DVPG0"},
+		Owner:          "ci-op-abc-12345",
 		DiskUnit:       0,
 		DiskBytes:      1024 * 1024 * 1024 * 1024, // 1 TiB, the unit-2 data disk
 	}
@@ -110,14 +111,20 @@ func TestCloneFromTemplateCreates(t *testing.T) {
 		t.Errorf("memoryMB = %d, want %d", props.Config.Hardware.MemoryMB, spec.MemoryMiB)
 	}
 	// Nested virtualisation is what makes an ESXi guest possible at all.
-	foundVVTD := false
+	extra := map[string]string{}
 	for _, kv := range props.Config.ExtraConfig {
-		if opt, ok := kv.(*vimtypes.OptionValue); ok && opt.Key == "vvtd.enabled" {
-			foundVVTD = true
+		if opt, ok := kv.(*vimtypes.OptionValue); ok {
+			extra[opt.Key] = fmt.Sprint(opt.Value)
 		}
 	}
-	if !foundVVTD {
-		t.Error("cloned VM is missing the vvtd.enabled extraConfig")
+	// The value matters, not just the key: "FALSE" would pass a presence check
+	// and produce a VM that cannot host ESXi.
+	if extra["vvtd.enabled"] != "TRUE" || extra["vhv.enable"] != "TRUE" {
+		t.Errorf("nested virtualisation extraConfig = %v, want TRUE for vvtd.enabled and vhv.enable", extra)
+	}
+	// The owner annotation is what lets teardown prove it may delete this VM.
+	if !strings.Contains(props.Config.Annotation, OwnerAnnotation+"="+spec.Owner) {
+		t.Errorf("annotation = %q, want it to carry %s=%s", props.Config.Annotation, OwnerAnnotation, spec.Owner)
 	}
 }
 

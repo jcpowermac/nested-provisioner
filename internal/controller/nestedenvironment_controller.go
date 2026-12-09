@@ -94,6 +94,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		res, err := phase.Reconcile(ctx, &env, top)
 		if err != nil {
 			log.Error(err, "phase failed", "phase", phase.Name())
+			// Keep what the phase did observe: a failed phase that already
+			// created hosts must still report them, or status stops explaining
+			// what exists (and teardown loses its fallback list).
+			env.Status.Objects = mergeObjects(env.Status.Objects, res.Objects, false)
 			return r.degrade(ctx, &env, statusBase, ReasonPhaseFailed,
 				fmt.Sprintf("%s: %v", phase.Name(), err), true)
 		}
