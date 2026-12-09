@@ -1,0 +1,4 @@
+## Append samples of your project ##
+resources:
+- nested_v1alpha1_nestedenvironment.yaml
+# +kubebuilder:scaffold:manifestskustomizesamples

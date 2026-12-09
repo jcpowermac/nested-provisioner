@@ -1,0 +1,9 @@
+apiVersion: nested.openshift.io/v1alpha1
+kind: NestedEnvironment
+metadata:
+  labels:
+    app.kubernetes.io/name: np-scaffold
+    app.kubernetes.io/managed-by: kustomize
+  name: nestedenvironment-sample
+spec:
+  # TODO(user): Add fields here

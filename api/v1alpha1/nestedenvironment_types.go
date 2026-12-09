@@ -1,0 +1,279 @@
+/*
+Copyright 2024.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package v1alpha1
+
+import (
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// Condition types. Ready is only true when the environment the installer
+// needs exists; Progressing is true while any phase is still converging;
+// Degraded is true when a phase has failed and the reason names why.
+const (
+	ConditionReady       = "Ready"
+	ConditionProgressing = "Progressing"
+	ConditionDegraded    = "Degraded"
+)
+
+// Condition reasons. These are the vocabulary CI triages from, so they are
+// intentionally narrow: a reason says which wait or which class of failure,
+// never which object instance (that is status.objects).
+const (
+	ReasonProvisioned          = "Provisioned"
+	ReasonProvisioning         = "Provisioning"
+	ReasonWaitingForGuestIP    = "WaitingForGuestIP"
+	ReasonWaitingForVCenterAPI = "WaitingForVCenterAPI"
+	ReasonAuthFailed           = "AuthFailed"
+	ReasonLeaseInvalid         = "LeaseInvalid"
+	ReasonTimeout              = "Timeout"
+	ReasonDeletingBlocked      = "DeletingBlocked"
+)
+
+// NestedEnvironmentSpec is the desired state of one nested environment.
+//
+// The spec is immutable: an environment is replaced, never resized.
+// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec is immutable; delete and recreate the NestedEnvironment"
+type NestedEnvironmentSpec struct {
+	// lease names the vsphere-capacity-manager Lease this environment is
+	// scoped to. The controller reads the Lease and refuses to touch anything
+	// outside it; it does not trust this spec for scope.
+	// +required
+	Lease LeaseReference `json:"lease"`
+
+	// credentialsSecret is a Secret in this object's namespace holding the
+	// vCenter credentials under the keys `username` and `password`, the same
+	// contract cloud-provider-vSphere uses.
+	// +required
+	CredentialsSecret corev1.LocalObjectReference `json:"credentialsSecret"`
+
+	// media selects the vSphere builds to deploy. The version -> URL mapping is
+	// the release step's business; the spec records what actually runs.
+	// +required
+	Media MediaSpec `json:"media"`
+
+	// hostsPerFailureDomain is how many ESXi hosts to deploy in each failure
+	// domain. When omitted, one host per failure domain is deployed.
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:default=1
+	HostsPerFailureDomain *int32 `json:"hostsPerFailureDomain,omitempty"`
+
+	// datastoreSharing selects whether failure domains share one datastore
+	// ("Shared") or each gets its own ("Dedicated").
+	// +optional
+	// +kubebuilder:validation:Enum:="Shared";"Dedicated"
+	// +kubebuilder:default:="Shared"
+	DatastoreSharing string `json:"datastoreSharing,omitempty"`
+
+	// timeoutSeconds bounds the whole environment, from first reconcile to
+	// Ready. CI steps must wait longer than this (they read it from here).
+	// +optional
+	// +kubebuilder:validation:Minimum=60
+	// +kubebuilder:default=5400
+	TimeoutSeconds *int32 `json:"timeoutSeconds,omitempty"`
+
+	// failureDomains describes each nested failure domain. One nested
+	// datacenter and cluster are created per entry.
+	// +required
+	// +kubebuilder:validation:MinItems=1
+	// +listType=map
+	// +listMapKey=name
+	FailureDomains []FailureDomain `json:"failureDomains"`
+}
+
+// MediaSpec is the set of OVFs to deploy.
+type MediaSpec struct {
+	// esxi is the ESXi OVF deployed for every nested host.
+	// +required
+	ESXi OVFSource `json:"esxi"`
+
+	// vcenter is the vCenter OVF deployed as the nested vCenter.
+	// +required
+	VCenter OVFSource `json:"vcenter"`
+}
+
+// OVFSource locates one OVF/OVA.
+type OVFSource struct {
+	// ovfURL is where the controller imports the OVF from, over HTTP(S) or as a
+	// content library item path.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	OVFURL string `json:"ovfURL"`
+
+	// version records which vSphere build this OVF is. It is optional, used for
+	// the ESXi<=vCenter check and for humans reading the object later.
+	// +optional
+	Version string `json:"version,omitempty"`
+}
+
+// FailureDomain is one nested failure domain.
+type FailureDomain struct {
+	// name is the failure domain name, used verbatim for the nested
+	// datacenter, cluster, resource pool and zone labels.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+
+	// networks are the portgroups the nested hosts attach to, in order.
+	// +required
+	// +kubebuilder:validation:MinItems=1
+	// +listType=set
+	Networks []string `json:"networks"`
+}
+
+// LeaseReference refers to a vspherecapacitymanager.splat.io/v1 Lease.
+type LeaseReference struct {
+	// name is the Lease's name.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+
+	// namespace is the Lease's namespace. When omitted, the Lease is assumed
+	// to be in this object's namespace.
+	// +optional
+	Namespace string `json:"namespace,omitempty"`
+}
+
+// NestedEnvironmentStatus is the observed state of one nested environment.
+type NestedEnvironmentStatus struct {
+	// observedGeneration is the spec generation this status describes.
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// lastSyncTime is when the controller last successfully talked to vSphere.
+	// CI uses it to reject a stale Ready.
+	// +optional
+	LastSyncTime *metav1.Time `json:"lastSyncTime,omitempty"`
+
+	// conditions summarise the environment. Ready, Progressing and Degraded
+	// are the only types.
+	// +optional
+	// +listType=map
+	// +listMapKey=type
+	Conditions []metav1.Condition `json:"conditions,omitempty" patchStrategy:"merge" patchMergeKey:"type"`
+
+	// topology reports the observed counts. They are derived from the spec and
+	// reported here rather than configured there.
+	// +optional
+	Topology ObservedTopology `json:"topology,omitempty"`
+
+	// objects is an observation log of the vSphere objects this environment
+	// owns, one entry per object. It is not an ownership record: ownership is
+	// the nested.openshift.io/owner label plus the finalizer.
+	// +optional
+	// +listType=map
+	// +listMapKey=kind
+	// +listMapKey=name
+	Objects []ObservedObject `json:"objects,omitempty"`
+
+	// vcenter is the nested vCenter this environment created.
+	// +optional
+	VCenter *ObservedVCenter `json:"vcenter,omitempty"`
+
+	// leaseExpiry is the referenced Lease's expiry, copied for convenience.
+	// +optional
+	LeaseExpiry *metav1.Time `json:"leaseExpiry,omitempty"`
+}
+
+// ObservedTopology is the observed shape of the nested environment.
+type ObservedTopology struct {
+	// datacenters is the number of nested datacenters.
+	// +optional
+	Datacenters int32 `json:"datacenters,omitempty"`
+
+	// clusters is the number of nested clusters.
+	// +optional
+	Clusters int32 `json:"clusters,omitempty"`
+
+	// hosts is the total number of nested ESXi hosts across all failure domains.
+	// +optional
+	Hosts int32 `json:"hosts,omitempty"`
+}
+
+// ObservedObject is one vSphere object owned by this environment.
+type ObservedObject struct {
+	// kind is the vSphere object type.
+	// +required
+	// +kubebuilder:validation:Enum:=VirtualMachine;Datacenter;Cluster;Datastore;Dvs;PortGroup;ResourcePool
+	Kind string `json:"kind"`
+
+	// name is the object's name, derived from the environment name.
+	// +required
+	Name string `json:"name"`
+
+	// managedObjectID is the vSphere MoID once the object exists.
+	// +optional
+	ManagedObjectID string `json:"managedObjectID,omitempty"`
+
+	// deadline is when the current wait on this object gives up.
+	// +optional
+	Deadline *metav1.Time `json:"deadline,omitempty"`
+
+	// conditions describe this object's progress.
+	// +optional
+	// +listType=map
+	// +listMapKey=type
+	Conditions []metav1.Condition `json:"conditions,omitempty" patchStrategy:"merge" patchMergeKey:"type"`
+}
+
+// ObservedVCenter is the nested vCenter the installer will talk to.
+type ObservedVCenter struct {
+	// server is the address the installer should use for this vCenter.
+	// +optional
+	Server string `json:"server,omitempty"`
+
+	// address is the nested vCenter's IP.
+	// +optional
+	Address string `json:"address,omitempty"`
+
+	// caCert is the nested vCenter's CA certificate in PEM form.
+	// +optional
+	CACert string `json:"caCert,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+// +kubebuilder:resource:path=nestedenvironments,scope=Namespaced,shortName=nestedenv
+// +kubebuilder:subresource:status
+// +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
+// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="Degraded")].reason`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+
+// NestedEnvironment is one nested ESXi + vCenter environment.
+type NestedEnvironment struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+
+	// spec is the desired environment.
+	// +required
+	Spec NestedEnvironmentSpec `json:"spec"`
+	// status is the observed environment.
+	// +optional
+	Status NestedEnvironmentStatus `json:"status,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+
+// NestedEnvironmentList is a list of NestedEnvironment.
+type NestedEnvironmentList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitempty"`
+
+	// items are the environments.
+	// +required
+	Items []NestedEnvironment `json:"items"`
+}
