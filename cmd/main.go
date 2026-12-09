@@ -202,9 +202,10 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := (&controller.NestedEnvironmentReconciler{
+	if err := (&controller.Reconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
+		// Phases are wired in as milestones land; M0 converges nothing.
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "NestedEnvironment")
 		os.Exit(1)

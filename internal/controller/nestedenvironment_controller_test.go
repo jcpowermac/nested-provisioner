@@ -92,7 +92,7 @@ func (s *stubPhase) callCount() int {
 	return s.calls
 }
 
-func newReconciler(t *testing.T, objs ...client.Object) (*Reconciler, client.Client) {
+func newReconciler(t *testing.T, phases []Phase, objs ...client.Object) (*Reconciler, client.Client) {
 	t.Helper()
 	s := newScheme(t)
 	c := fake.NewClientBuilder().
@@ -103,6 +103,7 @@ func newReconciler(t *testing.T, objs ...client.Object) (*Reconciler, client.Cli
 	return &Reconciler{
 		Client: c,
 		Scheme: s,
+		Phases: phases,
 		Clock:  func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) },
 	}, c
 }
@@ -141,7 +142,7 @@ func TestReconcileBecomesReady(t *testing.T) {
 	p := &stubPhase{name: "media", done: true, objects: []v1alpha1.ObservedObject{
 		{Kind: "Datacenter", Name: "cidatacenter-nested-0"},
 	}}
-	r, c := newReconciler(t, env)
+	r, c := newReconciler(t, []Phase{p}, env)
 
 	reconcile(t, r, env.Name)
 	got := get(t, c, env.Name)
@@ -171,7 +172,7 @@ func TestReconcileBecomesReady(t *testing.T) {
 
 func TestReconcileAddsFinalizer(t *testing.T) {
 	env := newEnv()
-	r, c := newReconciler(t, env, &stubPhase{name: "p", done: true})
+	r, c := newReconciler(t, []Phase{&stubPhase{name: "p", done: true}}, env)
 
 	reconcile(t, r, env.Name)
 	got := get(t, c, env.Name)
@@ -189,7 +190,7 @@ func TestReconcileAddsFinalizer(t *testing.T) {
 func TestReconcileProgressingRequeues(t *testing.T) {
 	env := newEnv()
 	p := &stubPhase{name: "vm", done: false, requeue: 30 * time.Second}
-	r, c := newReconciler(t, env, p)
+	r, c := newReconciler(t, []Phase{p}, env)
 
 	res := reconcile(t, r, env.Name)
 	got := get(t, c, env.Name)
@@ -214,7 +215,7 @@ func TestReconcileStopsAtFirstError(t *testing.T) {
 	first := &stubPhase{name: "first", done: true}
 	broken := &stubPhase{name: "broken", err: errors.New("vCenter refused the session")}
 	never := &stubPhase{name: "never", done: true}
-	r, c := newReconciler(t, env, first, broken, never)
+	r, c := newReconciler(t, []Phase{first, broken, never}, env)
 
 	reconcile(t, r, env.Name)
 	got := get(t, c, env.Name)
@@ -238,7 +239,7 @@ func TestReconcileInvalidSpecDegradesWithoutRunningPhases(t *testing.T) {
 	env := newEnv()
 	env.Spec.FailureDomains = nil // schema-valid in the fake client, semantically invalid
 	p := &stubPhase{name: "p", done: true}
-	r, c := newReconciler(t, env, p)
+	r, c := newReconciler(t, []Phase{p}, env)
 
 	reconcile(t, r, env.Name)
 	got := get(t, c, env.Name)
@@ -259,7 +260,7 @@ func TestReconcileDeletionRunsTeardownInReverseOrder(t *testing.T) {
 	env.DeletionTimestamp = &now
 	first := &stubPhase{name: "a", done: true}
 	second := &stubPhase{name: "b", done: true}
-	r, c := newReconciler(t, env, first, second)
+	r, c := newReconciler(t, []Phase{first, second}, env)
 
 	reconcile(t, r, env.Name)
 
@@ -278,7 +279,7 @@ func TestReconcileDeletionBlockedKeepsFinalizer(t *testing.T) {
 	now := metav1.Now()
 	env.DeletionTimestamp = &now
 	p := &stubPhase{name: "fabric", delErr: errors.New("vCenter unreachable")}
-	r, c := newReconciler(t, env, p)
+	r, c := newReconciler(t, []Phase{p}, env)
 
 	res := reconcile(t, r, env.Name)
 	got := get(t, c, env.Name)
@@ -305,7 +306,7 @@ func TestReconcileResumesAfterRestart(t *testing.T) {
 		Reason: "vm", Message: "waiting", LastTransitionTime: metav1.NewTime(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)),
 	}}
 	p := &stubPhase{name: "vm", done: true}
-	r, c := newReconciler(t, env, p)
+	r, c := newReconciler(t, []Phase{p}, env)
 
 	reconcile(t, r, env.Name)
 	got := get(t, c, env.Name)
@@ -319,7 +320,7 @@ func TestReconcileResumesAfterRestart(t *testing.T) {
 }
 
 func TestReconcileMissingObjectIsNotAnError(t *testing.T) {
-	r, _ := newReconciler(t)
+	r, _ := newReconciler(t, nil)
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{
 		Namespace: "vsphere-infra-helpers", Name: "gone",
 	}}); err != nil {
@@ -333,7 +334,7 @@ func TestReconcileTwoEnvironmentsAreIndependent(t *testing.T) {
 	a := newEnv()
 	b := newEnv()
 	b.Name = "ci-op-abc-2"
-	r, c := newReconciler(t, a, b, &stubPhase{name: "p", done: true})
+	r, c := newReconciler(t, []Phase{&stubPhase{name: "p", done: true}}, a, b)
 
 	reconcile(t, r, a.Name)
 	reconcile(t, r, b.Name)
@@ -349,10 +350,10 @@ func TestReconcileTwoEnvironmentsAreIndependent(t *testing.T) {
 
 func TestReconcileRequeueAfterIsTheMinimum(t *testing.T) {
 	env := newEnv()
-	r, _ := newReconciler(t, env,
-		&stubPhase{name: "a", requeue: 90 * time.Second},
-		&stubPhase{name: "b", requeue: 30 * time.Second},
-	)
+	r, _ := newReconciler(t, []Phase{
+		&stubPhase{name: "a", done: true, requeue: 90 * time.Second},
+		&stubPhase{name: "b", done: true, requeue: 30 * time.Second},
+	}, env)
 	res := reconcile(t, r, env.Name)
 	if res.RequeueAfter != 30*time.Second {
 		t.Errorf("RequeueAfter = %v, want the minimum 30s", res.RequeueAfter)

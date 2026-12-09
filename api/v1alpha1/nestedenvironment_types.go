@@ -277,3 +277,7 @@ type NestedEnvironmentList struct {
 	// +required
 	Items []NestedEnvironment `json:"items"`
 }
+
+func init() {
+	SchemeBuilder.Register(&NestedEnvironment{}, &NestedEnvironmentList{})
+}
