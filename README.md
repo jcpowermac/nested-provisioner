@@ -6,7 +6,11 @@ OpenShift CI (and anyone else) needs in order to test against vSphere without a 
 This repository replaces [`openshift-eng/nested-ova-ansible`](https://github.com/openshift-eng/nested-ova-ansible):
 1,277 lines of Ansible across 9 playbooks, executed from Prow through `ansible_runner`.
 
-**Status: design phase.** See [`docs/design.md`](docs/design.md). No code yet.
+**Status: M0 — operator skeleton.** The `NestedEnvironment` CRD, the reconciler (conditions,
+finalizer, reverse-order teardown) and the first `Ensure*` functions exist and are tested; no phase
+provisions anything yet. See [`docs/design.md`](docs/design.md) for the design,
+[`docs/developing.md`](docs/developing.md) for how to build, test and run it, and `AGENTS.md` for the
+conventions.
 
 ## Why
 
@@ -23,28 +27,39 @@ The Ansible works, and it is load-bearing for vSphere CI. It is also:
   after clone because `vmware_guest` cannot enable them) is encoded in `until:`/`retries:`/`delay:`
   and comments.
 
-There is no state file to keep, no controller to run, and no new operator to deploy. The vCenter,
-folders, resource pools and networks are already leased per job, and everything the provisioner
-creates is named from `CLUSTER_NAME`, so **ownership is derivable by name**. That makes the whole
-"infrastructure as code" state machine unnecessary: `up` ensures, `down` deletes by name.
+There is no state file. The vCenter, folders, resource pools and networks are already leased per
+job, and everything the provisioner creates is named from `CLUSTER_NAME` and labelled
+`nested.openshift.io/owner`, so **ownership is derivable**. That makes the whole "infrastructure as
+code" state machine unnecessary: the reconciler ensures, the finalizer deletes, and the label sweep
+finds what a failed teardown left behind.
+
+The controller lives on the vSphere build cluster next to the capacity manager, so a job that dies
+mid-provision does not leave a half-built environment behind: the object is still there, and the
+controller keeps going.
 
 ## Shape
 
-```
-nested-provisioner up   --platform ${SHARED_DIR}/nested-ansible-platform.yaml
-nested-provisioner down --platform ${SHARED_DIR}/nested-ansible-platform.yaml
-nested-provisioner status --platform ${SHARED_DIR}/nested-ansible-platform.yaml   # drift/partial create
+One custom resource per environment, reconciled by a controller on the vSphere build cluster:
+
+```yaml
+kind: NestedEnvironment          # nested.openshift.io/v1alpha1
+spec:
+  lease: {name: ...}             # the vsphere-capacity-manager Lease it is scoped to
+  media: {esxi: {ovfURL: ...}, vcenter: {ovfURL: ...}}
+  failureDomains: [{name: zone-1, datacenter: ..., cluster: ..., networks: [...]}]
 ```
 
-Runs as a Prow step, in one pod, with no cluster access and no persistent state. The input and
-output contract is byte-identical to today's step, so the `ci-operator` refs and chains that consume
-it need no changes.
+A Prow step creates it with `oc create -f -`, waits for `Ready`, and reads the three values it needs
+out of `.status`. Teardown is `oc delete` and the finalizer. The step's input and output contract is
+unchanged, so the `ci-operator` refs and chains that consume it need no edits.
 
 ## Documentation
 
-- [`docs/design.md`](docs/design.md) — problem, constraints, decision, package layout, code-reuse
-  map against `cluster-api-provider-vsphere` and `vm-operator`, milestones, and the parity checklist
-  that defines "done".
+- [`docs/design.md`](docs/design.md) — problem, constraints, decision, API, reconcile contract, code
+  reuse against `cluster-api-provider-vsphere` and `vm-operator`, production failure modes, milestones,
+  and the parity checklist that defines "done".
+- [`docs/developing.md`](docs/developing.md) — build, test, leased run, teardown.
+- [`AGENTS.md`](AGENTS.md) — conventions for agents working here.
 
 ## Licence
 

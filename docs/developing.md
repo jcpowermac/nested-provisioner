@@ -1,0 +1,108 @@
+# Developing
+
+The provisioner is a Kubernetes operator. There is no CLI: you ask for an
+environment by creating a `NestedEnvironment`, and you remove it by deleting
+that object. See `docs/design.md` §13 for the API and §14 for the production
+failure modes the code defends against.
+
+## Prerequisites
+
+```sh
+go install github.com/operator-framework/operator-sdk/cmd/operator-sdk@latest   # needs libgpgme
+make envtest                     # envtest binaries, if you use the ginkgo suite
+```
+
+## Build and test
+
+```sh
+make manifests generate          # CRD, RBAC, deepcopy
+make test                        # go test ./... (unit, fake client, vcsim, manifest)
+go build ./...
+api_lint_types api/v1alpha1      # required before any API change
+```
+
+The tests need no cluster and no vCenter:
+
+| Suite | What it uses |
+|---|---|
+| `api/v1alpha1` | JSON tag round-trip, deepcopy independence, generated-CRD marker assertions |
+| `internal/platform` | pure derivation and validation |
+| `internal/controller` | controller-runtime fake client, with stub phases |
+| `internal/deploy` | parses `deploy.yaml`: pinned image, namespaced Role, no ClusterRole |
+| `internal/vsphere` | govmomi `simulator` (vcsim) in-process |
+| `internal/vsphere/ensure` | vcsim: create, idempotency, collision-by-name, folder placement |
+
+### What vcsim does not cover
+
+`docs/design.md` §9 has the verified matrix. In short: VMFS datastore creation and
+DVS creation are **not** simulated, and guest Tools/IP are simulated rather than
+real. Anything touching those needs the leased run below.
+
+## Run against a leased vCenter
+
+You need a lease and its kubeconfig. Both come from the same vault mount the CI
+steps use:
+
+```sh
+export KUBECONFIG=/var/run/vault/vsphere-ibmcloud-ci/vsphere-capacity-manager-kubeconfig
+NS=vsphere-infra-helpers
+
+oc apply -f config/crd/bases/nested.openshift.io_nestedenvironments.yaml
+oc apply -f deploy.yaml                       # or: make deploy IMG=quay.io/you/nested-provisioner:dev
+
+cat <<'EOF' | oc apply -f -
+apiVersion: nested.openshift.io/v1alpha1
+kind: NestedEnvironment
+metadata:
+  name: my-cluster-abc123          # CLUSTER_NAME; host names derive from it
+  namespace: vsphere-infra-helpers
+spec:
+  lease:
+    name: my-lease
+  credentialsSecret:
+    name: nested-vcenter           # keys: username, password
+  media:
+    esxi:    {ovfURL: "http://<ova-host>/Nested_ESXi7.0u3q_Appliance_Template_v1.ova", version: "7.0u3q"}
+    vcenter: {ovfURL: "http://<ova-host>/VMware-vCenter-Server-Appliance-8.0.2.00100-22617221_OVF10.ova", version: "8.0u2c"}
+  hostsPerFailureDomain: 2
+  failureDomains:
+    - name: zone-1
+      datacenter: cidatacenter-nested-0
+      cluster: cicluster-nested-0
+      networks: ["VM Network"]
+EOF
+
+oc get nestedenv my-cluster-abc123 -n "$NS" -w        # READY / REASON columns
+oc get nestedenv my-cluster-abc123 -n "$NS" -o yaml   # .status is the detail
+```
+
+Teardown is the deletion:
+
+```sh
+oc delete nestedenv my-cluster-abc123 -n "$NS" --wait=true --timeout=30m
+```
+
+If teardown blocks on an unreachable vCenter, the controller records
+`DeletingBlocked`, keeps retrying for 30 minutes, then releases the finalizer and
+leaves the rest to the label sweep. The objects keep the
+`nested.openshift.io/owner` label, so they remain findable.
+
+## Where the logs are
+
+```sh
+oc logs -n "$NS" deploy/nested-provisioner -f
+```
+
+The controller logs one line per object it converges. Job-side evidence (a CR's
+status, events) is the step's responsibility: the step dumps `oc describe` and
+events into `$ARTIFACT_DIR` when its wait fails, because the Prow log only sees
+the wait.
+
+## Notes for the next milestone
+
+- No phase opens a vCenter connection yet. The first one must also add the
+  per-vCenter client cache with TTL and `Logout` on error (`shortcut:` in
+  `internal/vsphere/session.go`).
+- `spec` is immutable. To change a running environment, delete and recreate it.
+- The CR lives in `vsphere-infra-helpers`, never in a `ci-op-*` namespace: those
+  are TTL-reaped, and teardown would go with them.
