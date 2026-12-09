@@ -56,6 +56,11 @@ func (c *Client) Finder() *find.Finder {
 }
 
 // New connects and logs in. The caller must Logout.
+//
+// shortcut: one connection per caller, no cache. Nothing opens a client yet, so
+// nothing leaks; the first phase that needs one must add a per-vCenter cache
+// with TTL and Logout on error, or every reconcile leaves a vCenter session and
+// a keepalive goroutine behind (design §14.2, §14.10). Upgrade: M1.
 func New(ctx context.Context, cfg Config) (*Client, error) {
 	if cfg.URL == "" {
 		return nil, fmt.Errorf("vsphere: URL is required")

@@ -1,0 +1,101 @@
+# Deployable for the NestedEnvironment controller on the vSphere build farm.
+#
+# Apply order:
+#   oc apply -f config/crd/bases/nested.openshift.io_nestedenvironments.yaml
+#   oc apply -f deploy.yaml
+#
+# The namespace already exists on the build cluster: the vsphere-capacity-manager
+# Lease lives in it too, and the CI step authenticates with the same vault-mounted
+# kubeconfig (docs/design.md §13.2).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vsphere-infra-helpers
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: nested-provisioner
+  namespace: vsphere-infra-helpers
+---
+# Namespaced on purpose: the controller talks to vSphere and to objects in this
+# namespace only. No ClusterRole, no cluster-wide watch (design §13.6).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: nested-provisioner
+  namespace: vsphere-infra-helpers
+rules:
+  - apiGroups: ["nested.openshift.io"]
+    resources: ["nestedenvironments"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["nested.openshift.io"]
+    resources: ["nestedenvironments/status"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: ["nested.openshift.io"]
+    resources: ["nestedenvironments/finalizers"]
+    verbs: ["update"]
+  - apiGroups: ["vspherecapacitymanager.splat.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: nested-provisioner
+  namespace: vsphere-infra-helpers
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: nested-provisioner
+subjects:
+  - kind: ServiceAccount
+    name: nested-provisioner
+    namespace: vsphere-infra-helpers
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nested-provisioner
+  namespace: vsphere-infra-helpers
+  labels:
+    app: nested-provisioner
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: nested-provisioner
+  template:
+    metadata:
+      labels:
+        app: nested-provisioner
+    spec:
+      serviceAccountName: nested-provisioner
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: manager
+          image: quay.io/jcpowermac/nested-provisioner:v0.0.1-m0
+          imagePullPolicy: Always
+          args:
+            - --leader-elect
+            - --max-concurrent-reconciles=8
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi

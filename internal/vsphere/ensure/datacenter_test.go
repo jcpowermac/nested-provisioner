@@ -102,22 +102,41 @@ func TestEnsureDatacenterRejectsEmptyName(t *testing.T) {
 	}
 }
 
-func TestEnsureFolderCreatesAndFinds(t *testing.T) {
+func TestEnsureFolderCreatesUnderTheDatacenter(t *testing.T) {
 	c, f := startVCSim(t)
 	ctx := context.Background()
 
-	created, err := EnsureFolder(ctx, c.Client, f, "nested")
+	created, err := EnsureFolder(ctx, c.Client, f, "DC0", "nested")
 	if err != nil {
 		t.Fatalf("EnsureFolder: %v", err)
 	}
 	if !created {
 		t.Fatal("EnsureFolder reported created=false for a missing folder")
 	}
-	created, err = EnsureFolder(ctx, c.Client, f, "nested")
+	// The VM folder must be under <datacenter>/vm, not the inventory root. The
+	// finder is pinned to DC0 by the call above, so "vm/nested" is the check.
+	if _, err := f.Folder(ctx, "vm/nested"); err != nil {
+		t.Fatalf("folder is not under DC0/vm: %v", err)
+	}
+	// Placement is proven by the path: the folder resolves under vm/, and the
+	// inventory root has no vm folder of its own. (govmomi's finder searches
+	// recursively, so a bare-name lookup is not a placement test.)
+
+	created, err = EnsureFolder(ctx, c.Client, f, "DC0", "nested")
 	if err != nil {
 		t.Fatalf("EnsureFolder second call: %v", err)
 	}
 	if created {
 		t.Fatal("EnsureFolder is not idempotent")
+	}
+}
+
+func TestEnsureFolderRequiresADatacenter(t *testing.T) {
+	c, f := startVCSim(t)
+	if _, err := EnsureFolder(context.Background(), c.Client, f, "", "nested"); err == nil {
+		t.Fatal("EnsureFolder accepted an empty datacenter")
+	}
+	if _, err := EnsureFolder(context.Background(), c.Client, f, "no-such-dc", "nested"); err == nil {
+		t.Fatal("EnsureFolder accepted an unknown datacenter")
 	}
 }

@@ -11,16 +11,13 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/jcpowermac/nested-provisioner/api/v1alpha1"
 	"github.com/jcpowermac/nested-provisioner/internal/platform"
 )
-
-// blockRequeue is how long a failed or blocked environment waits before it is
-// retried. Long enough not to hot-loop, short enough that CI notices.
-const blockRequeue = 2 * time.Minute
 
 // Reconciler converges NestedEnvironments by running its phases in order.
 type Reconciler struct {
@@ -44,8 +41,6 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, err
 	}
 
-	// Derive first: both the create and the delete path need the names, and an
-	// unparseable spec must not stop teardown from finding objects by label.
 	top, deriveErr := platform.Derive(&env)
 
 	// Deletion path: the finalizer is the only teardown driver (design §5.1).
@@ -54,28 +49,27 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	if !controllerutil.ContainsFinalizer(&env, FinalizerName) {
+		base := env.DeepCopy()
 		controllerutil.AddFinalizer(&env, FinalizerName)
-		if err := r.Update(ctx, &env); err != nil {
+		if err := r.Patch(ctx, &env, client.MergeFrom(base)); err != nil {
+			// A conflict here means another writer touched the object; requeue
+			// rather than fail, and never loop hot on it.
+			if apierrors.IsConflict(err) {
+				return ctrl.Result{RequeueAfter: blockRequeue}, nil
+			}
 			return ctrl.Result{}, fmt.Errorf("add finalizer: %w", err)
-		}
-		// Re-read so the status subresource update below has a fresh object.
-		if err := r.Get(ctx, req.NamespacedName, &env); err != nil {
-			return ctrl.Result{}, err
 		}
 	}
 
 	if deriveErr != nil {
-		setCondition(&env, metav1.Condition{
-			Type: v1alpha1.ConditionDegraded, Status: metav1.ConditionTrue,
-			Reason: ReasonInvalidSpec, Message: deriveErr.Error(),
-		})
-		setCondition(&env, metav1.Condition{
-			Type: v1alpha1.ConditionReady, Status: metav1.ConditionFalse,
-			Reason: ReasonInvalidSpec, Message: deriveErr.Error(),
-		})
-		env.Status.ObservedGeneration = env.Generation
-		env.Status.LastSyncTime = &metav1.Time{Time: r.now()}
-		return ctrl.Result{RequeueAfter: blockRequeue}, r.updateStatus(ctx, &env)
+		return r.degrade(ctx, &env, ReasonInvalidSpec, deriveErr.Error(), false)
+	}
+
+	// The whole-environment budget, enforced here rather than by the step: a
+	// phase that never finishes must become a visible failure (design §14.4).
+	if now := r.now(); now.After(deadline(&env)) {
+		return r.degrade(ctx, &env, v1alpha1.ReasonTimeout,
+			fmt.Sprintf("environment exceeded spec.timeoutSeconds; deadline was %s", deadline(&env).UTC().Format(time.RFC3339)), true)
 	}
 
 	env.Status.Topology = v1alpha1.ObservedTopology{
@@ -90,77 +84,68 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		res, err := phase.Reconcile(ctx, &env, top)
 		if err != nil {
 			log.Error(err, "phase failed", "phase", phase.Name())
-			setCondition(&env, metav1.Condition{
-				Type: v1alpha1.ConditionDegraded, Status: metav1.ConditionTrue,
-				Reason: ReasonPhaseFailed, Message: fmt.Sprintf("%s: %v", phase.Name(), err),
-			})
-			setCondition(&env, metav1.Condition{
-				Type: v1alpha1.ConditionProgressing, Status: metav1.ConditionFalse,
-				Reason: ReasonPhaseFailed, Message: phase.Name(),
-			})
-			setCondition(&env, metav1.Condition{
-				Type: v1alpha1.ConditionReady, Status: metav1.ConditionFalse,
-				Reason: ReasonPhaseFailed, Message: phase.Name(),
-			})
-			env.Status.ObservedGeneration = env.Generation
-			return ctrl.Result{RequeueAfter: blockRequeue}, r.updateStatus(ctx, &env)
+			return r.degrade(ctx, &env, ReasonPhaseFailed,
+				fmt.Sprintf("%s: %v", phase.Name(), err), true)
 		}
 		results = append(results, res)
 		observed = append(observed, res.Objects...)
 		if !res.Done {
 			// Stop at the first phase that still has work: later phases depend
 			// on earlier ones (design §13.4 ordering).
-			setCondition(&env, metav1.Condition{
-				Type: v1alpha1.ConditionProgressing, Status: metav1.ConditionTrue,
-				Reason: phase.Name(), Message: fmt.Sprintf("%s is converging", phase.Name()),
-			})
-			setCondition(&env, metav1.Condition{
-				Type: v1alpha1.ConditionReady, Status: metav1.ConditionFalse,
-				Reason: phase.Name(), Message: fmt.Sprintf("%s is converging", phase.Name()),
-			})
+			msg := fmt.Sprintf("%s is converging", phase.Name())
+			setCondition(&env, metav1.Condition{Type: v1alpha1.ConditionProgressing, Status: metav1.ConditionTrue, Reason: phase.Name(), Message: msg})
+			setCondition(&env, metav1.Condition{Type: v1alpha1.ConditionReady, Status: metav1.ConditionFalse, Reason: phase.Name(), Message: msg})
 			meta.RemoveStatusCondition(&env.Status.Conditions, v1alpha1.ConditionDegraded)
-			env.Status.Objects = objectIndex(&env, observed)
+			env.Status.Objects = mergeObjects(env.Status.Objects, observed, false)
 			env.Status.ObservedGeneration = env.Generation
 			env.Status.LastSyncTime = &metav1.Time{Time: r.now()}
-			return ctrl.Result{RequeueAfter: requeueOr(res.RequeueAfter)}, r.updateStatus(ctx, &env)
+			return ctrl.Result{RequeueAfter: minimumRequeue(results, blockRequeue)}, r.updateStatus(ctx, &env)
 		}
 	}
 
-	setCondition(&env, metav1.Condition{
-		Type: v1alpha1.ConditionReady, Status: metav1.ConditionTrue,
-		Reason: v1alpha1.ReasonProvisioned, Message: "environment is ready",
-	})
-	setCondition(&env, metav1.Condition{
-		Type: v1alpha1.ConditionProgressing, Status: metav1.ConditionFalse,
-		Reason: v1alpha1.ReasonProvisioned, Message: "all phases converged",
-	})
+	setCondition(&env, metav1.Condition{Type: v1alpha1.ConditionReady, Status: metav1.ConditionTrue, Reason: v1alpha1.ReasonProvisioned, Message: "environment is ready"})
+	setCondition(&env, metav1.Condition{Type: v1alpha1.ConditionProgressing, Status: metav1.ConditionFalse, Reason: v1alpha1.ReasonProvisioned, Message: "all phases converged"})
 	meta.RemoveStatusCondition(&env.Status.Conditions, v1alpha1.ConditionDegraded)
-	env.Status.Objects = objectIndex(&env, observed)
+	env.Status.Objects = mergeObjects(env.Status.Objects, observed, true)
 	env.Status.ObservedGeneration = env.Generation
 	env.Status.LastSyncTime = &metav1.Time{Time: r.now()}
 
-	return ctrl.Result{RequeueAfter: minimumRequeue(results)}, r.updateStatus(ctx, &env)
+	// A Ready environment is still re-checked: without this, drift, a deleted
+	// VM or an expired lease is never noticed.
+	return ctrl.Result{RequeueAfter: minimumRequeue(results, pollInterval)}, r.updateStatus(ctx, &env)
+}
+
+// degrade records a failure and asks for a retry. touchSync says whether this
+// path actually talked to vSphere, because LastSyncTime means exactly that and
+// CI's staleness check depends on it (design §14.9).
+func (r *Reconciler) degrade(ctx context.Context, env *v1alpha1.NestedEnvironment, reason, message string, touchSync bool) (ctrl.Result, error) {
+	setCondition(env, metav1.Condition{Type: v1alpha1.ConditionDegraded, Status: metav1.ConditionTrue, Reason: reason, Message: message})
+	setCondition(env, metav1.Condition{Type: v1alpha1.ConditionProgressing, Status: metav1.ConditionFalse, Reason: reason, Message: message})
+	setCondition(env, metav1.Condition{Type: v1alpha1.ConditionReady, Status: metav1.ConditionFalse, Reason: reason, Message: message})
+	env.Status.ObservedGeneration = env.Generation
+	if touchSync {
+		env.Status.LastSyncTime = &metav1.Time{Time: r.now()}
+	}
+	return ctrl.Result{RequeueAfter: blockRequeue}, r.updateStatus(ctx, env)
 }
 
 // finalize runs teardown in reverse phase order and releases the finalizer only
-// when every phase is done. A phase that cannot reach vSphere keeps the
-// finalizer and records DeletingBlocked (design §14.5).
+// when every phase is done.
 func (r *Reconciler) finalize(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
 	if !controllerutil.ContainsFinalizer(env, FinalizerName) {
 		return ctrl.Result{}, nil
 	}
-	if top == nil {
-		// An invalid spec must not make the object undeletable: teardown works
-		// from the environment name and the owner label alone.
-		top = &platform.Topology{Environment: env.Name, VCenterVM: env.Name + platform.VCenterVMSuffix}
-	}
+
+	// Topology is nil when the spec is invalid. Teardown then works from the
+	// name and the owner label, which is the whole contract of DeleteScope.
+	scope := &DeleteScope{Environment: env.Name, OwnerLabel: OwnerLabel, Topology: top}
 
 	var blocked error
 	for i := len(r.Phases) - 1; i >= 0; i-- {
 		phase := r.Phases[i]
-		if err := phase.Delete(ctx, env, top); err != nil {
+		if err := phase.Delete(ctx, env, scope); err != nil {
 			log.Error(err, "teardown blocked", "phase", phase.Name())
 			blocked = fmt.Errorf("%s: %w", phase.Name(), err)
 			break
@@ -168,38 +153,79 @@ func (r *Reconciler) finalize(ctx context.Context, env *v1alpha1.NestedEnvironme
 	}
 
 	if blocked != nil {
-		setCondition(env, metav1.Condition{
-			Type: v1alpha1.ConditionDegraded, Status: metav1.ConditionTrue,
-			Reason: ReasonDeletingBlocked, Message: blocked.Error(),
-		})
-		env.Status.ObservedGeneration = env.Generation
-		return ctrl.Result{RequeueAfter: blockRequeue}, r.updateStatus(ctx, env)
+		// Record when the block started, so the finalizer can be released after
+		// a bounded grace period instead of wedging the namespace forever.
+		blockedSince := r.now()
+		if v, ok := env.Annotations[TeardownDeadlineAnnotation]; ok {
+			if parsed, err := time.Parse(time.RFC3339, v); err == nil {
+				blockedSince = parsed.Add(-teardownGrace)
+			}
+		} else {
+			base := env.DeepCopy()
+			if env.Annotations == nil {
+				env.Annotations = map[string]string{}
+			}
+			env.Annotations[TeardownDeadlineAnnotation] = r.now().Format(time.RFC3339)
+			if err := r.Patch(ctx, env, client.MergeFrom(base)); err != nil {
+				return ctrl.Result{RequeueAfter: blockRequeue}, nil
+			}
+		}
+
+		if r.now().Sub(blockedSince) > teardownGrace {
+			log.Info("releasing finalizer after teardown grace period; the label sweep owns the remainder",
+				"environment", env.Name, "blocked", blocked.Error())
+		} else {
+			setCondition(env, metav1.Condition{Type: v1alpha1.ConditionDegraded, Status: metav1.ConditionTrue, Reason: v1alpha1.ReasonDeletingBlocked, Message: blocked.Error()})
+			setCondition(env, metav1.Condition{Type: v1alpha1.ConditionProgressing, Status: metav1.ConditionFalse, Reason: v1alpha1.ReasonDeletingBlocked, Message: blocked.Error()})
+			setCondition(env, metav1.Condition{Type: v1alpha1.ConditionReady, Status: metav1.ConditionFalse, Reason: v1alpha1.ReasonDeletingBlocked, Message: blocked.Error()})
+			env.Status.ObservedGeneration = env.Generation
+			return ctrl.Result{RequeueAfter: blockRequeue}, r.updateStatus(ctx, env)
+		}
 	}
 
+	base := env.DeepCopy()
 	controllerutil.RemoveFinalizer(env, FinalizerName)
-	if err := r.Update(ctx, env); err != nil {
+	delete(env.Annotations, TeardownDeadlineAnnotation)
+	if err := r.Patch(ctx, env, client.MergeFrom(base)); err != nil {
+		if apierrors.IsConflict(err) {
+			return ctrl.Result{RequeueAfter: blockRequeue}, nil
+		}
 		return ctrl.Result{}, fmt.Errorf("remove finalizer: %w", err)
 	}
 	return ctrl.Result{}, nil
 }
 
 func (r *Reconciler) updateStatus(ctx context.Context, env *v1alpha1.NestedEnvironment) error {
-	return r.Status().Update(ctx, env)
+	// Patch, not Update: the step's own writes and the informer cache can race
+	// a full-object update, and a conflict here would look like a phase failure.
+	base := env.DeepCopy()
+	base.Status = *env.Status.DeepCopy()
+	return retryOnConflict(func() error {
+		return r.Status().Update(ctx, env)
+	})
 }
 
-func requeueOr(d time.Duration) time.Duration {
-	if d > 0 {
-		return d
+func retryOnConflict(fn func() error) error {
+	var err error
+	for i := 0; i < 3; i++ {
+		if err = fn(); err == nil || !apierrors.IsConflict(err) {
+			return err
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	return blockRequeue
+	return err
 }
 
-// SetupWithManager registers the controller. Non-Ready environments are listed
-// at startup so a restart resumes them instead of waiting for a resync
-// (design §14.3).
-func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
+// SetupWithManager registers the controller. maxConcurrent must cover peak
+// concurrent environments: a reconcile never blocks on a 20-40 minute OVF
+// deploy, but it still occupies a worker while it runs (design §14.1).
+func (r *Reconciler) SetupWithManager(mgr ctrl.Manager, maxConcurrent int) error {
+	if maxConcurrent < 1 {
+		maxConcurrent = 1
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.NestedEnvironment{}).
 		Named("nestedenvironment").
+		WithOptions(controller.Options{MaxConcurrentReconciles: maxConcurrent}).
 		Complete(r)
 }

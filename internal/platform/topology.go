@@ -15,13 +15,9 @@ import (
 
 // Names are derived, never recorded (design §5.3).
 const (
-	// DatacenterPrefix produces cidatacenter-nested-<n>, matching the Ansible.
-	DatacenterPrefix = "cidatacenter-nested-"
-	// ClusterPrefix produces cicluster-nested-<n>, matching the Ansible.
-	ClusterPrefix = "cicluster-nested-"
 	// ResourcePoolName is created inside every nested cluster.
 	ResourcePoolName = "ipi-ci-clusters"
-	// FolderName holds the nested VMs.
+	// FolderName holds the nested VMs, under <datacenter>/vm.
 	FolderName = "nested"
 	// VCenterVMSuffix names the nested vCenter VM: <environment>-vcenter.
 	VCenterVMSuffix = "-vcenter"
@@ -29,15 +25,18 @@ const (
 
 // Topology is the derived shape of one nested environment.
 type Topology struct {
-	// Environment is the NestedEnvironment's name, used as the object prefix.
+	// Environment is the NestedEnvironment's name, which the step sets to
+	// CLUSTER_NAME so host names match the Ansible's <CLUSTER_NAME>-<i>.
 	Environment string
-	// Datacenters are the nested datacenter names, one per failure domain.
+	// Datacenters are the distinct nested datacenter names, in the order they
+	// first appear in the spec. Several failure domains may share one.
 	Datacenters []string
-	// Clusters are the nested cluster names, one per failure domain, index
-	// aligned with Datacenters.
+	// Clusters is one entry per failure domain, index aligned with
+	// FailureDomains. Entries may repeat: the host-groups spec points both
+	// failure domains at the same cluster.
 	Clusters []string
 	// Hosts are the nested ESXi VM names, numbered cumulatively from 1 across
-	// all failure domains (the Ansible's <CLUSTER_NAME>-<i>).
+	// all failure domains.
 	Hosts []string
 	// VCenterVM is the nested vCenter VM name.
 	VCenterVM string
@@ -57,6 +56,20 @@ func (t *Topology) HostsByFailureDomain() map[string][]string {
 	out := make(map[string][]string, len(t.hostsByFD))
 	for k, v := range t.hostsByFD {
 		out[k] = append([]string(nil), v...)
+	}
+	return out
+}
+
+// UniqueClusters is the set of clusters to create, deduplicated, in first-seen
+// order. Clusters itself stays per failure domain so hosts can be placed.
+func (t *Topology) UniqueClusters() []string {
+	seen := make(map[string]bool, len(t.Clusters))
+	out := make([]string, 0, len(t.Clusters))
+	for _, c := range t.Clusters {
+		if !seen[c] {
+			seen[c] = true
+			out = append(out, c)
+		}
 	}
 	return out
 }
@@ -89,12 +102,16 @@ func Derive(env *v1alpha1.NestedEnvironment) (*Topology, error) {
 		hostsByFD:             make(map[string][]string, len(env.Spec.FailureDomains)),
 	}
 
+	seenDC := make(map[string]bool)
 	seenNetwork := make(map[string]bool)
 	index := 0
-	for i, fd := range env.Spec.FailureDomains {
+	for _, fd := range env.Spec.FailureDomains {
 		top.FailureDomains = append(top.FailureDomains, fd.Name)
-		top.Datacenters = append(top.Datacenters, DatacenterPrefix+strconv.Itoa(i))
-		top.Clusters = append(top.Clusters, ClusterPrefix+strconv.Itoa(i))
+		if !seenDC[fd.Datacenter] {
+			seenDC[fd.Datacenter] = true
+			top.Datacenters = append(top.Datacenters, fd.Datacenter)
+		}
+		top.Clusters = append(top.Clusters, fd.Cluster)
 		for j := 0; j < perFD; j++ {
 			index++
 			host := fmt.Sprintf("%s-%d", env.Name, index)
@@ -118,7 +135,7 @@ func Validate(env *v1alpha1.NestedEnvironment) error {
 	spec := env.Spec
 
 	if strings.TrimSpace(env.Name) == "" {
-		return fmt.Errorf("metadata.name is required")
+		return fmt.Errorf("metadata.name is required (the step sets it to CLUSTER_NAME, which prefixes host names)")
 	}
 	if strings.TrimSpace(spec.Lease.Name) == "" {
 		return fmt.Errorf("lease.name is required")
@@ -136,7 +153,7 @@ func Validate(env *v1alpha1.NestedEnvironment) error {
 	// An ESXi newer than its vCenter is not a supported pair. Unknown or empty
 	// versions are advisory and pass: a new vSphere build must not need a code
 	// change here.
-	if e, v := versionMajor(spec.Media.ESXi.Version), versionMajor(spec.Media.VCenter.Version); e > 0 && v > 0 && e > v {
+	if e, v := version(env.Spec.Media.ESXi.Version), version(env.Spec.Media.VCenter.Version); e.newerThan(v) {
 		return fmt.Errorf("media.esxi.version %q is newer than media.vcenter.version %q",
 			spec.Media.ESXi.Version, spec.Media.VCenter.Version)
 	}
@@ -165,6 +182,12 @@ func Validate(env *v1alpha1.NestedEnvironment) error {
 			return fmt.Errorf("failureDomains[%d].name %q is a duplicate", i, fd.Name)
 		}
 		seen[fd.Name] = true
+		if strings.TrimSpace(fd.Datacenter) == "" {
+			return fmt.Errorf("failureDomains[%d].datacenter is required", i)
+		}
+		if strings.TrimSpace(fd.Cluster) == "" {
+			return fmt.Errorf("failureDomains[%d].cluster is required", i)
+		}
 		if len(fd.Networks) == 0 {
 			return fmt.Errorf("failureDomains[%d].networks must list at least one portgroup", i)
 		}
@@ -196,24 +219,86 @@ func validateOVF(field, raw string) error {
 	return nil
 }
 
-// versionMajor extracts the leading integer of a vSphere version string
-// ("8.0u2c" -> 8). An unparseable or empty version returns 0, meaning "unknown".
-func versionMajor(v string) int {
-	if v == "" {
-		return 0
+// vsphereVersion is a comparable vSphere version. Unknown components are zero.
+type vsphereVersion struct {
+	major, minor, patch int
+	// known is false when the string could not be parsed, in which case no
+	// comparison is made: versions are advisory.
+	known bool
+}
+
+func (v vsphereVersion) newerThan(o vsphereVersion) bool {
+	if !v.known || !o.known {
+		return false
 	}
+	if v.major != o.major {
+		return v.major > o.major
+	}
+	if v.minor != o.minor {
+		return v.minor > o.minor
+	}
+	return v.patch > o.patch
+}
+
+// version parses a vSphere version string into comparable parts:
+// "8.0u2c" -> {8,0,2}, "7.0.3.01400-22617221" -> {7,0,3}. Trailing build
+// metadata after '-' is ignored, and an update designator ("uN") becomes the
+// patch level, so 8.0u3 compares newer than 8.0u2c.
+func version(s string) vsphereVersion {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return vsphereVersion{}
+	}
+	// Drop build metadata.
+	if i := strings.IndexByte(s, '-'); i >= 0 {
+		s = s[:i]
+	}
+
+	var v vsphereVersion
+	// Read the leading dotted numbers.
 	end := 0
-	for end < len(v) && v[end] >= '0' && v[end] <= '9' {
+	for end < len(s) && (s[end] >= '0' && s[end] <= '9' || s[end] == '.') {
 		end++
 	}
-	if end == 0 {
-		return 0
+	if end > 0 {
+		parts := strings.Split(strings.Trim(s[:end], "."), ".")
+		nums := make([]int, 0, len(parts))
+		for _, p := range parts {
+			if p == "" {
+				continue
+			}
+			n, err := strconv.Atoi(p)
+			if err != nil {
+				return vsphereVersion{}
+			}
+			nums = append(nums, n)
+		}
+		v = vsphereVersion{known: true}
+		v.major = nums[0]
+		if len(nums) > 1 {
+			v.minor = nums[1]
+		}
+		if len(nums) > 2 {
+			v.patch = nums[2]
+		}
 	}
-	n, err := strconv.Atoi(v[:end])
-	if err != nil {
-		return 0
+
+	// An update designator after the numbers carries the patch level.
+	rest := s[end:]
+	if u := strings.IndexAny(rest, "uU"); u >= 0 {
+		d := u + 1
+		start := d
+		for d < len(rest) && rest[d] >= '0' && rest[d] <= '9' {
+			d++
+		}
+		if d > start {
+			if n, err := strconv.Atoi(rest[start:d]); err == nil {
+				v.patch = n
+				v.known = true
+			}
+		}
 	}
-	return n
+	return v
 }
 
 // SortedHostsByFailureDomain is a deterministic rendering, for logs and tests.
@@ -231,7 +316,7 @@ func (t *Topology) SortedHostsByFailureDomain() [][2]string {
 func (t *Topology) Names() []string {
 	var all []string
 	all = append(all, t.Datacenters...)
-	all = append(all, t.Clusters...)
+	all = append(all, t.UniqueClusters()...)
 	all = append(all, t.Hosts...)
 	all = append(all, t.VCenterVM)
 	all = append(all, ResourcePoolName)

@@ -37,7 +37,10 @@ func newScheme(t *testing.T) *runtime.Scheme {
 
 func newEnv() *v1alpha1.NestedEnvironment {
 	return &v1alpha1.NestedEnvironment{
-		ObjectMeta: metav1.ObjectMeta{Name: "ci-op-abc-1", Namespace: "vsphere-infra-helpers"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "ci-op-abc-1", Namespace: "vsphere-infra-helpers",
+			CreationTimestamp: metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)),
+		},
 		Spec: v1alpha1.NestedEnvironmentSpec{
 			Lease:             v1alpha1.LeaseReference{Name: "lease-1"},
 			CredentialsSecret: corev1.LocalObjectReference{Name: "nested-vcenter"},
@@ -48,7 +51,7 @@ func newEnv() *v1alpha1.NestedEnvironment {
 			HostsPerFailureDomain: i32(2),
 			DatastoreSharing:      "Shared",
 			FailureDomains: []v1alpha1.FailureDomain{
-				{Name: "zone-1", Networks: []string{"VM Network"}},
+				{Name: "zone-1", Datacenter: "cidatacenter-nested-0", Cluster: "cicluster-nested-0", Networks: []string{"VM Network"}},
 			},
 		},
 	}
@@ -79,7 +82,7 @@ func (s *stubPhase) Reconcile(_ context.Context, _ *v1alpha1.NestedEnvironment, 
 	return Result{Done: s.done, RequeueAfter: s.requeue, Objects: s.objects}, nil
 }
 
-func (s *stubPhase) Delete(_ context.Context, _ *v1alpha1.NestedEnvironment, _ *platform.Topology) error {
+func (s *stubPhase) Delete(_ context.Context, _ *v1alpha1.NestedEnvironment, _ *DeleteScope) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.deletes++
@@ -144,17 +147,21 @@ func TestReconcileBecomesReady(t *testing.T) {
 	}}
 	r, c := newReconciler(t, []Phase{p}, env)
 
-	reconcile(t, r, env.Name)
+	res := reconcile(t, r, env.Name)
 	got := get(t, c, env.Name)
 
+	// A Ready environment is re-checked, otherwise drift is never noticed.
+	if res.RequeueAfter != pollInterval {
+		t.Errorf("RequeueAfter = %v, want %v", res.RequeueAfter, pollInterval)
+	}
 	if p.callCount() != 1 {
 		t.Errorf("phase called %d times, want 1", p.callCount())
 	}
 	if cond := condition(got, v1alpha1.ConditionReady); cond == nil || cond.Status != metav1.ConditionTrue {
 		t.Fatalf("Ready condition = %+v, want True", cond)
 	}
-	if cond := condition(got, v1alpha1.ConditionProgressing); cond != nil && cond.Status == metav1.ConditionTrue {
-		t.Errorf("Progressing is still True after Ready")
+	if cond := condition(got, v1alpha1.ConditionProgressing); cond == nil || cond.Status != metav1.ConditionFalse {
+		t.Errorf("Progressing = %+v, want an explicit False", cond)
 	}
 	if got.Status.ObservedGeneration != got.Generation {
 		t.Errorf("observedGeneration = %d, want %d", got.Status.ObservedGeneration, got.Generation)
@@ -288,8 +295,8 @@ func TestReconcileDeletionBlockedKeepsFinalizer(t *testing.T) {
 		t.Fatal("finalizer was removed while teardown was blocked")
 	}
 	cond := condition(got, v1alpha1.ConditionDegraded)
-	if cond == nil || cond.Reason != ReasonDeletingBlocked {
-		t.Fatalf("Degraded = %+v, want reason %q", cond, ReasonDeletingBlocked)
+	if cond == nil || cond.Reason != v1alpha1.ReasonDeletingBlocked {
+		t.Fatalf("Degraded = %+v, want reason %q", cond, v1alpha1.ReasonDeletingBlocked)
 	}
 	if res.RequeueAfter == 0 {
 		t.Error("blocked teardown did not ask for a requeue")
@@ -334,17 +341,20 @@ func TestReconcileTwoEnvironmentsAreIndependent(t *testing.T) {
 	a := newEnv()
 	b := newEnv()
 	b.Name = "ci-op-abc-2"
+	b.Spec.HostsPerFailureDomain = i32(3)
 	r, c := newReconciler(t, []Phase{&stubPhase{name: "p", done: true}}, a, b)
 
 	reconcile(t, r, a.Name)
 	reconcile(t, r, b.Name)
 
 	ga, gb := get(t, c, a.Name), get(t, c, b.Name)
-	if ga.Status.Topology.Hosts != gb.Status.Topology.Hosts {
-		t.Fatalf("topology differs unexpectedly: %+v vs %+v", ga.Status.Topology, gb.Status.Topology)
+	if ga.Status.Topology.Hosts != 2 || gb.Status.Topology.Hosts != 3 {
+		t.Fatalf("per-environment topology is wrong: a=%+v b=%+v (want 2 and 3 hosts)",
+			ga.Status.Topology, gb.Status.Topology)
 	}
-	if ga.Name == gb.Name {
-		t.Fatal("test is not testing two distinct objects")
+	if ga.Status.ObservedGeneration != ga.Generation || gb.Status.ObservedGeneration != gb.Generation {
+		t.Fatalf("observedGeneration not per environment: a=%d/%d b=%d/%d",
+			ga.Status.ObservedGeneration, ga.Generation, gb.Status.ObservedGeneration, gb.Generation)
 	}
 }
 
@@ -357,5 +367,127 @@ func TestReconcileRequeueAfterIsTheMinimum(t *testing.T) {
 	res := reconcile(t, r, env.Name)
 	if res.RequeueAfter != 30*time.Second {
 		t.Errorf("RequeueAfter = %v, want the minimum 30s", res.RequeueAfter)
+	}
+}
+
+// A phase that never finishes must not leave the environment Progressing
+// forever: spec.timeoutSeconds is the whole-environment budget (§14.4).
+func TestReconcileTimeoutDegrades(t *testing.T) {
+	env := newEnv()
+	env.CreationTimestamp = metav1.NewTime(time.Date(2025, 12, 31, 0, 0, 0, 0, time.UTC)) // > 5400s before the clock
+	p := &stubPhase{name: "vm", done: false, requeue: 30 * time.Second}
+	r, c := newReconciler(t, []Phase{p}, env)
+
+	reconcile(t, r, env.Name)
+	got := get(t, c, env.Name)
+
+	cond := condition(got, v1alpha1.ConditionDegraded)
+	if cond == nil || cond.Reason != v1alpha1.ReasonTimeout {
+		t.Fatalf("Degraded = %+v, want reason %q", cond, v1alpha1.ReasonTimeout)
+	}
+	if p.callCount() != 0 {
+		t.Errorf("phases ran past the deadline (%d calls)", p.callCount())
+	}
+	if cond := condition(got, v1alpha1.ConditionReady); cond == nil || cond.Status != metav1.ConditionFalse {
+		t.Errorf("Ready = %+v, want False", cond)
+	}
+}
+
+// An invalid spec never talked to vSphere, so it must not claim it did.
+func TestReconcileInvalidSpecDoesNotTouchLastSync(t *testing.T) {
+	env := newEnv()
+	env.Spec.FailureDomains = nil
+	r, c := newReconciler(t, []Phase{&stubPhase{name: "p", done: true}}, env)
+
+	reconcile(t, r, env.Name)
+	if got := get(t, c, env.Name); got.Status.LastSyncTime != nil {
+		t.Errorf("LastSyncTime = %v on a spec that never reached vSphere", got.Status.LastSyncTime)
+	}
+}
+
+// Blocked teardown must not keep advertising Ready.
+func TestReconcileBlockedTeardownClearsReady(t *testing.T) {
+	env := newEnv()
+	env.Finalizers = []string{FinalizerName}
+	now := metav1.Now()
+	env.DeletionTimestamp = &now
+	env.Status.Conditions = []metav1.Condition{
+		{Type: v1alpha1.ConditionReady, Status: metav1.ConditionTrue, Reason: v1alpha1.ReasonProvisioned},
+	}
+	p := &stubPhase{name: "fabric", delErr: errors.New("vCenter unreachable")}
+	r, c := newReconciler(t, []Phase{p}, env)
+
+	reconcile(t, r, env.Name)
+	got := get(t, c, env.Name)
+
+	if cond := condition(got, v1alpha1.ConditionReady); cond == nil || cond.Status != metav1.ConditionFalse {
+		t.Fatalf("Ready = %+v while teardown is blocked; want False", cond)
+	}
+	if _, ok := got.Annotations[TeardownDeadlineAnnotation]; !ok {
+		t.Error("teardown block start was not recorded, so the grace period can never expire")
+	}
+}
+
+// Teardown is retried after a failed finalizer write, so phases must tolerate
+// being deleted twice.
+func TestTeardownIsIdempotent(t *testing.T) {
+	env := newEnv()
+	env.Finalizers = []string{FinalizerName}
+	now := metav1.Now()
+	env.DeletionTimestamp = &now
+	p := &stubPhase{name: "a", done: true}
+	r, _ := newReconciler(t, []Phase{p}, env)
+
+	reconcile(t, r, env.Name) // removes the finalizer and the object
+	// A second call on a gone object is a no-op, which is the production path
+	// when the first status patch succeeded but the response was lost.
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{
+		Namespace: "vsphere-infra-helpers", Name: env.Name,
+	}}); err != nil {
+		t.Fatalf("second teardown reconcile: %v", err)
+	}
+	if p.deletes != 1 {
+		t.Errorf("Delete ran %d times, want 1", p.deletes)
+	}
+}
+
+// When every phase completes, status.objects is pruned to what this pass
+// observed, so a VM deleted in vSphere stops being reported.
+func TestReconcilePrunesStaleObjects(t *testing.T) {
+	env := newEnv()
+	env.Finalizers = []string{FinalizerName}
+	env.Status.Objects = []v1alpha1.ObservedObject{{Kind: "VirtualMachine", Name: "gone-1"}}
+	p := &stubPhase{name: "vm", done: true, objects: []v1alpha1.ObservedObject{
+		{Kind: "VirtualMachine", Name: "present-1"},
+	}}
+	r, c := newReconciler(t, []Phase{p}, env)
+
+	reconcile(t, r, env.Name)
+	got := get(t, c, env.Name)
+
+	names := []string{}
+	for _, o := range got.Status.Objects {
+		names = append(names, o.Name)
+	}
+	if len(names) != 1 || names[0] != "present-1" {
+		t.Fatalf("status.objects = %v, want only present-1", names)
+	}
+}
+
+// A partial pass keeps the entries the phases that did not run still own.
+func TestReconcileKeepsObjectsOnPartialPass(t *testing.T) {
+	env := newEnv()
+	env.Finalizers = []string{FinalizerName}
+	env.Status.Objects = []v1alpha1.ObservedObject{{Kind: "Datacenter", Name: "kept-0"}}
+	p := &stubPhase{name: "vm", done: false, objects: []v1alpha1.ObservedObject{
+		{Kind: "VirtualMachine", Name: "vm-1"},
+	}}
+	r, c := newReconciler(t, []Phase{p}, env)
+
+	reconcile(t, r, env.Name)
+	got := get(t, c, env.Name)
+
+	if len(got.Status.Objects) != 2 {
+		t.Fatalf("status.objects = %+v, want the previous datacenter and the new VM", got.Status.Objects)
 	}
 }

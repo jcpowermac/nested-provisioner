@@ -714,10 +714,17 @@ spec:                                # +kubebuilder:validation:XValidation:rule=
   hostsPerFailureDomain: 4           # *int32, Minimum=1, kubebuilder default 1  (Ansible's HOSTS)
   datastoreSharing: Shared           # Enum Shared|Dedicated; §12.4 semantics still open
   timeoutSeconds: 5400               # *int32, Minimum=60: the whole-environment deadline (§14.4)
+  vcenter:                           # nested appliance options; defaults match the Ansible
+    domain: vsphere.local            # the `domain` vApp property
+    deploymentOption: tiny           # Enum tiny|small|medium|large|infrastructure
   failureDomains:                    # +listType=map +listMapKey=name
-  - name: zone-1
-    networks: ["VM Network"]    # []string, MinItems=1, +listType=set
-  - name: zone-2
+  - name: zone-1                     # placement inside the nested inventory, not a datacenter of its own
+    datacenter: cidatacenter-nested-0
+    cluster: cicluster-nested-0
+    networks: ["VM Network"]         # []string, MinItems=1, +listType=set
+  - name: zone-2                     # may share zone-1's datacenter and cluster
+    datacenter: cidatacenter-nested-0
+    cluster: cicluster-nested-0
     networks: ["VM Network"]
 status:                              # +kubebuilder:subresource:status
   observedGeneration: 3
@@ -732,6 +739,7 @@ status:                              # +kubebuilder:subresource:status
   - kind: VirtualMachine             # Enum VirtualMachine|Datacenter|Cluster|Datastore|Dvs|PortGroup|ResourcePool
     name: <CLUSTER_NAME>-1
     managedObjectID: vm-123          # allocated, from vSphere
+    address: 10.0.0.5                # allocated; the per-host datastore is Datastore-<address>
     deadline: "2026-01-01T00:30:00Z"  # this object's wait deadline (§5.6)
     conditions:                      # per object: Created, PoweredOn, GuestIP, Tools, AddedAsHost
     - type: GuestIP                  # full metav1.Condition: message and lastTransitionTime are required
@@ -756,6 +764,7 @@ What changed from the sketch, and why — each of these is frozen once a `v1` sh
 | no immutability | spec-root `XValidation: self == oldSelf` — editing `hostsPerFailureDomain` mid-flight would silently redefine teardown |
 | `datacenters`, `clustersPerDatacenter` in spec | deleted: one datacenter and cluster per failure domain is derivable (§5.3); the counts are reported in `status.topology` |
 | index-coupled `failureDomains: [names]` + `networks: [list]` | `failureDomains[]` objects keyed by `name`, each with its own networks |
+| failure domains implicitly mapped one datacenter/cluster per index | **`failureDomain.datacenter` and `.cluster` are explicit**, because production specs point several failure domains at one datacenter and cluster (the host-groups shim writes both zones at `cidatacenter-nested-0`/`cicluster-nested-0`). Derivation would have invented `cidatacenter-nested-1`, an object the Ansible never creates |
 | `leaseRef` / `credentialsSecretRef` | `lease` / `credentialsSecret` — the convention drops the `Ref` suffix — both resource-specific types |
 | bare `int`, unvalidated version string | `*int32` + defaults |
 | `vcenterVersion: "7"\|"8"` enum — a closed set, and one string indexes *both* OVAs | `spec.media` with explicit `esxi`/`vcenter` OVF references. A new vSphere build needs no controller change and no frozen enum; mixed pairs (ESXi ≤ vCenter) are expressible; the version→URL mapping stays in the release step, where `VCENTER_VERSION` already lives. The CR records exactly which OVA ran, which a ConfigMap reference would not |
@@ -829,7 +838,7 @@ cat <<EOF | oc create -f -          # same shape as the Lease request: heredoc, 
 apiVersion: nested.openshift.io/v1alpha1
 kind: NestedEnvironment
 metadata:
-  generateName: nested-
+  name: ${CLUSTER_NAME}            # host names derive from it, and the Ansible used CLUSTER_NAME too
   namespace: ${NS}
   labels:
     boskos-lease-group: "${LEASED_RESOURCE}"
@@ -945,7 +954,7 @@ reconcile time and expensive to retrofit after a CI outage.
 | # | Condition | What happens | Cheapest defence |
 |---|---|---|---|
 | 1 | A reconcile blocks for 20–40 min on one OVA deploy or guest-IP wait | controller worker pool starves; every other CR queues behind one slow vCenter | never block: `RequeueAfter` + status patch, `MaxConcurrentReconciles` ≥ peak concurrent jobs (§5.5) |
-| 2 | 15 CRs hit the same leased vCenter at once | govmomi `TooManyTasks`, session throttling, synchronised retries | per-vCenter semaphore + jittered backoff; one client per vCenter, cached, not per reconcile |
+| 2 | 15 CRs hit the same leased vCenter at once | govmomi `TooManyTasks`, session throttling, synchronised retries | per-vCenter semaphore + jittered backoff; one client per vCenter, **cached**, not per reconcile. M0 opens no client, so nothing leaks yet; the cache lands with the first phase that does (M1) |
 | 3 | Controller restarts mid-wait (rollout, OOM) | in-memory requeue interval is lost; the CR sits in `Progressing` until the next resync | persist the next-poll time in `status.objects[].deadline`; re-list all non-`Ready` environments at `SetupWithManager` |
 | 4 | The step's `oc wait --timeout` expires first | job fails while the CR keeps provisioning an orphan; the next job reuses `CLUSTER_NAME` and collides | not left to step discipline: the step computes its wait from the CR itself — `oc get nestedenv -o jsonpath='{.spec.timeoutSeconds}'` + 10 min slack — and on expiry reports without deleting; the controller independently sets `Degraded`/`Timeout` at its own deadline, so the two cannot disagree |
 | 5 | Finalizer held while vCenter is unreachable | `oc delete` hangs, `ci-op-*` namespace wedges in `Terminating` | finalizer deadline → `Degraded`/`DeletingBlocked`, then release and hand the remainder to the sweep. Abandonment is *recoverable*, not lost: the sweep selects by the `nested.openshift.io/owner` label on the vSphere objects, so it needs no CR — which is the only reason releasing the finalizer is safe |

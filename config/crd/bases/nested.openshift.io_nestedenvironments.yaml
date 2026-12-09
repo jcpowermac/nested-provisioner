@@ -82,12 +82,29 @@ spec:
                   failureDomains describes each nested failure domain. One nested
                   datacenter and cluster are created per entry.
                 items:
-                  description: FailureDomain is one nested failure domain.
+                  description: |-
+                    FailureDomain is one nested failure domain.
+
+                    Datacenter and cluster are explicit rather than derived: production specs
+                    point several failure domains at the same datacenter and cluster (the
+                    host-groups platform file does exactly that), so a failure domain is a
+                    placement inside the nested inventory, not a datacenter of its own.
                   properties:
-                    name:
+                    cluster:
                       description: |-
-                        name is the failure domain name, used verbatim for the nested
-                        datacenter, cluster, resource pool and zone labels.
+                        cluster is the nested cluster this failure domain lives in, as a name or
+                        an inventory path. Several failure domains may share one.
+                      minLength: 1
+                      type: string
+                    datacenter:
+                      description: |-
+                        datacenter is the nested datacenter this failure domain lives in.
+                        Several failure domains may share one.
+                      minLength: 1
+                      type: string
+                    name:
+                      description: name is the failure domain name, used for zone
+                        labels and host groups.
                       minLength: 1
                       type: string
                     networks:
@@ -99,6 +116,8 @@ spec:
                       type: array
                       x-kubernetes-list-type: set
                   required:
+                  - cluster
+                  - datacenter
                   - name
                   - networks
                   type: object
@@ -185,6 +204,30 @@ spec:
                 format: int32
                 minimum: 60
                 type: integer
+              vcenter:
+                description: |-
+                  vcenter configures the nested vCenter appliance. When omitted the
+                  defaults match what the Ansible deployed: domain vsphere.local, tiny.
+                properties:
+                  deploymentOption:
+                    default: tiny
+                    description: |-
+                      deploymentOption is the vCenter t-shirt size, the
+                      DeploymentOption.value vApp property.
+                    enum:
+                    - tiny
+                    - small
+                    - medium
+                    - large
+                    - infrastructure
+                    type: string
+                  domain:
+                    default: vsphere.local
+                    description: domain is the SSO domain name, the `domain` vApp
+                      property.
+                    minLength: 1
+                    type: string
+                type: object
             required:
             - credentialsSecret
             - failureDomains
@@ -279,6 +322,12 @@ spec:
                   description: ObservedObject is one vSphere object owned by this
                     environment.
                   properties:
+                    address:
+                      description: |-
+                        address is the object's IP, for objects that have one. The per-host
+                        datastores are named Datastore-<host IP> by the Ansible, so this is what
+                        makes that name verifiable instead of assumed.
+                      type: string
                     conditions:
                       description: conditions describe this object's progress.
                       items:

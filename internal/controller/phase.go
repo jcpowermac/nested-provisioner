@@ -16,12 +16,34 @@ import (
 // FinalizerName holds an environment in place until its teardown has run.
 const FinalizerName = "nested.openshift.io/finalizer"
 
-// Reasons the reconciler itself produces. Phase failures carry the phase name
-// so CI can tell "the VM never got an IP" from "vCenter said no".
+// OwnerLabel is written on every vSphere object this operator creates, and is
+// the only thing teardown trusts.
+const OwnerLabel = "nested.openshift.io/owner"
+
+// TeardownDeadlineAnnotation is stamped on the object the first time teardown is
+// blocked. Past it the finalizer is released and the label sweep takes over, so
+// an unreachable vCenter can never wedge a namespace (design §14.5).
+const TeardownDeadlineAnnotation = "nested.openshift.io/teardown-deadline"
+
 const (
-	ReasonInvalidSpec     = "InvalidSpec"
-	ReasonPhaseFailed     = "PhaseFailed"
-	ReasonDeletingBlocked = "DeletingBlocked"
+	// pollInterval is how often a Ready environment is re-checked. Without it a
+	// controller has no way to notice drift, a deleted VM or an expired lease.
+	pollInterval = 5 * time.Minute
+	// blockRequeue is how long a failed or blocked environment waits.
+	blockRequeue = 2 * time.Minute
+	// teardownGrace is how long teardown may stay blocked before the finalizer
+	// is released to the sweep.
+	teardownGrace = 30 * time.Minute
+	// defaultTimeoutSeconds mirrors the CRD default, for objects created before
+	// defaulting ran.
+	defaultTimeoutSeconds = 5400
+)
+
+// Reasons the reconciler itself produces. Phase failures carry the phase name so
+// CI can tell "the VM never got an IP" from "vCenter said no".
+const (
+	ReasonInvalidSpec = "InvalidSpec"
+	ReasonPhaseFailed = "PhaseFailed"
 )
 
 // Result is what a phase reports back. A phase converges as much as it can and
@@ -29,12 +51,21 @@ const (
 type Result struct {
 	// Done is true when this phase has nothing left to converge.
 	Done bool
-	// RequeueAfter asks to be called again, for phases that are waiting on
-	// something (a guest IP, a task). Zero means "no opinion".
+	// RequeueAfter asks to be called again, for phases waiting on something
+	// (a guest IP, a task). Zero means "no opinion".
 	RequeueAfter time.Duration
 	// Objects is the observed state of the vSphere objects this phase owns,
 	// folded into status.objects.
 	Objects []v1alpha1.ObservedObject
+}
+
+// DeleteScope is what teardown needs. Topology may be nil when the spec is
+// invalid; deletion then works from the environment name and OwnerLabel alone,
+// which is the reason a bad spec can never make an object undeletable.
+type DeleteScope struct {
+	Environment string
+	OwnerLabel  string
+	Topology    *platform.Topology
 }
 
 // Phase is one ordered unit of convergence.
@@ -43,9 +74,9 @@ type Phase interface {
 	Name() string
 	// Reconcile converges the phase. It must be idempotent and must not block.
 	Reconcile(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) (Result, error)
-	// Delete removes what this phase created, in whatever order the phase
-	// needs. Deletion is driven by the finalizer, not by a caller.
-	Delete(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) error
+	// Delete removes what this phase created. It must be idempotent: a retried
+	// teardown, or a teardown after a partial one, is normal.
+	Delete(ctx context.Context, env *v1alpha1.NestedEnvironment, scope *DeleteScope) error
 }
 
 // setCondition updates or inserts a condition, preserving lastTransitionTime
@@ -57,17 +88,19 @@ func setCondition(env *v1alpha1.NestedEnvironment, cond metav1.Condition) {
 	meta.SetStatusCondition(&env.Status.Conditions, cond)
 }
 
-// objectIndex merges observed objects by kind+name, keeping the list stable so
-// status does not churn between reconciles.
-func objectIndex(env *v1alpha1.NestedEnvironment, objects []v1alpha1.ObservedObject) []v1alpha1.ObservedObject {
-	if len(objects) == 0 {
-		return env.Status.Objects
-	}
+// mergeObjects folds this pass's observations into status.objects.
+//
+// When complete is true the list is pruned to what was reported, so an object
+// deleted from vSphere does not linger in status forever. On a partial pass the
+// previous entries are kept, because the phases that did not run still own them.
+func mergeObjects(previous, observed []v1alpha1.ObservedObject, complete bool) []v1alpha1.ObservedObject {
 	merged := map[string]v1alpha1.ObservedObject{}
-	for _, o := range env.Status.Objects {
-		merged[o.Kind+"/"+o.Name] = o
+	if !complete {
+		for _, o := range previous {
+			merged[o.Kind+"/"+o.Name] = o
+		}
 	}
-	for _, o := range objects {
+	for _, o := range observed {
 		merged[o.Kind+"/"+o.Name] = o
 	}
 	keys := make([]string, 0, len(merged))
@@ -82,13 +115,17 @@ func objectIndex(env *v1alpha1.NestedEnvironment, objects []v1alpha1.ObservedObj
 	return out
 }
 
-// minimumRequeue returns the smallest non-zero requeue the phases asked for.
-func minimumRequeue(results []Result) time.Duration {
+// minimumRequeue returns the smallest non-zero requeue the phases asked for, or
+// fallback when they asked for none.
+func minimumRequeue(results []Result, fallback time.Duration) time.Duration {
 	var min time.Duration
 	for _, r := range results {
 		if r.RequeueAfter > 0 && (min == 0 || r.RequeueAfter < min) {
 			min = r.RequeueAfter
 		}
+	}
+	if min == 0 {
+		return fallback
 	}
 	return min
 }
@@ -98,6 +135,16 @@ func (r *Reconciler) now() time.Time {
 		return r.Clock()
 	}
 	return time.Now()
+}
+
+// deadline returns the whole-environment deadline: creation time plus the
+// spec's timeout, defaulted.
+func deadline(env *v1alpha1.NestedEnvironment) time.Time {
+	seconds := int32(defaultTimeoutSeconds)
+	if env.Spec.TimeoutSeconds != nil && *env.Spec.TimeoutSeconds > 0 {
+		seconds = *env.Spec.TimeoutSeconds
+	}
+	return env.CreationTimestamp.Add(time.Duration(seconds) * time.Second)
 }
 
 func phaseNames(phases []Phase) string {

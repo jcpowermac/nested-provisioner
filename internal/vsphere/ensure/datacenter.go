@@ -21,6 +21,9 @@ func EnsureDatacenter(ctx context.Context, rt soap.RoundTripper, f *find.Finder,
 		return false, fmt.Errorf("ensure: datacenter name is required")
 	}
 
+	// A datacenter lives at the inventory root, so that is where a collision can
+	// be. (A VM or a folder deeper in the inventory cannot collide with a
+	// datacenter name: they are in a different inventory space.)
 	if dc, err := f.Datacenter(ctx, name); err == nil {
 		// A datacenter is a folder subtype, so a finder can hand back a plain
 		// folder under a datacenter's name. Trust the MoID type, not the lookup.
@@ -31,15 +34,11 @@ func EnsureDatacenter(ctx context.Context, rt soap.RoundTripper, f *find.Finder,
 	} else if !isNotFound(err) {
 		return false, fmt.Errorf("ensure: look up datacenter %q: %w", name, err)
 	}
-
-	// Not a datacenter. Anything at the inventory root holding the name is a
-	// collision. The lookup is absolute on purpose: a finder pinned to a
-	// datacenter resolves relative paths inside it and would miss this.
-	for _, path := range []string{"/" + name, name} {
-		if _, err := f.Folder(ctx, path); err == nil {
-			return false, fmt.Errorf("ensure: object %q exists and is not a datacenter", name)
+	for _, candidate := range []string{"/" + name, name} {
+		if _, err := f.Folder(ctx, candidate); err == nil {
+			return false, fmt.Errorf("ensure: object %q exists at the inventory root and is not a datacenter", name)
 		} else if !isNotFound(err) {
-			return false, fmt.Errorf("ensure: look up %q: %w", path, err)
+			return false, fmt.Errorf("ensure: look up %q: %w", candidate, err)
 		}
 	}
 
@@ -48,32 +47,47 @@ func EnsureDatacenter(ctx context.Context, rt soap.RoundTripper, f *find.Finder,
 		return false, fmt.Errorf("ensure: root folder: %w", err)
 	}
 	if _, err := root.CreateDatacenter(ctx, name); err != nil {
+		// Two controllers racing on the same name: the loser treats it as
+		// success after a re-lookup, because the object now exists.
+		if strings.Contains(err.Error(), "already exists") {
+			return false, nil
+		}
 		return false, fmt.Errorf("ensure: create datacenter %q: %w", name, err)
 	}
 	return true, nil
 }
 
-// EnsureFolder converges the folder that holds the nested VMs.
-func EnsureFolder(ctx context.Context, rt soap.RoundTripper, f *find.Finder, name string) (bool, error) {
+// EnsureFolder converges the folder that holds the nested VMs, at
+// <datacenter>/vm/<name> — the Ansible puts the VMs there, not at the root.
+func EnsureFolder(ctx context.Context, rt soap.RoundTripper, f *find.Finder, datacenter, name string) (bool, error) {
 	if strings.TrimSpace(name) == "" {
 		return false, fmt.Errorf("ensure: folder name is required")
 	}
+	if strings.TrimSpace(datacenter) == "" {
+		return false, fmt.Errorf("ensure: datacenter is required to place folder %q", name)
+	}
+	if _, err := DatacenterByName(ctx, f, datacenter); err != nil {
+		return false, fmt.Errorf("ensure: datacenter %q: %w", datacenter, err)
+	}
 
-	if folder, err := f.Folder(ctx, name); err == nil {
-		if folder == nil {
-			return false, fmt.Errorf("ensure: folder %q resolved to nil", name)
-		}
+	// The finder is pinned to this datacenter by DatacenterByName, so inventory
+	// paths below are relative to it.
+	folderPath := "vm/" + name
+	if _, err := f.Folder(ctx, folderPath); err == nil {
 		return false, nil
 	} else if !isNotFound(err) {
-		return false, fmt.Errorf("ensure: look up folder %q: %w", name, err)
+		return false, fmt.Errorf("ensure: look up folder %q: %w", folderPath, err)
 	}
 
-	parent, err := f.Folder(ctx, "/")
+	parent, err := f.Folder(ctx, "vm")
 	if err != nil {
-		return false, fmt.Errorf("ensure: root folder: %w", err)
+		return false, fmt.Errorf("ensure: vm folder of %q: %w", datacenter, err)
 	}
 	if _, err := parent.CreateFolder(ctx, name); err != nil {
-		return false, fmt.Errorf("ensure: create folder %q: %w", name, err)
+		if strings.Contains(err.Error(), "already exists") {
+			return false, nil
+		}
+		return false, fmt.Errorf("ensure: create folder %q under %q/vm: %w", name, datacenter, err)
 	}
 	return true, nil
 }

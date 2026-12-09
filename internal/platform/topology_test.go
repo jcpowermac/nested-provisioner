@@ -27,8 +27,8 @@ func env() *v1alpha1.NestedEnvironment {
 			DatastoreSharing:      "Shared",
 			TimeoutSeconds:        i32(5400),
 			FailureDomains: []v1alpha1.FailureDomain{
-				{Name: "zone-1", Networks: []string{"VM Network"}},
-				{Name: "zone-2", Networks: []string{"VM Network", "secondary"}},
+				{Name: "zone-1", Datacenter: "cidatacenter-nested-0", Cluster: "cicluster-nested-0", Networks: []string{"VM Network"}},
+				{Name: "zone-2", Datacenter: "cidatacenter-nested-1", Cluster: "cicluster-nested-3", Networks: []string{"VM Network", "secondary"}},
 			},
 		},
 	}
@@ -152,6 +152,8 @@ func TestDeriveRejectsInvalidSpec(t *testing.T) {
 		{"no failure domains", func(e *v1alpha1.NestedEnvironment) { e.Spec.FailureDomains = nil }, "failureDomains"},
 		{"failure domain without name", func(e *v1alpha1.NestedEnvironment) { e.Spec.FailureDomains[0].Name = "" }, "name"},
 		{"failure domain without networks", func(e *v1alpha1.NestedEnvironment) { e.Spec.FailureDomains[0].Networks = nil }, "networks"},
+		{"failure domain without datacenter", func(e *v1alpha1.NestedEnvironment) { e.Spec.FailureDomains[0].Datacenter = "" }, "datacenter"},
+		{"failure domain without cluster", func(e *v1alpha1.NestedEnvironment) { e.Spec.FailureDomains[0].Cluster = "" }, "cluster"},
 		{"duplicate failure domain names", func(e *v1alpha1.NestedEnvironment) { e.Spec.FailureDomains[1].Name = "zone-1" }, "duplicate"},
 		{"missing esxi ovf", func(e *v1alpha1.NestedEnvironment) { e.Spec.Media.ESXi.OVFURL = "" }, "media.esxi.ovfURL"},
 		{"missing vcenter ovf", func(e *v1alpha1.NestedEnvironment) { e.Spec.Media.VCenter.OVFURL = "" }, "media.vcenter.ovfURL"},
@@ -201,11 +203,81 @@ func TestDeriveAllowsMixedVersions(t *testing.T) {
 	}
 }
 
-func TestVersionMajor(t *testing.T) {
-	cases := map[string]int{"7.0u3q": 7, "8.0u2c": 8, "9": 9, "": 0, "future": 0}
-	for in, want := range cases {
-		if got := versionMajor(in); got != want {
-			t.Errorf("versionMajor(%q) = %d, want %d", in, got, want)
+func TestVersionParsing(t *testing.T) {
+	cases := []struct {
+		in              string
+		major, minor    int
+		patch           int
+		known           bool
+	}{
+		{"7.0u3q", 7, 0, 3, true},
+		{"8.0u2c", 8, 0, 2, true},
+		{"7.0.3.01400-22617221", 7, 0, 3, true},
+		{"8.0.2.00100-22617221", 8, 0, 2, true},
+		{"9", 9, 0, 0, true},
+		{"", 0, 0, 0, false},
+		{"future", 0, 0, 0, false},
+	}
+	for _, tc := range cases {
+		got := version(tc.in)
+		if got.known != tc.known || got.major != tc.major || got.minor != tc.minor || got.patch != tc.patch {
+			t.Errorf("version(%q) = %+v, want {%d %d %d known=%v}", tc.in, got, tc.major, tc.minor, tc.patch, tc.known)
 		}
+	}
+}
+
+// A newer patch of an older major must not pass as "older": compare all parts.
+func TestVersionComparison(t *testing.T) {
+	if version("8.0u3").newerThan(version("8.0u2c")) != true {
+		t.Error("8.0u3 should be newer than 8.0u2c")
+	}
+	if version("7.0u3q").newerThan(version("8.0u2c")) {
+		t.Error("7.0u3q must not be newer than 8.0u2c")
+	}
+	if version("").newerThan(version("8.0.2")) || version("8.0.2").newerThan(version("")) {
+		t.Error("unknown versions must not be comparable")
+	}
+}
+
+// Production host-groups specs point several failure domains at one datacenter
+// and one cluster (ipi-conf-vsphere-nested-host-groups-commands.py). The derived
+// topology must not invent a datacenter or cluster per failure domain.
+func TestDeriveSharedDatacenterAndCluster(t *testing.T) {
+	e := env()
+	e.Spec.FailureDomains = []v1alpha1.FailureDomain{
+		{Name: "zone-1", Datacenter: "cidatacenter-nested-0", Cluster: "cicluster-nested-0", Networks: []string{"VM Network"}},
+		{Name: "zone-2", Datacenter: "cidatacenter-nested-0", Cluster: "cicluster-nested-0", Networks: []string{"VM Network"}},
+	}
+	e.Spec.HostsPerFailureDomain = i32(1)
+	top, err := Derive(e)
+	if err != nil {
+		t.Fatalf("Derive: %v", err)
+	}
+	if len(top.Datacenters) != 1 || top.Datacenters[0] != "cidatacenter-nested-0" {
+		t.Fatalf("Datacenters = %v, want exactly cidatacenter-nested-0", top.Datacenters)
+	}
+	if len(top.Clusters) != 2 {
+		t.Fatalf("Clusters should stay per failure domain, got %v", top.Clusters)
+	}
+	if unique := top.UniqueClusters(); len(unique) != 1 || unique[0] != "cicluster-nested-0" {
+		t.Fatalf("UniqueClusters = %v, want exactly cicluster-nested-0", unique)
+	}
+	// The two failure domains still produce distinct hosts, in one cluster.
+	if len(top.Hosts) != 2 {
+		t.Fatalf("Hosts = %v, want 2", top.Hosts)
+	}
+	if got := top.HostsByFailureDomain()["zone-2"][0]; got != "ci-op-abc-12345-2" {
+		t.Errorf("zone-2 host = %q, want ci-op-abc-12345-2", got)
+	}
+}
+
+// Clusters are index aligned with failure domains, and each must be its own.
+func TestDeriveClustersPerFailureDomain(t *testing.T) {
+	top, err := Derive(env())
+	if err != nil {
+		t.Fatalf("Derive: %v", err)
+	}
+	if len(top.Clusters) != 2 || top.Clusters[0] != "cicluster-nested-0" || top.Clusters[1] != "cicluster-nested-3" {
+		t.Fatalf("Clusters = %v, want [cicluster-nested-0 cicluster-nested-3]", top.Clusters)
 	}
 }

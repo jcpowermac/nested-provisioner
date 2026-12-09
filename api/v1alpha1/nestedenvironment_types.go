@@ -66,6 +66,11 @@ type NestedEnvironmentSpec struct {
 	// +required
 	Media MediaSpec `json:"media"`
 
+	// vcenter configures the nested vCenter appliance. When omitted the
+	// defaults match what the Ansible deployed: domain vsphere.local, tiny.
+	// +optional
+	VCenter VCenterOptions `json:"vcenter,omitempty"`
+
 	// hostsPerFailureDomain is how many ESXi hosts to deploy in each failure
 	// domain. When omitted, one host per failure domain is deployed.
 	// +optional
@@ -121,13 +126,45 @@ type OVFSource struct {
 	Version string `json:"version,omitempty"`
 }
 
+// VCenterOptions configures the nested vCenter appliance.
+type VCenterOptions struct {
+	// domain is the SSO domain name, the `domain` vApp property.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:default:="vsphere.local"
+	Domain string `json:"domain,omitempty"`
+
+	// deploymentOption is the vCenter t-shirt size, the
+	// DeploymentOption.value vApp property.
+	// +optional
+	// +kubebuilder:validation:Enum:=tiny;small;medium;large;infrastructure
+	// +kubebuilder:default:=tiny
+	DeploymentOption string `json:"deploymentOption,omitempty"`
+}
+
 // FailureDomain is one nested failure domain.
+//
+// Datacenter and cluster are explicit rather than derived: production specs
+// point several failure domains at the same datacenter and cluster (the
+// host-groups platform file does exactly that), so a failure domain is a
+// placement inside the nested inventory, not a datacenter of its own.
 type FailureDomain struct {
-	// name is the failure domain name, used verbatim for the nested
-	// datacenter, cluster, resource pool and zone labels.
+	// name is the failure domain name, used for zone labels and host groups.
 	// +required
 	// +kubebuilder:validation:MinLength=1
 	Name string `json:"name"`
+
+	// datacenter is the nested datacenter this failure domain lives in.
+	// Several failure domains may share one.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	Datacenter string `json:"datacenter"`
+
+	// cluster is the nested cluster this failure domain lives in, as a name or
+	// an inventory path. Several failure domains may share one.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	Cluster string `json:"cluster"`
 
 	// networks are the portgroups the nested hosts attach to, in order.
 	// +required
@@ -219,6 +256,12 @@ type ObservedObject struct {
 	// managedObjectID is the vSphere MoID once the object exists.
 	// +optional
 	ManagedObjectID string `json:"managedObjectID,omitempty"`
+
+	// address is the object's IP, for objects that have one. The per-host
+	// datastores are named Datastore-<host IP> by the Ansible, so this is what
+	// makes that name verifiable instead of assumed.
+	// +optional
+	Address string `json:"address,omitempty"`
 
 	// deadline is when the current wait on this object gives up.
 	// +optional
