@@ -1,0 +1,120 @@
+package vsphere
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+// DefaultCacheTTL bounds how long a connection is reused before it is replaced.
+// vCenter sessions idle out server-side; a fresh client every TTL is cheaper
+// than discovering a dead one mid-deploy.
+const DefaultCacheTTL = 30 * time.Minute
+
+// CacheOptions configures a Cache.
+type CacheOptions struct {
+	// TTL is how long a client is reused. Zero means DefaultCacheTTL.
+	TTL time.Duration
+	// Now is injectable for tests.
+	Now func() time.Time
+}
+
+type cacheEntry struct {
+	client  *Client
+	expires time.Time
+}
+
+// Cache holds one client per vCenter, because a client per reconcile leaks a
+// keepalive goroutine and a vCenter session every pass: fifteen concurrent
+// environments would exhaust SessionManager (design §14.2, §14.10).
+//
+// The key is URL+username. A rotated password therefore keeps the old key, which
+// is deliberate: the caller Invalidates on an auth failure, and that is the only
+// moment the cache knows the credential changed.
+type Cache struct {
+	ttl time.Duration
+	now func() time.Time
+
+	mu      sync.Mutex
+	entries map[string]*cacheEntry
+}
+
+// NewCache returns a cache. Close it on shutdown so sessions are logged out.
+func NewCache(opts CacheOptions) *Cache {
+	c := &Cache{ttl: opts.TTL, now: opts.Now, entries: map[string]*cacheEntry{}}
+	if c.ttl <= 0 {
+		c.ttl = DefaultCacheTTL
+	}
+	if c.now == nil {
+		c.now = time.Now
+	}
+	return c
+}
+
+func cacheKey(cfg Config) string { return cfg.URL + "\x00" + cfg.Username }
+
+// Get returns a cached client or connects a new one.
+func (c *Cache) Get(ctx context.Context, cfg Config) (*Client, error) {
+	key := cacheKey(cfg)
+
+	c.mu.Lock()
+	if e, ok := c.entries[key]; ok {
+		if c.now().Before(e.expires) {
+			c.mu.Unlock()
+			return e.client, nil
+		}
+		delete(c.entries, key)
+		c.mu.Unlock()
+		// Expired: log out outside the lock.
+		e.client.Logout(ctx)
+	} else {
+		c.mu.Unlock()
+	}
+
+	client, err := New(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	c.mu.Lock()
+	// Another goroutine may have connected while we were dialling; keep one.
+	if e, ok := c.entries[key]; ok && c.now().Before(e.expires) {
+		c.mu.Unlock()
+		client.Logout(ctx)
+		return e.client, nil
+	}
+	c.entries[key] = &cacheEntry{client: client, expires: c.now().Add(c.ttl)}
+	c.mu.Unlock()
+	return client, nil
+}
+
+// Invalidate drops the client for cfg and logs it out. Call it on an auth
+// failure so the next Get reconnects with the current Secret.
+func (c *Cache) Invalidate(cfg Config) {
+	key := cacheKey(cfg)
+	c.mu.Lock()
+	e, ok := c.entries[key]
+	delete(c.entries, key)
+	c.mu.Unlock()
+	if ok {
+		e.client.Logout(context.Background())
+	}
+}
+
+// Len is the number of cached clients, for tests and metrics.
+func (c *Cache) Len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.entries)
+}
+
+// Close logs out every cached client. Safe to call more than once.
+func (c *Cache) Close(ctx context.Context) {
+	c.mu.Lock()
+	entries := c.entries
+	c.entries = map[string]*cacheEntry{}
+	c.mu.Unlock()
+	for _, e := range entries {
+		e.client.Logout(ctx)
+	}
+}

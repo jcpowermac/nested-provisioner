@@ -1,0 +1,104 @@
+package vsphere
+
+import (
+	"context"
+	"testing"
+	"time"
+)
+
+// The cache exists because a client per reconcile leaks a keepalive goroutine
+// and a vCenter session every pass (design §14.2, §14.10).
+func TestCacheReusesAClient(t *testing.T) {
+	cfg := cfgFor(t, startVCSim(t))
+	fixed := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	c := NewCache(CacheOptions{TTL: 10 * time.Minute, Now: func() time.Time { return fixed }})
+	defer c.Close(context.Background())
+
+	a, err := c.Get(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("first Get: %v", err)
+	}
+	b, err := c.Get(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("second Get: %v", err)
+	}
+	if a != b {
+		t.Fatal("cache returned two different clients for the same config")
+	}
+	if got := c.Len(); got != 1 {
+		t.Errorf("cache holds %d entries, want 1", got)
+	}
+}
+
+func TestCacheExpires(t *testing.T) {
+	cfg := cfgFor(t, startVCSim(t))
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	c := NewCache(CacheOptions{TTL: time.Minute, Now: func() time.Time { return now }})
+	defer c.Close(context.Background())
+
+	a, err := c.Get(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("first Get: %v", err)
+	}
+	now = now.Add(2 * time.Minute)
+	b, err := c.Get(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Get after expiry: %v", err)
+	}
+	if a == b {
+		t.Fatal("cache returned the expired client")
+	}
+}
+
+// A rotated credential must not keep serving the old client: the caller
+// invalidates and the next Get reconnects.
+func TestCacheInvalidate(t *testing.T) {
+	cfg := cfgFor(t, startVCSim(t))
+	c := NewCache(CacheOptions{TTL: time.Hour})
+	defer c.Close(context.Background())
+
+	a, err := c.Get(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("first Get: %v", err)
+	}
+	c.Invalidate(cfg)
+	b, err := c.Get(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Get after invalidate: %v", err)
+	}
+	if a == b {
+		t.Fatal("cache served the invalidated client")
+	}
+}
+
+func TestCacheDoesNotCrossVCenters(t *testing.T) {
+	cfg1 := cfgFor(t, startVCSim(t))
+	cfg2 := cfgFor(t, startVCSim(t))
+	c := NewCache(CacheOptions{TTL: time.Hour})
+	defer c.Close(context.Background())
+
+	a, err := c.Get(context.Background(), cfg1)
+	if err != nil {
+		t.Fatalf("Get cfg1: %v", err)
+	}
+	b, err := c.Get(context.Background(), cfg2)
+	if err != nil {
+		t.Fatalf("Get cfg2: %v", err)
+	}
+	if a == b {
+		t.Fatal("two vCenters share one client")
+	}
+	if got := c.Len(); got != 2 {
+		t.Errorf("cache holds %d entries, want 2", got)
+	}
+}
+
+func TestCacheCloseIsIdempotent(t *testing.T) {
+	cfg := cfgFor(t, startVCSim(t))
+	c := NewCache(CacheOptions{TTL: time.Hour})
+	if _, err := c.Get(context.Background(), cfg); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	c.Close(context.Background())
+	c.Close(context.Background())
+}

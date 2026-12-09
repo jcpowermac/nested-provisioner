@@ -1,0 +1,271 @@
+package vm
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/vmware/govmomi"
+	"github.com/vmware/govmomi/find"
+	"github.com/vmware/govmomi/vim25/mo"
+	"github.com/vmware/govmomi/object"
+	"github.com/vmware/govmomi/simulator"
+	vimtypes "github.com/vmware/govmomi/vim25/types"
+)
+
+// startVCSim brings up a model with one existing VM to clone from.
+func startVCSim(t *testing.T) (*object.Datacenter, *find.Finder, []*object.VirtualMachine) {
+	t.Helper()
+	m := simulator.VPX()
+	m.Datacenter = 1
+	m.Cluster = 1
+	m.Host = 2
+	m.Machine = 1 // one VM we can use as the template
+	if err := m.Create(); err != nil {
+		t.Fatalf("vcsim model: %v", err)
+	}
+	srv := m.Service.NewServer()
+	t.Cleanup(srv.Close)
+
+	c, err := govmomi.NewClient(context.Background(), srv.URL, true)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	f := find.NewFinder(c.Client, false)
+	dc, err := f.Datacenter(context.Background(), "DC0")
+	if err != nil {
+		t.Fatalf("datacenter: %v", err)
+	}
+	f.SetDatacenter(dc)
+	// The vms phase ensures this folder before cloning; here the test does it.
+	folders, err := dc.Folders(context.Background())
+	if err != nil {
+		t.Fatalf("folders: %v", err)
+	}
+	if _, err := folders.VmFolder.CreateFolder(context.Background(), "nested"); err != nil {
+		t.Fatalf("create vm folder: %v", err)
+	}
+
+	all, err := f.VirtualMachineList(context.Background(), "*")
+	if err != nil || len(all) == 0 {
+		t.Fatalf("template VMs: %v (%d)", err, len(all))
+	}
+	return dc, f, all
+}
+
+func specFor(template string) CloneSpec {
+	return CloneSpec{
+		Name:           "ci-op-abc-12345-1",
+		TemplatePath:   template,
+		Datacenter:     "DC0",
+		Cluster:        "DC0_C0",
+		Folder:         "vm/nested",
+		Datastore:      "",
+		CPUs:           4,
+		CoresPerSocket: 4,
+		MemoryMiB:      8192,
+		NestedHV:       true,
+		Networks:       []string{"DC0_DVPG0"},
+		DiskUnit:       0,
+		DiskBytes:      1024 * 1024 * 1024 * 1024, // 1 TiB, the unit-2 data disk
+	}
+}
+
+func TestCloneFromTemplateCreates(t *testing.T) {
+	_, f, templates := startVCSim(t)
+	ctx := context.Background()
+	spec := specFor(templates[0].Name())
+
+	vm, created, err := CloneFromTemplate(ctx, f, spec)
+	if err != nil {
+		t.Fatalf("CloneFromTemplate: %v", err)
+	}
+	if !created {
+		t.Fatal("CloneFromTemplate reported created=false for a missing VM")
+	}
+	if vm == nil || vm.Name() != spec.Name {
+		t.Fatalf("clone = %v, want %q", vm, spec.Name)
+	}
+
+	// The nested host needs hw v21, nested-HV and high shares: these are the
+	// fields the Ansible sets and that are easy to lose (Appendix A rows 4-5).
+	var props mo.VirtualMachine
+	if err := vm.Properties(ctx, vm.Reference(), []string{"config"}, &props); err != nil {
+		t.Fatalf("properties: %v", err)
+	}
+	if props.Config == nil {
+		t.Fatal("cloned VM has no config")
+	}
+	// vcsim clones at the template's hardware version whatever the spec asks, so
+	// version is asserted in TestConfigSpec; on a real vCenter the clone honours
+	// it. CPU and memory are applied by vcsim and asserted here.
+	if props.Config.Version == "" {
+		t.Error("cloned VM has no hardware version at all")
+	}
+	if props.Config.Hardware.NumCPU != spec.CPUs {
+		t.Errorf("numCPU = %d, want %d", props.Config.Hardware.NumCPU, spec.CPUs)
+	}
+	if int64(props.Config.Hardware.MemoryMB) != spec.MemoryMiB {
+		t.Errorf("memoryMB = %d, want %d", props.Config.Hardware.MemoryMB, spec.MemoryMiB)
+	}
+	// Nested virtualisation is what makes an ESXi guest possible at all.
+	foundVVTD := false
+	for _, kv := range props.Config.ExtraConfig {
+		if opt, ok := kv.(*vimtypes.OptionValue); ok && opt.Key == "vvtd.enabled" {
+			foundVVTD = true
+		}
+	}
+	if !foundVVTD {
+		t.Error("cloned VM is missing the vvtd.enabled extraConfig")
+	}
+}
+
+func TestCloneFromTemplateIsIdempotent(t *testing.T) {
+	_, f, templates := startVCSim(t)
+	ctx := context.Background()
+	spec := specFor(templates[0].Name())
+
+	if _, _, err := CloneFromTemplate(ctx, f, spec); err != nil {
+		t.Fatalf("first clone: %v", err)
+	}
+	_, created, err := CloneFromTemplate(ctx, f, spec)
+	if err != nil {
+		t.Fatalf("second clone: %v", err)
+	}
+	if created {
+		t.Fatal("second clone reported created=true; not idempotent")
+	}
+}
+
+func TestCloneFromTemplateRequiresAName(t *testing.T) {
+	_, f, _ := startVCSim(t)
+	if _, _, err := CloneFromTemplate(context.Background(), f, CloneSpec{}); err == nil {
+		t.Fatal("CloneFromTemplate accepted an empty spec")
+	}
+}
+
+func TestResizeDisk(t *testing.T) {
+	_, f, templates := startVCSim(t)
+	ctx := context.Background()
+	spec := specFor(templates[0].Name())
+	vm, _, err := CloneFromTemplate(ctx, f, spec)
+	if err != nil {
+		t.Fatalf("clone: %v", err)
+	}
+
+	disks, err := Disks(ctx, vm)
+	if err != nil {
+		t.Fatalf("Disks: %v", err)
+	}
+	if len(disks) == 0 {
+		t.Fatal("cloned VM has no disks")
+	}
+	unit := disks[0].UnitNumber
+
+	want := int64(2 * 1024 * 1024 * 1024 * 1024) // 2 TiB
+	if err := ResizeDisk(ctx, vm, unit, want); err != nil {
+		t.Fatalf("ResizeDisk: %v", err)
+	}
+	after, err := Disks(ctx, vm)
+	if err != nil {
+		t.Fatalf("Disks after resize: %v", err)
+	}
+	for _, d := range after {
+		if d.UnitNumber == unit {
+			if d.CapacityBytes != want {
+				t.Errorf("disk %d capacity = %d, want %d", unit, d.CapacityBytes, want)
+			}
+		}
+	}
+}
+
+func TestResizeDiskRejectsMissingUnit(t *testing.T) {
+	_, f, templates := startVCSim(t)
+	ctx := context.Background()
+	spec := specFor(templates[0].Name())
+	vm, _, err := CloneFromTemplate(ctx, f, spec)
+	if err != nil {
+		t.Fatalf("clone: %v", err)
+	}
+	err = ResizeDisk(ctx, vm, 7, 1<<40)
+	if err == nil {
+		t.Fatal("ResizeDisk accepted a unit that does not exist")
+	}
+	if !strings.Contains(err.Error(), "7") {
+		t.Errorf("error %q does not name the disk unit", err)
+	}
+}
+
+func TestPowerOnAndState(t *testing.T) {
+	_, f, templates := startVCSim(t)
+	ctx := context.Background()
+	spec := specFor(templates[0].Name())
+	vm, _, err := CloneFromTemplate(ctx, f, spec)
+	if err != nil {
+		t.Fatalf("clone: %v", err)
+	}
+
+	state, err := State(ctx, vm)
+	if err != nil {
+		t.Fatalf("State: %v", err)
+	}
+	if state != vimtypes.VirtualMachinePowerStatePoweredOff {
+		t.Fatalf("fresh clone is %s, want poweredOff", state)
+	}
+
+	if err := PowerOn(ctx, vm); err != nil {
+		t.Fatalf("PowerOn: %v", err)
+	}
+	state, err = State(ctx, vm)
+	if err != nil {
+		t.Fatalf("State after power on: %v", err)
+	}
+	if state != vimtypes.VirtualMachinePowerStatePoweredOn {
+		t.Fatalf("state = %s, want poweredOn", state)
+	}
+
+	// Powering on twice must be a no-op, because a retried reconcile will.
+	if err := PowerOn(ctx, vm); err != nil {
+		t.Fatalf("second PowerOn: %v", err)
+	}
+}
+
+// The hardware intent is asserted here rather than through vcsim, which does not
+// model every field: hw v21, nested-HV and high shares are the easy-to-lose
+// parity rows (Appendix A 4-5).
+func TestConfigSpec(t *testing.T) {
+	spec := specFor("template")
+	cfg := configSpec(spec)
+
+	if cfg.Version != HardwareVersion21 {
+		t.Errorf("Version = %q, want %q", cfg.Version, HardwareVersion21)
+	}
+	if cfg.NumCPUs != spec.CPUs || cfg.NumCoresPerSocket == nil || *cfg.NumCoresPerSocket != spec.CoresPerSocket {
+		t.Errorf("cpu = %d cores=%v, want %d/%d", cfg.NumCPUs, cfg.NumCoresPerSocket, spec.CPUs, spec.CoresPerSocket)
+	}
+	if cfg.MemoryMB != spec.MemoryMiB {
+		t.Errorf("MemoryMB = %d, want %d", cfg.MemoryMB, spec.MemoryMiB)
+	}
+	if cfg.CpuAllocation == nil || cfg.CpuAllocation.Shares == nil || cfg.CpuAllocation.Shares.Level != vimtypes.SharesLevelHigh {
+		t.Error("cpu shares are not high")
+	}
+	if cfg.MemoryAllocation == nil || cfg.MemoryAllocation.Shares == nil || cfg.MemoryAllocation.Shares.Level != vimtypes.SharesLevelHigh {
+		t.Error("memory shares are not high")
+	}
+	keys := map[string]string{}
+	for _, kv := range cfg.ExtraConfig {
+		if opt, ok := kv.(*vimtypes.OptionValue); ok {
+			keys[opt.Key] = fmt.Sprint(opt.Value)
+		}
+	}
+	if keys["vvtd.enabled"] != "TRUE" || keys["vhv.enable"] != "TRUE" {
+		t.Errorf("nested virtualisation extraConfig = %v, want vvtd.enable and vhv.enable TRUE", keys)
+	}
+
+	off := specFor("template")
+	off.NestedHV = false
+	if got := configSpec(off); len(got.ExtraConfig) != 0 {
+		t.Errorf("extraConfig set without NestedHV: %v", got.ExtraConfig)
+	}
+}
