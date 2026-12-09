@@ -12,6 +12,11 @@ import (
 
 func strptr(s string) *string { return &s }
 func i32ptr(i int32) *int32   { return &i }
+
+// vCenterOptions keeps the fixture readable.
+func v1alpha1VCenterOptions() VCenterOptions {
+	return VCenterOptions{Domain: "vsphere.local", DeploymentOption: "tiny"}
+}
 func full() *NestedEnvironment {
 	now := metav1.Now()
 	return &NestedEnvironment{
@@ -23,11 +28,12 @@ func full() *NestedEnvironment {
 				ESXi:    OVFSource{OVFURL: "http://ova-host/ESXi.ova", Version: "7.0u3q"},
 				VCenter: OVFSource{OVFURL: "http://ova-host/VCSA.ova", Version: "8.0u2c"},
 			},
+			VCenter: v1alpha1VCenterOptions(),
 			HostsPerFailureDomain: i32ptr(2),
 			DatastoreSharing:      "Shared",
 			TimeoutSeconds:        i32ptr(5400),
 			FailureDomains: []FailureDomain{
-				{Name: "zone-1", Networks: []string{"VM Network"}},
+				{Name: "zone-1", Datacenter: "cidatacenter-nested-0", Cluster: "cicluster-nested-0", Networks: []string{"VM Network"}},
 			},
 		},
 		Status: NestedEnvironmentStatus{
@@ -59,6 +65,7 @@ func TestJSONTags(t *testing.T) {
 		`"hostsPerFailureDomain"`, `"datastoreSharing"`, `"timeoutSeconds"`,
 		`"failureDomains"`, `"networks"`,
 		`"lastSyncTime"`, `"managedObjectID"`, `"leaseExpiry"`, `"observedGeneration"`,
+		`"objects"`, `"topology"`, `"address"`, `"domain"`, `"deploymentOption"`,
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("marshalled object is missing %s", want)
@@ -97,7 +104,8 @@ func TestRoundTrip(t *testing.T) {
 func TestGeneratedCRDMarkers(t *testing.T) {
 	b, err := os.ReadFile("../../config/crd/bases/nested.openshift.io_nestedenvironments.yaml")
 	if err != nil {
-		t.Skipf("CRD not generated yet: %v", err)
+		// The CRD is committed; a missing file means generation was skipped.
+		t.Fatalf("generated CRD is missing (run make manifests): %v", err)
 	}
 	crd := string(b)
 	for _, want := range []string{
@@ -109,7 +117,10 @@ func TestGeneratedCRDMarkers(t *testing.T) {
 		"nestedenv",
 		"additionalPrinterColumns:",   // Ready / Reason / Age
 		"x-kubernetes-list-map-keys:", // conditions and objects
-		"kind",
+		"- kind",                      // status.objects is keyed by kind *and* name
+		"- name",
+		"- type",                      // conditions keyed by type
+		"minimum: 1",
 	} {
 		if !strings.Contains(crd, want) {
 			t.Errorf("generated CRD is missing %q", want)

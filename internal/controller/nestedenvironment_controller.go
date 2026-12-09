@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -41,6 +42,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, err
 	}
 
+	// Captured before any mutation: MergeFrom diffs against this, so the patch
+	// carries only what this reconcile actually changed.
+	statusBase := env.DeepCopy()
+
 	top, deriveErr := platform.Derive(&env)
 
 	// Deletion path: the finalizer is the only teardown driver (design §5.1).
@@ -62,14 +67,19 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	if deriveErr != nil {
-		return r.degrade(ctx, &env, ReasonInvalidSpec, deriveErr.Error(), false)
+		return r.degrade(ctx, &env, statusBase, ReasonInvalidSpec, deriveErr.Error(), false)
 	}
 
 	// The whole-environment budget, enforced here rather than by the step: a
 	// phase that never finishes must become a visible failure (design §14.4).
-	if now := r.now(); now.After(deadline(&env)) {
-		return r.degrade(ctx, &env, v1alpha1.ReasonTimeout,
-			fmt.Sprintf("environment exceeded spec.timeoutSeconds; deadline was %s", deadline(&env).UTC().Format(time.RFC3339)), true)
+	// It applies while converging only: a Ready environment must not turn into a
+	// Timeout failure merely because time passed.
+	if !meta.IsStatusConditionTrue(env.Status.Conditions, v1alpha1.ConditionReady) {
+		if now := r.now(); now.After(deadline(&env)) {
+			return r.degrade(ctx, &env, statusBase, v1alpha1.ReasonTimeout,
+				fmt.Sprintf("environment exceeded spec.timeoutSeconds; deadline was %s",
+					deadline(&env).UTC().Format(time.RFC3339)), false)
+		}
 	}
 
 	env.Status.Topology = v1alpha1.ObservedTopology{
@@ -84,7 +94,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		res, err := phase.Reconcile(ctx, &env, top)
 		if err != nil {
 			log.Error(err, "phase failed", "phase", phase.Name())
-			return r.degrade(ctx, &env, ReasonPhaseFailed,
+			return r.degrade(ctx, &env, statusBase, ReasonPhaseFailed,
 				fmt.Sprintf("%s: %v", phase.Name(), err), true)
 		}
 		results = append(results, res)
@@ -99,7 +109,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			env.Status.Objects = mergeObjects(env.Status.Objects, observed, false)
 			env.Status.ObservedGeneration = env.Generation
 			env.Status.LastSyncTime = &metav1.Time{Time: r.now()}
-			return ctrl.Result{RequeueAfter: minimumRequeue(results, blockRequeue)}, r.updateStatus(ctx, &env)
+			return ctrl.Result{RequeueAfter: minimumRequeue(results, blockRequeue)}, r.updateStatus(ctx, &env, statusBase)
 		}
 	}
 
@@ -112,13 +122,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	// A Ready environment is still re-checked: without this, drift, a deleted
 	// VM or an expired lease is never noticed.
-	return ctrl.Result{RequeueAfter: minimumRequeue(results, pollInterval)}, r.updateStatus(ctx, &env)
+	return ctrl.Result{RequeueAfter: minimumRequeue(results, pollInterval)}, r.updateStatus(ctx, &env, statusBase)
 }
 
 // degrade records a failure and asks for a retry. touchSync says whether this
 // path actually talked to vSphere, because LastSyncTime means exactly that and
 // CI's staleness check depends on it (design §14.9).
-func (r *Reconciler) degrade(ctx context.Context, env *v1alpha1.NestedEnvironment, reason, message string, touchSync bool) (ctrl.Result, error) {
+func (r *Reconciler) degrade(ctx context.Context, env *v1alpha1.NestedEnvironment, base *v1alpha1.NestedEnvironment, reason, message string, touchSync bool) (ctrl.Result, error) {
 	setCondition(env, metav1.Condition{Type: v1alpha1.ConditionDegraded, Status: metav1.ConditionTrue, Reason: reason, Message: message})
 	setCondition(env, metav1.Condition{Type: v1alpha1.ConditionProgressing, Status: metav1.ConditionFalse, Reason: reason, Message: message})
 	setCondition(env, metav1.Condition{Type: v1alpha1.ConditionReady, Status: metav1.ConditionFalse, Reason: reason, Message: message})
@@ -126,7 +136,7 @@ func (r *Reconciler) degrade(ctx context.Context, env *v1alpha1.NestedEnvironmen
 	if touchSync {
 		env.Status.LastSyncTime = &metav1.Time{Time: r.now()}
 	}
-	return ctrl.Result{RequeueAfter: blockRequeue}, r.updateStatus(ctx, env)
+	return ctrl.Result{RequeueAfter: blockRequeue}, r.updateStatus(ctx, env, base)
 }
 
 // finalize runs teardown in reverse phase order and releases the finalizer only
@@ -140,6 +150,7 @@ func (r *Reconciler) finalize(ctx context.Context, env *v1alpha1.NestedEnvironme
 
 	// Topology is nil when the spec is invalid. Teardown then works from the
 	// name and the owner label, which is the whole contract of DeleteScope.
+	statusBase := env.DeepCopy()
 	scope := &DeleteScope{Environment: env.Name, OwnerLabel: OwnerLabel, Topology: top}
 
 	var blocked error
@@ -179,7 +190,7 @@ func (r *Reconciler) finalize(ctx context.Context, env *v1alpha1.NestedEnvironme
 			setCondition(env, metav1.Condition{Type: v1alpha1.ConditionProgressing, Status: metav1.ConditionFalse, Reason: v1alpha1.ReasonDeletingBlocked, Message: blocked.Error()})
 			setCondition(env, metav1.Condition{Type: v1alpha1.ConditionReady, Status: metav1.ConditionFalse, Reason: v1alpha1.ReasonDeletingBlocked, Message: blocked.Error()})
 			env.Status.ObservedGeneration = env.Generation
-			return ctrl.Result{RequeueAfter: blockRequeue}, r.updateStatus(ctx, env)
+			return ctrl.Result{RequeueAfter: blockRequeue}, r.updateStatus(ctx, env, statusBase)
 		}
 	}
 
@@ -195,25 +206,17 @@ func (r *Reconciler) finalize(ctx context.Context, env *v1alpha1.NestedEnvironme
 	return ctrl.Result{}, nil
 }
 
-func (r *Reconciler) updateStatus(ctx context.Context, env *v1alpha1.NestedEnvironment) error {
-	// Patch, not Update: the step's own writes and the informer cache can race
-	// a full-object update, and a conflict here would look like a phase failure.
-	base := env.DeepCopy()
-	base.Status = *env.Status.DeepCopy()
-	return retryOnConflict(func() error {
-		return r.Status().Update(ctx, env)
-	})
-}
-
-func retryOnConflict(fn func() error) error {
-	var err error
-	for i := 0; i < 3; i++ {
-		if err = fn(); err == nil || !apierrors.IsConflict(err) {
-			return err
-		}
-		time.Sleep(10 * time.Millisecond)
+// updateStatus patches only the status fields this reconcile changed. A patch
+// (not an Update) means a concurrent writer of spec or metadata cannot conflict
+// with it, and there is no retry loop sleeping inside a reconcile.
+func (r *Reconciler) updateStatus(ctx context.Context, env, base *v1alpha1.NestedEnvironment) error {
+	if equality.Semantic.DeepEqual(base.Status, env.Status) {
+		return nil
 	}
-	return err
+	if err := r.Status().Patch(ctx, env, client.MergeFrom(base)); err != nil {
+		return fmt.Errorf("patch status: %w", err)
+	}
+	return nil
 }
 
 // SetupWithManager registers the controller. maxConcurrent must cover peak

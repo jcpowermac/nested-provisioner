@@ -491,3 +491,90 @@ func TestReconcileKeepsObjectsOnPartialPass(t *testing.T) {
 		t.Fatalf("status.objects = %+v, want the previous datacenter and the new VM", got.Status.Objects)
 	}
 }
+
+// A Ready environment must not turn into a Timeout failure just because the
+// clock moved past creation+timeoutSeconds: the budget bounds convergence, not
+// uptime. (Regression: the timeout check originally ran on every pass.)
+func TestReadyEnvironmentDoesNotTimeOut(t *testing.T) {
+	env := newEnv()
+	env.Finalizers = []string{FinalizerName}
+	env.CreationTimestamp = metav1.NewTime(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)) // long past
+	env.Status.Conditions = []metav1.Condition{
+		{Type: v1alpha1.ConditionReady, Status: metav1.ConditionTrue, Reason: v1alpha1.ReasonProvisioned},
+	}
+	p := &stubPhase{name: "vm", done: true}
+	r, c := newReconciler(t, []Phase{p}, env)
+
+	res := reconcile(t, r, env.Name)
+	got := get(t, c, env.Name)
+
+	if cond := condition(got, v1alpha1.ConditionDegraded); cond != nil && cond.Reason == v1alpha1.ReasonTimeout {
+		t.Fatalf("a Ready environment was degraded to Timeout")
+	}
+	if cond := condition(got, v1alpha1.ConditionReady); cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Fatalf("Ready = %+v, want True", cond)
+	}
+	if res.RequeueAfter != pollInterval {
+		t.Errorf("RequeueAfter = %v, want the poll interval", res.RequeueAfter)
+	}
+}
+
+// The timeout path never talked to vSphere, so it must not refresh LastSyncTime.
+func TestTimeoutDoesNotClaimAVCenterSync(t *testing.T) {
+	env := newEnv()
+	env.CreationTimestamp = metav1.NewTime(time.Date(2025, 12, 31, 0, 0, 0, 0, time.UTC))
+	p := &stubPhase{name: "vm", done: false, requeue: 30 * time.Second}
+	r, c := newReconciler(t, []Phase{p}, env)
+
+	reconcile(t, r, env.Name)
+	if got := get(t, c, env.Name); got.Status.LastSyncTime != nil {
+		t.Errorf("LastSyncTime = %v on a path that never reached vSphere", got.Status.LastSyncTime)
+	}
+}
+
+// Teardown is retried after a blocked pass, so every phase's Delete must be
+// idempotent. A phase that fails once and then succeeds must see Delete twice.
+func TestTeardownRetryReachesDeleteAgain(t *testing.T) {
+	env := newEnv()
+	env.Finalizers = []string{FinalizerName}
+	now := metav1.Now()
+	env.DeletionTimestamp = &now
+	p := &flakyDeletePhase{name: "a", failures: 1}
+	r, c := newReconciler(t, []Phase{p}, env)
+
+	// First pass: teardown blocked, finalizer kept.
+	reconcile(t, r, env.Name)
+	if got := get(t, c, env.Name); len(got.Finalizers) == 0 {
+		t.Fatal("finalizer removed while teardown was blocked")
+	}
+	// Second pass: teardown succeeds and the object goes.
+	reconcile(t, r, env.Name)
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "vsphere-infra-helpers", Name: env.Name},
+		&v1alpha1.NestedEnvironment{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("object still exists after the retry: %v", err)
+	}
+	if p.deletes != 2 {
+		t.Errorf("Delete ran %d times, want 2 (once blocked, once succeeding)", p.deletes)
+	}
+}
+
+// flakyDeletePhase fails its Delete a fixed number of times, then succeeds.
+type flakyDeletePhase struct {
+	name     string
+	failures int
+	deletes  int
+}
+
+func (f *flakyDeletePhase) Name() string { return f.name }
+
+func (f *flakyDeletePhase) Reconcile(context.Context, *v1alpha1.NestedEnvironment, *platform.Topology) (Result, error) {
+	return Result{Done: true}, nil
+}
+
+func (f *flakyDeletePhase) Delete(context.Context, *v1alpha1.NestedEnvironment, *DeleteScope) error {
+	f.deletes++
+	if f.deletes <= f.failures {
+		return errors.New("vCenter unreachable")
+	}
+	return nil
+}

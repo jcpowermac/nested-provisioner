@@ -56,6 +56,14 @@ func TestNewConnectsToVCenter(t *testing.T) {
 	if c.Client == nil {
 		t.Error("SOAP client is nil")
 	}
+	// The session must be authenticated as the configured user, not anonymously.
+	session, err := c.SessionManager.UserSession(context.Background())
+	if err != nil {
+		t.Fatalf("UserSession: %v", err)
+	}
+	if session == nil || session.UserName != cfg.Username {
+		t.Fatalf("session user = %+v, want %q", session, cfg.Username)
+	}
 	// vcsim serves no vAPI: the connection must still work, and say why REST is
 	// missing rather than pretending it is there.
 	if c.REST == nil && c.RESTErr == nil {

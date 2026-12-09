@@ -49,7 +49,7 @@ func EnsureDatacenter(ctx context.Context, rt soap.RoundTripper, f *find.Finder,
 	if _, err := root.CreateDatacenter(ctx, name); err != nil {
 		// Two controllers racing on the same name: the loser treats it as
 		// success after a re-lookup, because the object now exists.
-		if strings.Contains(err.Error(), "already exists") {
+		if isAlreadyExists(err) {
 			return false, nil
 		}
 		return false, fmt.Errorf("ensure: create datacenter %q: %w", name, err)
@@ -84,12 +84,23 @@ func EnsureFolder(ctx context.Context, rt soap.RoundTripper, f *find.Finder, dat
 		return false, fmt.Errorf("ensure: vm folder of %q: %w", datacenter, err)
 	}
 	if _, err := parent.CreateFolder(ctx, name); err != nil {
-		if strings.Contains(err.Error(), "already exists") {
+		if isAlreadyExists(err) {
 			return false, nil
 		}
 		return false, fmt.Errorf("ensure: create folder %q under %q/vm: %w", name, datacenter, err)
 	}
 	return true, nil
+}
+
+// isAlreadyExists reports a duplicate-name fault from vSphere, which is what a
+// concurrent creator produces. It is gated on the error actually being a SOAP
+// fault so an unrelated message containing those words cannot be swallowed.
+func isAlreadyExists(err error) bool {
+	if !soap.IsSoapFault(err) {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "already exists") || strings.Contains(msg, "DuplicateName")
 }
 
 // isNotFound reports whether the finder could not resolve the object.
