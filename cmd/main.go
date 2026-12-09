@@ -17,6 +17,7 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"flag"
 	"os"
@@ -39,6 +40,9 @@ import (
 
 	nestedv1alpha1 "github.com/jcpowermac/nested-provisioner/api/v1alpha1"
 	"github.com/jcpowermac/nested-provisioner/internal/controller"
+	"github.com/jcpowermac/nested-provisioner/internal/phase/media"
+	"github.com/jcpowermac/nested-provisioner/internal/phase/vms"
+	"github.com/jcpowermac/nested-provisioner/internal/vsphere"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -206,10 +210,21 @@ func main() {
 		os.Exit(1)
 	}
 
+	// One connection per vCenter, closed on shutdown: a client per reconcile
+	// leaks a keepalive goroutine and a session (design §14.2, §14.10).
+	cache := vsphere.NewCache(vsphere.CacheOptions{})
+	defer cache.Close(context.Background())
+
+	provisioner := vms.NewVSphereProvisioner(mgr.GetClient(), cache)
+	phases := []controller.Phase{
+		media.New(nil), // OVF reachability, before anything is cloned
+		vms.New(provisioner, maxConcurrentReconciles),
+	}
+
 	if err := (&controller.Reconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
-		// Phases are wired in as milestones land; M0 converges nothing.
+		Phases: phases,
 	}).SetupWithManager(mgr, maxConcurrentReconciles); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "NestedEnvironment")
 		os.Exit(1)

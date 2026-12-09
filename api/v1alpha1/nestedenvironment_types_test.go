@@ -28,7 +28,7 @@ func full() *NestedEnvironment {
 				ESXi:    OVFSource{OVFURL: "http://ova-host/ESXi.ova", Version: "7.0u3q"},
 				VCenter: OVFSource{OVFURL: "http://ova-host/VCSA.ova", Version: "8.0u2c"},
 			},
-			VCenter: v1alpha1VCenterOptions(),
+			VCenter:               v1alpha1VCenterOptions(),
 			HostsPerFailureDomain: i32ptr(2),
 			DatastoreSharing:      "Shared",
 			TimeoutSeconds:        i32ptr(5400),
@@ -119,7 +119,7 @@ func TestGeneratedCRDMarkers(t *testing.T) {
 		"x-kubernetes-list-map-keys:", // conditions and objects
 		"- kind",                      // status.objects is keyed by kind *and* name
 		"- name",
-		"- type",                      // conditions keyed by type
+		"- type", // conditions keyed by type
 		"minimum: 1",
 	} {
 		if !strings.Contains(crd, want) {

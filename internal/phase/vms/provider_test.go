@@ -1,0 +1,162 @@
+package vms
+
+import (
+	"context"
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	"github.com/jcpowermac/nested-provisioner/api/v1alpha1"
+	"github.com/jcpowermac/nested-provisioner/internal/platform"
+)
+
+func leaseObject(vcpus, memoryGiB int64, server string) *unstructured.Unstructured {
+	l := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "vspherecapacitymanager.splat.io/v1",
+		"kind":       "Lease",
+		"metadata":   map[string]any{"name": "lease-1", "namespace": "vsphere-infra-helpers"},
+		"spec":       map[string]any{"vcpus": vcpus, "memory": memoryGiB},
+		"status":     map[string]any{},
+	}}
+	l.SetGroupVersionKind(LeaseGVK)
+	l.SetName("lease-1")
+	l.SetNamespace("vsphere-infra-helpers")
+	if server != "" {
+		_ = unstructured.SetNestedField(l.Object, server, "status", "server")
+	}
+	return l
+}
+
+func secretObject(user, password string) *corev1.Secret {
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "nested-vcenter", Namespace: "vsphere-infra-helpers"},
+		Data:       map[string][]byte{"username": []byte(user), "password": []byte(password)},
+	}
+}
+
+func providerWith(t *testing.T, objs ...runtime.Object) (*VSphereProvisioner, *v1alpha1.NestedEnvironment, *platform.Topology) {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatalf("scheme: %v", err)
+	}
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("scheme: %v", err)
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(objs...).Build()
+	e, top := env()
+	return NewVSphereProvisioner(c, nil), e, top
+}
+
+func TestTemplateName(t *testing.T) {
+	cases := map[string]string{
+		"http://ova-host/Nested_ESXi7.0u3q_Appliance_Template_v1.ova":     "Nested_ESXi7.0u3q_Appliance_Template_v1",
+		"http://ova-host/VMware-vCenter-Server-Appliance-8.0.2_OVF10.ova": "VMware-vCenter-Server-Appliance-8.0.2_OVF10",
+		"http://ova-host/template.ovf":                                    "template",
+		"http://ova-host/dir/":                                            "dir",
+	}
+	for in, want := range cases {
+		if got := TemplateName(in); got != want {
+			t.Errorf("TemplateName(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// The Ansible divides the lease's capacity across the hosts (main.yml:110-113).
+func TestHostSizingDividesTheLease(t *testing.T) {
+	p, e, top := providerWith(t, leaseObject(28, 112, "https://vc/sdk"))
+
+	sizing, err := p.hostSizing(context.Background(), e, len(top.Hosts))
+	if err != nil {
+		t.Fatalf("hostSizing: %v", err)
+	}
+	// 4 hosts from the fixture: 28/4 = 7 vCPUs, 112 GiB / 4 = 28 GiB.
+	if sizing.CPUs != 7 {
+		t.Errorf("CPUs = %d, want 7", sizing.CPUs)
+	}
+	if sizing.MemoryMiB != 28*1024 {
+		t.Errorf("MemoryMiB = %d, want %d", sizing.MemoryMiB, 28*1024)
+	}
+	if sizing.DiskGiB != defaultDiskGiB {
+		t.Errorf("DiskGiB = %d, want the Ansible's default %d", sizing.DiskGiB, defaultDiskGiB)
+	}
+}
+
+func TestHostSizingNeverGoesBelowOneCPU(t *testing.T) {
+	p, e, top := providerWith(t, leaseObject(2, 0, "https://vc/sdk"))
+	sizing, err := p.hostSizing(context.Background(), e, len(top.Hosts))
+	if err != nil {
+		t.Fatalf("hostSizing: %v", err)
+	}
+	if sizing.CPUs != 1 {
+		t.Errorf("CPUs = %d, want 1", sizing.CPUs)
+	}
+}
+
+func TestHostSizingReportsAMissingLease(t *testing.T) {
+	p, e, top := providerWith(t)
+	_, err := p.hostSizing(context.Background(), e, len(top.Hosts))
+	if err == nil {
+		t.Fatal("hostSizing succeeded without a lease")
+	}
+}
+
+func TestEndpointFallsBackToPoolInfo(t *testing.T) {
+	lease := leaseObject(1, 1, "")
+	if err := unstructured.SetNestedSlice(lease.Object, []any{
+		map[string]any{"server": "https://pool-vc/sdk"},
+	}, "status", "poolInfo"); err != nil {
+		t.Fatalf("set poolInfo: %v", err)
+	}
+	p, e, _ := providerWith(t, lease)
+
+	got, err := p.endpoint(context.Background(), e)
+	if err != nil {
+		t.Fatalf("endpoint: %v", err)
+	}
+	if got != "https://pool-vc/sdk" {
+		t.Errorf("endpoint = %q, want the first pool's server", got)
+	}
+}
+
+func TestEndpointReportsALeaseWithoutAServer(t *testing.T) {
+	p, e, _ := providerWith(t, leaseObject(1, 1, ""))
+	if _, err := p.endpoint(context.Background(), e); err == nil {
+		t.Fatal("endpoint succeeded for a lease with no server")
+	}
+}
+
+func TestCredentialsRequiresBothKeys(t *testing.T) {
+	p, e, _ := providerWith(t, secretObject("administrator@vsphere.local", ""))
+	if _, _, err := p.credentials(context.Background(), e); err == nil {
+		t.Fatal("credentials accepted a secret without a password")
+	}
+
+	p2, e2, _ := providerWith(t, secretObject("administrator@vsphere.local", "hunter2"))
+	user, password, err := p2.credentials(context.Background(), e2)
+	if err != nil || user != "administrator@vsphere.local" || password != "hunter2" {
+		t.Fatalf("credentials = %q/%q err=%v", user, password, err)
+	}
+}
+
+func TestClusterForHostMapsFailureDomain(t *testing.T) {
+	e, top := env()
+	_ = e
+	hosts := top.HostsByFailureDomain()
+	if got, want := clusterForHost(top, hosts["zone-2"][0]), top.Clusters[1]; got != want {
+		t.Errorf("clusterForHost = %q, want %q", got, want)
+	}
+}
+
+func TestEnsureHostNeedsAConnection(t *testing.T) {
+	p, e, top := providerWith(t, leaseObject(28, 112, "https://vc/sdk"), secretObject("u", "p"))
+	// No cache configured: the phase must fail with a clear message rather than
+	// panic, and the controller turns it into Degraded.
+	if _, err := p.EnsureHost(context.Background(), e, top, top.Hosts[0]); err == nil {
+		t.Fatal("EnsureHost succeeded without a vCenter cache")
+	}
+}

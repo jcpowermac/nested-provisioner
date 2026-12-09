@@ -90,12 +90,12 @@ func TestRoleHasTheVerbsTheReconcilerNeeds(t *testing.T) {
 	}
 
 	needed := map[string][]string{
-		"nestedenvironments":         {"get", "list", "watch", "update", "patch"},
-		"nestedenvironments/status":  {"update", "patch"},
+		"nestedenvironments":            {"get", "list", "watch", "update", "patch"},
+		"nestedenvironments/status":     {"update", "patch"},
 		"nestedenvironments/finalizers": {"update"},
-		"leases":                     {"get"},
-		"secrets":                    {"get"},
-		"events":                     {"create"},
+		"leases":                        {"get"},
+		"secrets":                       {"get"},
+		"events":                        {"create"},
 	}
 	for resource, verbs := range needed {
 		found := false

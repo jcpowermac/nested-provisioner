@@ -205,10 +205,10 @@ func TestDeriveAllowsMixedVersions(t *testing.T) {
 
 func TestVersionParsing(t *testing.T) {
 	cases := []struct {
-		in              string
-		major, minor    int
-		patch           int
-		known           bool
+		in           string
+		major, minor int
+		patch        int
+		known        bool
 	}{
 		{"7.0u3q", 7, 0, 3, true},
 		{"8.0u2c", 8, 0, 2, true},

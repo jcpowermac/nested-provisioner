@@ -90,7 +90,7 @@ func (f *fakeProvisioner) EnsureHost(_ context.Context, _ *v1alpha1.NestedEnviro
 	return Host{Name: host, ManagedObjectID: "vm-" + host, Address: "10.0.0.5", PoweredOn: f.hostsReady}, nil
 }
 
-func (f *fakeProvisioner) DeleteHost(_ context.Context, _ *controller.DeleteScope, host string) error {
+func (f *fakeProvisioner) DeleteHost(_ context.Context, _ *v1alpha1.NestedEnvironment, _ *controller.DeleteScope, host string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.deletes = append(f.deletes, host)

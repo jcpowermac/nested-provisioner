@@ -39,7 +39,7 @@ type Provisioner interface {
 	// EnsureHost converges one ESXi host by name.
 	EnsureHost(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology, host string) (Host, error)
 	// DeleteHost removes one ESXi host by name.
-	DeleteHost(ctx context.Context, scope *controller.DeleteScope, host string) error
+	DeleteHost(ctx context.Context, env *v1alpha1.NestedEnvironment, scope *controller.DeleteScope, host string) error
 }
 
 // Phase provisions the VMs.
@@ -146,7 +146,7 @@ func (p *Phase) Delete(ctx context.Context, env *v1alpha1.NestedEnvironment, sco
 	}
 	hosts := hostsFromScope(env, scope)
 	for i := len(hosts) - 1; i >= 0; i-- {
-		if err := p.provisioner.DeleteHost(ctx, scope, hosts[i]); err != nil {
+		if err := p.provisioner.DeleteHost(ctx, env, scope, hosts[i]); err != nil {
 			return fmt.Errorf("vms: delete host %s: %w", hosts[i], err)
 		}
 	}
