@@ -38,7 +38,8 @@ type VSphereFabric struct {
 	DeviceCTD string
 	// DatastoreCreator builds a VMFSCreator for a host.
 	DatastoreCreator func(ctx context.Context, f *find.Finder, hostAddress string) (ensure.VMFSCreator, error)
-	// TagAPI builds the vAPI tag surface for the nested vCenter.
+	// TagAPI builds the vAPI tag surface for the nested vCenter; nil builds a
+	// real one from the connection's REST client.
 	TagAPI func(ctx context.Context, c *vsphere.Client) (ensure.TagAPI, error)
 }
 
@@ -182,14 +183,17 @@ func (f *VSphereFabric) EnsurePortGroups(ctx context.Context, env *v1alpha1.Nest
 // EnsureTags creates the zone and region tags and attaches them to the objects
 // the installer's failure domains refer to.
 func (f *VSphereFabric) EnsureTags(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error) {
-	if f.TagAPI == nil {
-		return nil, fmt.Errorf("fabric: no tag api configured")
-	}
 	c, err := f.connect(ctx, env)
 	if err != nil {
 		return nil, err
 	}
-	api, err := f.TagAPI(ctx, c)
+	buildTags := f.TagAPI
+	if buildTags == nil {
+		buildTags = func(_ context.Context, client *vsphere.Client) (ensure.TagAPI, error) {
+			return ensure.NewVAPITags(client.REST)
+		}
+	}
+	api, err := buildTags(ctx, c)
 	if err != nil {
 		return nil, err
 	}
@@ -226,22 +230,22 @@ func (f *VSphereFabric) EnsureTags(ctx context.Context, env *v1alpha1.NestedEnvi
 
 		// The datacenter carries the region; the cluster carries both, which is
 		// what the installer's failure-domain lookup reads.
-		dcID, err := moID(ctx, c.Finder(), top.DatacenterFor(fd))
+		dc, err := c.Finder().Datacenter(ctx, top.DatacenterFor(fd))
 		if err != nil {
-			return objects, err
+			return objects, fmt.Errorf("fabric: datacenter %q for tags: %w", top.DatacenterFor(fd), err)
 		}
-		if err := ensure.AttachTag(ctx, api, regionTag, dcID); err != nil {
+		if err := ensure.AttachTag(ctx, api, regionTag, dc); err != nil {
 			return objects, err
 		}
 		if i, ok := clusterIndexFor(top, fd); ok {
-			clusterID, err := moID(ctx, c.Finder(), top.Clusters[i])
+			cluster, err := c.Finder().ClusterComputeResource(ctx, top.Clusters[i])
 			if err != nil {
+				return objects, fmt.Errorf("fabric: cluster %q for tags: %w", top.Clusters[i], err)
+			}
+			if err := ensure.AttachTag(ctx, api, zoneTag, cluster); err != nil {
 				return objects, err
 			}
-			if err := ensure.AttachTag(ctx, api, zoneTag, clusterID); err != nil {
-				return objects, err
-			}
-			if err := ensure.AttachTag(ctx, api, regionTag, clusterID); err != nil {
+			if err := ensure.AttachTag(ctx, api, regionTag, cluster); err != nil {
 				return objects, err
 			}
 		}
@@ -391,21 +395,6 @@ func clusterIndexFor(top *platform.Topology, fd string) (int, bool) {
 		}
 	}
 	return 0, false
-}
-
-// moID resolves an inventory name to its MoID, which is what vAPI tags attach to.
-func moID(ctx context.Context, f *find.Finder, name string) (string, error) {
-	// Datacenters, clusters and hosts all live in the same inventory; try each.
-	if dc, err := f.Datacenter(ctx, name); err == nil {
-		return dc.Reference().Value, nil
-	}
-	if cluster, err := f.ClusterComputeResource(ctx, name); err == nil {
-		return cluster.Reference().Value, nil
-	}
-	if host, err := f.HostSystem(ctx, name); err == nil {
-		return host.Reference().Value, nil
-	}
-	return "", fmt.Errorf("fabric: cannot resolve %q to a managed object", name)
 }
 
 var _ Fabric = (*VSphereFabric)(nil)

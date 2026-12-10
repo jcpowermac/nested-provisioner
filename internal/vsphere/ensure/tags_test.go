@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"testing"
+
+	"github.com/vmware/govmomi/vim25/mo"
+	vimtypes "github.com/vmware/govmomi/vim25/types"
 )
 
 type fakeTagAPI struct {
@@ -62,15 +65,16 @@ func (f *fakeTagAPI) CreateTag(_ context.Context, categoryID, name, _ string) (s
 	return id, nil
 }
 
-func (f *fakeTagAPI) AttachedTags(_ context.Context, objectID string) ([]string, error) {
-	return f.attached[objectID], nil
+func (f *fakeTagAPI) AttachedTags(_ context.Context, object mo.Reference) ([]string, error) {
+	return f.attached[object.Reference().Value], nil
 }
 
-func (f *fakeTagAPI) Attach(_ context.Context, tagID, objectID string) error {
+func (f *fakeTagAPI) Attach(_ context.Context, tagID string, object mo.Reference) error {
 	if f.attachErr != nil {
 		return f.attachErr
 	}
-	f.attached[objectID] = append(f.attached[objectID], tagID)
+	id := object.Reference().Value
+	f.attached[id] = append(f.attached[id], tagID)
 	return nil
 }
 
@@ -153,11 +157,12 @@ func TestEnsureTagValidatesInput(t *testing.T) {
 func TestAttachTagIsIdempotent(t *testing.T) {
 	api := newFakeTagAPI()
 	ctx := context.Background()
+	host := vimtypes.ManagedObjectReference{Type: "HostSystem", Value: "host-1"}
 
-	if err := AttachTag(ctx, api, "tag-zone-1", "host-1"); err != nil {
+	if err := AttachTag(ctx, api, "tag-zone-1", host); err != nil {
 		t.Fatalf("AttachTag: %v", err)
 	}
-	if err := AttachTag(ctx, api, "tag-zone-1", "host-1"); err != nil {
+	if err := AttachTag(ctx, api, "tag-zone-1", host); err != nil {
 		t.Fatalf("second AttachTag: %v", err)
 	}
 	if got := api.attached["host-1"]; len(got) != 1 {
@@ -168,14 +173,15 @@ func TestAttachTagIsIdempotent(t *testing.T) {
 func TestAttachTagValidatesInput(t *testing.T) {
 	api := newFakeTagAPI()
 	ctx := context.Background()
+	host := vimtypes.ManagedObjectReference{Type: "HostSystem", Value: "host-1"}
 
-	if err := AttachTag(ctx, api, "", "host-1"); err == nil {
+	if err := AttachTag(ctx, api, "", host); err == nil {
 		t.Error("AttachTag accepted an empty tag id")
 	}
-	if err := AttachTag(ctx, api, "tag", ""); err == nil {
-		t.Error("AttachTag accepted an empty object id")
+	if err := AttachTag(ctx, api, "tag", nil); err == nil {
+		t.Error("AttachTag accepted a nil object")
 	}
-	if err := AttachTag(ctx, nil, "tag", "host"); err == nil {
+	if err := AttachTag(ctx, nil, "tag", host); err == nil {
 		t.Error("AttachTag accepted a nil api")
 	}
 }
@@ -183,7 +189,8 @@ func TestAttachTagValidatesInput(t *testing.T) {
 func TestAttachTagReportsAFailure(t *testing.T) {
 	api := newFakeTagAPI()
 	api.attachErr = errors.New("tag not compatible with object type")
-	if err := AttachTag(context.Background(), api, "tag-zone-1", "host-1"); err == nil {
+	host := vimtypes.ManagedObjectReference{Type: "HostSystem", Value: "host-1"}
+	if err := AttachTag(context.Background(), api, "tag-zone-1", host); err == nil {
 		t.Fatal("AttachTag swallowed an attach failure")
 	}
 }

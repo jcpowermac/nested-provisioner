@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"github.com/vmware/govmomi/vim25/mo"
 )
 
 // Tag category and tag names the installer's failure domains use
@@ -27,9 +29,9 @@ type TagAPI interface {
 	// CreateTag creates a tag in a category and returns its id.
 	CreateTag(ctx context.Context, categoryID, name, description string) (string, error)
 	// AttachedTags lists the tag ids attached to an object.
-	AttachedTags(ctx context.Context, objectID string) ([]string, error)
-	// Attach attaches a tag to a vSphere object (its MoID).
-	Attach(ctx context.Context, tagID, objectID string) error
+	AttachedTags(ctx context.Context, object mo.Reference) ([]string, error)
+	// Attach attaches a tag to a vSphere object.
+	Attach(ctx context.Context, tagID string, object mo.Reference) error
 }
 
 // CategorySpec is one tag category.
@@ -111,26 +113,29 @@ func EnsureTag(ctx context.Context, api TagAPI, categoryName, name, description 
 	return id, true, nil
 }
 
-// AttachTag ensures a tag is attached to an object exactly once. Tagging twice
-// is an error from vAPI, so an already-attached tag is success.
-func AttachTag(ctx context.Context, api TagAPI, tagID, objectID string) error {
+// AttachTag ensures a tag is attached to an object exactly once. Tagging twice is
+// an error from vAPI, so an already-attached tag is success.
+func AttachTag(ctx context.Context, api TagAPI, tagID string, object mo.Reference) error {
 	if api == nil {
 		return fmt.Errorf("ensure: no tag api configured")
 	}
-	if tagID == "" || objectID == "" {
-		return fmt.Errorf("ensure: attach needs a tag id and an object id")
+	if tagID == "" {
+		return fmt.Errorf("ensure: attach needs a tag id")
 	}
-	attached, err := api.AttachedTags(ctx, objectID)
+	if object == nil {
+		return fmt.Errorf("ensure: attach needs an object")
+	}
+	attached, err := api.AttachedTags(ctx, object)
 	if err != nil {
-		return fmt.Errorf("ensure: list tags on %q: %w", objectID, err)
+		return fmt.Errorf("ensure: list tags on %q: %w", object.Reference().Value, err)
 	}
 	for _, id := range attached {
 		if id == tagID {
 			return nil
 		}
 	}
-	if err := api.Attach(ctx, tagID, objectID); err != nil {
-		return fmt.Errorf("ensure: attach tag to %q: %w", objectID, err)
+	if err := api.Attach(ctx, tagID, object); err != nil {
+		return fmt.Errorf("ensure: attach tag to %q: %w", object.Reference().Value, err)
 	}
 	return nil
 }
