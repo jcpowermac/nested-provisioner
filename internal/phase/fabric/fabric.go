@@ -1,0 +1,130 @@
+// Package fabric converges the nested vCenter's own configuration: datacenters,
+// clusters, hosts, datastores, the distributed switch, portgroups, tags and DRS
+// host groups.
+package fabric
+
+import (
+	"context"
+	"fmt"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/jcpowermac/nested-provisioner/api/v1alpha1"
+	"github.com/jcpowermac/nested-provisioner/internal/controller"
+	"github.com/jcpowermac/nested-provisioner/internal/platform"
+)
+
+// Fabric is the vSphere surface this phase needs, one call per ordered step. It
+// is an interface so the ordering, the short-circuit and the reported objects are
+// testable without a nested vCenter.
+type Fabric interface {
+	// EnsureDatacenters creates the nested datacenters.
+	EnsureDatacenters(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error)
+	// EnsureClusters creates the clusters and their resource pools.
+	EnsureClusters(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error)
+	// EnsureHosts adds the nested ESXi hosts to their clusters.
+	EnsureHosts(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error)
+	// EnsureDatastores creates the per-host VMFS datastores.
+	EnsureDatastores(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error)
+	// EnsureDvs creates the distributed switch.
+	EnsureDvs(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error)
+	// EnsurePortGroups creates the portgroups the installer's failure domains use.
+	EnsurePortGroups(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error)
+	// EnsureTags creates and attaches the zone and region tags.
+	EnsureTags(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error)
+	// EnsureHostGroups creates the DRS host groups the zone affinity depends on.
+	EnsureHostGroups(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error)
+	// Delete removes the fabric objects this environment owns.
+	Delete(ctx context.Context, env *v1alpha1.NestedEnvironment, scope *controller.DeleteScope) error
+}
+
+// Phase runs the fabric steps in dependency order.
+type Phase struct {
+	fabric Fabric
+}
+
+// New returns the fabric phase.
+func New(f Fabric) *Phase { return &Phase{fabric: f} }
+
+// Name is the condition reason CI sees.
+func (p *Phase) Name() string { return "fabric" }
+
+// step is one ordered call.
+type step struct {
+	label string
+	fn    func(context.Context, *v1alpha1.NestedEnvironment, *platform.Topology) ([]v1alpha1.ObservedObject, error)
+}
+
+// steps is the dependency order, and it is not negotiable: a host needs its
+// cluster, a datastore needs its host, a portgroup needs its switch, tags need
+// the objects they tag, and host groups need the hosts.
+func (p *Phase) steps() []step {
+	return []step{
+		{"datacenters", p.fabric.EnsureDatacenters},
+		{"clusters", p.fabric.EnsureClusters},
+		{"hosts", p.fabric.EnsureHosts},
+		{"datastores", p.fabric.EnsureDatastores},
+		{"dvswitch", p.fabric.EnsureDvs},
+		{"portgroups", p.fabric.EnsurePortGroups},
+		{"tags", p.fabric.EnsureTags},
+		{"host groups", p.fabric.EnsureHostGroups},
+	}
+}
+
+// Reconcile converges every fabric step once. The steps are synchronous vSphere
+// operations, so the phase completes in one pass; anything that needs to wait
+// (a host connecting) is a condition on the object, not a requeue here.
+func (p *Phase) Reconcile(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) (controller.Result, error) {
+	if p.fabric == nil {
+		return controller.Result{}, fmt.Errorf("fabric: no fabric implementation configured")
+	}
+
+	var objects []v1alpha1.ObservedObject
+	for _, s := range p.steps() {
+		observed, err := s.fn(ctx, env, top)
+		objects = append(objects, observed...)
+		if err != nil {
+			// Report what exists before failing: a partially configured nested
+			// vCenter must still explain itself (design §5.7).
+			return controller.Result{Objects: objects}, fmt.Errorf("fabric: %s: %w", s.label, err)
+		}
+	}
+
+	// The host groups are the last step, so a complete pass means the nested
+	// vCenter matches what the installer's failure domains expect.
+	env.Status.Topology = v1alpha1.ObservedTopology{
+		Datacenters: int32(len(top.Datacenters)),
+		Clusters:    int32(len(top.UniqueClusters())),
+		Hosts:       int32(len(top.Hosts)),
+	}
+	return controller.Result{Objects: objects, Done: true}, nil
+}
+
+// Delete removes the fabric objects. It is one call because the implementation
+// knows the reverse order; the phase does not second-guess it.
+func (p *Phase) Delete(ctx context.Context, env *v1alpha1.NestedEnvironment, scope *controller.DeleteScope) error {
+	if p.fabric == nil {
+		return nil
+	}
+	if err := p.fabric.Delete(ctx, env, scope); err != nil {
+		return fmt.Errorf("fabric: delete: %w", err)
+	}
+	return nil
+}
+
+// Object is a convenience for implementations building their result lists.
+func Object(kind, name string) v1alpha1.ObservedObject {
+	return v1alpha1.ObservedObject{
+		Kind: kind,
+		Name: name,
+		Conditions: []metav1.Condition{{
+			Type:               "Configured",
+			Status:             metav1.ConditionTrue,
+			Reason:             "Converged",
+			Message:            kind + " is configured",
+			LastTransitionTime: metav1.Now(),
+		}},
+	}
+}
+
+var _ controller.Phase = (*Phase)(nil)

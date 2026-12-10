@@ -1,0 +1,194 @@
+package fabric
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/jcpowermac/nested-provisioner/api/v1alpha1"
+	"github.com/jcpowermac/nested-provisioner/internal/controller"
+	"github.com/jcpowermac/nested-provisioner/internal/platform"
+)
+
+func i32(v int32) *int32 { return &v }
+
+func env() (*v1alpha1.NestedEnvironment, *platform.Topology) {
+	e := &v1alpha1.NestedEnvironment{
+		ObjectMeta: metav1.ObjectMeta{Name: "ci-op-abc-1", Namespace: "vsphere-infra-helpers"},
+		Spec: v1alpha1.NestedEnvironmentSpec{
+			Lease:             v1alpha1.LeaseReference{Name: "lease-1"},
+			CredentialsSecret: corev1.LocalObjectReference{Name: "nested-vcenter"},
+			Media: v1alpha1.MediaSpec{
+				ESXi:    v1alpha1.OVFSource{OVFURL: "http://ova/esxi.ova"},
+				VCenter: v1alpha1.OVFSource{OVFURL: "http://ova/vcsa.ova"},
+			},
+			HostsPerFailureDomain: i32(1),
+			FailureDomains: []v1alpha1.FailureDomain{
+				{Name: "zone-1", Datacenter: "cidatacenter-nested-0", Cluster: "cicluster-nested-0", Networks: []string{"VM Network"}},
+				{Name: "zone-2", Datacenter: "cidatacenter-nested-0", Cluster: "cicluster-nested-0", Networks: []string{"VM Network"}},
+			},
+		},
+	}
+	top, err := platform.Derive(e)
+	if err != nil {
+		panic(err)
+	}
+	return e, top
+}
+
+// recordingFabric records the order of calls and can fail at a chosen step.
+type recordingFabric struct {
+	calls   []string
+	failAt  string
+	objects int
+	deletes int
+	delErr  error
+}
+
+func (f *recordingFabric) record(label string) ([]v1alpha1.ObservedObject, error) {
+	f.calls = append(f.calls, label)
+	if f.failAt == label {
+		return []v1alpha1.ObservedObject{Object("Datacenter", "cidatacenter-nested-0")},
+			errors.New("vSphere said no")
+	}
+	out := make([]v1alpha1.ObservedObject, 0, f.objects)
+	for i := 0; i < f.objects; i++ {
+		out = append(out, Object("Datacenter", "cidatacenter-nested-0"))
+	}
+	return out, nil
+}
+
+func (f *recordingFabric) EnsureDatacenters(context.Context, *v1alpha1.NestedEnvironment, *platform.Topology) ([]v1alpha1.ObservedObject, error) {
+	return f.record("datacenters")
+}
+
+func (f *recordingFabric) EnsureClusters(context.Context, *v1alpha1.NestedEnvironment, *platform.Topology) ([]v1alpha1.ObservedObject, error) {
+	return f.record("clusters")
+}
+
+func (f *recordingFabric) EnsureHosts(context.Context, *v1alpha1.NestedEnvironment, *platform.Topology) ([]v1alpha1.ObservedObject, error) {
+	return f.record("hosts")
+}
+
+func (f *recordingFabric) EnsureDatastores(context.Context, *v1alpha1.NestedEnvironment, *platform.Topology) ([]v1alpha1.ObservedObject, error) {
+	return f.record("datastores")
+}
+
+func (f *recordingFabric) EnsureDvs(context.Context, *v1alpha1.NestedEnvironment, *platform.Topology) ([]v1alpha1.ObservedObject, error) {
+	return f.record("dvswitch")
+}
+
+func (f *recordingFabric) EnsurePortGroups(context.Context, *v1alpha1.NestedEnvironment, *platform.Topology) ([]v1alpha1.ObservedObject, error) {
+	return f.record("portgroups")
+}
+
+func (f *recordingFabric) EnsureTags(context.Context, *v1alpha1.NestedEnvironment, *platform.Topology) ([]v1alpha1.ObservedObject, error) {
+	return f.record("tags")
+}
+
+func (f *recordingFabric) EnsureHostGroups(context.Context, *v1alpha1.NestedEnvironment, *platform.Topology) ([]v1alpha1.ObservedObject, error) {
+	return f.record("host groups")
+}
+
+func (f *recordingFabric) Delete(context.Context, *v1alpha1.NestedEnvironment, *controller.DeleteScope) error {
+	f.deletes++
+	return f.delErr
+}
+
+func TestPhaseName(t *testing.T) {
+	if got := New(nil).Name(); got != "fabric" {
+		t.Errorf("Name() = %q, want fabric", got)
+	}
+}
+
+// The order is the whole point of this phase: a host before its cluster, a
+// datastore before its host, or a tag before the object it tags, all fail.
+func TestReconcileRunsTheStepsInDependencyOrder(t *testing.T) {
+	e, top := env()
+	f := &recordingFabric{objects: 1}
+	p := New(f)
+
+	if _, err := p.Reconcile(context.Background(), e, top); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	want := []string{"datacenters", "clusters", "hosts", "datastores", "dvswitch", "portgroups", "tags", "host groups"}
+	if !reflect.DeepEqual(f.calls, want) {
+		t.Fatalf("call order = %v, want %v", f.calls, want)
+	}
+}
+
+func TestReconcileStopsAtTheFirstFailureAndReportsWhatExists(t *testing.T) {
+	e, top := env()
+	f := &recordingFabric{objects: 2, failAt: "datastores"}
+	p := New(f)
+
+	res, err := p.Reconcile(context.Background(), e, top)
+	if err == nil {
+		t.Fatal("Reconcile swallowed a step failure")
+	}
+	if f.calls[len(f.calls)-1] != "datastores" {
+		t.Fatalf("kept going after the failure: %v", f.calls)
+	}
+	// Three successful steps before "datastores", two objects each, plus the one
+	// object the failing step reported.
+	if want := 3*f.objects + 1; len(res.Objects) != want {
+		t.Errorf("Result.Objects = %d, want %d (predecessors plus the failing step's)", len(res.Objects), want)
+	}
+	if len(e.Status.Objects) != 0 {
+		t.Error("the phase wrote status directly; status belongs to the controller")
+	}
+}
+
+func TestReconcileIsDoneWhenEveryStepSucceeds(t *testing.T) {
+	e, top := env()
+	f := &recordingFabric{objects: 1}
+	p := New(f)
+
+	res, err := p.Reconcile(context.Background(), e, top)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if !res.Done {
+		t.Fatal("Done = false after every step succeeded")
+	}
+	if res.RequeueAfter != 0 {
+		t.Errorf("RequeueAfter = %v, want 0 for a synchronous phase", res.RequeueAfter)
+	}
+	if len(res.Objects) != 8 {
+		t.Errorf("Result.Objects = %d, want one per step", len(res.Objects))
+	}
+}
+
+func TestReconcileRequiresAnImplementation(t *testing.T) {
+	e, top := env()
+	if _, err := New(nil).Reconcile(context.Background(), e, top); err == nil {
+		t.Fatal("Reconcile ran without an implementation")
+	}
+}
+
+func TestDeleteCallsThroughAndPropagates(t *testing.T) {
+	e, top := env()
+	f := &recordingFabric{}
+	if err := New(f).Delete(context.Background(), e, &controller.DeleteScope{Environment: e.Name, Topology: top}); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if f.deletes != 1 {
+		t.Fatalf("fabric.Delete called %d times, want 1", f.deletes)
+	}
+
+	f2 := &recordingFabric{delErr: errors.New("vCenter unreachable")}
+	if err := New(f2).Delete(context.Background(), e, &controller.DeleteScope{Environment: e.Name}); err == nil {
+		t.Fatal("Delete swallowed a blocked teardown")
+	}
+}
+
+func TestDeleteWithoutAnImplementationIsANoOp(t *testing.T) {
+	e, _ := env()
+	if err := New(nil).Delete(context.Background(), e, &controller.DeleteScope{Environment: e.Name}); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+}

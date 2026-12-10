@@ -496,17 +496,20 @@ cannot wedge a `ci-op-*` namespace (§14.5).
 
    | Parity object | vcsim | Evidence |
    |---|---|---|
-   | datacenter, cluster, standalone-host add | **yes** | `simulator/folder.go` (`CreateDatacenter`, `CreateClusterEx`, `AddStandaloneHost`) |
+   | datacenter, cluster, standalone-host add | **yes** | `simulator/folder.go` (`CreateDatacenter`, `CreateClusterEx`, `AddStandaloneHostTask`) |
    | OVF import **with vApp property mapping** | **yes** | `simulator/ovf_manager.go:139-153,345` (`CreateImportSpec` honours `PropertyMapping`), `simulator/resource_pool.go` (`ImportVApp`) |
    | template clone + device changes | **yes** | `simulator/virtual_machine.go:2991` (`CloneVMTask`) |
-   | VMFS datastore creation | **no** | `simulator/host_datastore_system.go` has `CreateLocalDatastore:111` and `CreateNasDatastore:155` only |
-   | DVS **creation** | **no** — lookup only | `simulator/dvs_manager.go:18` (`DVSManagerLookupDvPortGroup`); no create method |
+   | VMFS datastore creation | **no** | `simulator/host_datastore_system.go` has `CreateLocalDatastore`, `CreateNasDatastore` and vSAN only |
+   | vAPI tags | **no** | vcsim serves no REST vAPI at all |
+   | DVS creation **and** DV portgroups | **yes** | `simulator/folder.go` (`CreateDVSTask`, covered by `folder_test.go:571`), `simulator/dvs.go:45` (`AddDVPortgroupTask`). Note: `DistributedVirtualSwitchManager.CreateDVS_Task` has no handler, only the folder path |
    | guest Tools / guest IP | simulated, not real | no guest OS runs; treat `WaitReady` as fixture-driven |
 
-   So the VM path (M1, M2) *is* simulatable, including OVF properties — the earlier claim that vcsim
-   has "no real OVF import" was wrong. The two fabric rows that vcsim cannot cover (VMFS datastore,
-   DVS creation) are covered by a fixture-driven fake at the `object.*` boundary plus the leased run
-   below. `govmomi/govc/test` and `vm-operator`'s vcsim builder are the models.
+   So the VM path (M1, M2) *is* simulatable, including OVF properties, and so are host add and the
+   distributed switch. The two rows vcsim cannot cover — VMFS datastore creation and vAPI tags — are
+   written against narrow interfaces (`VMFSCreator`, `TagAPI`) so their naming, device selection and
+   idempotency logic is unit-tested with a fake, and only the thin real adapter needs the leased run.
+   The simulator is deliberately **not** patched to fabricate those: a handler that returns success
+   without the semantics would let a broken implementation pass its tests. `govmomi/govc/test` and `vm-operator`'s vcsim builder are the models.
 3. **Leased integration** — the only place the fabric rows run for real: create a `NestedEnvironment`
    against a developer's leased vCenter, watch it reach `Ready`, `oc delete` it. Manual, opt-in,
    documented in `docs/developing.md`.
