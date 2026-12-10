@@ -1,0 +1,138 @@
+# Handoff — state of the operator
+
+Written 2026-12-10, at the end of a session that took the operator from "unit-tested" to
+"running against a real vCenter for the first time". Read this before touching anything.
+
+## Where the code is
+
+`main` at `842923d`, pushed. 11 packages, 191 tests, race-clean, `gofmt`/`go vet`/`govulncheck` clean,
+generated CRDs drift-free, Apache-2.0.
+
+```sh
+cd ~/Development/nested-provisioner
+make test                        # go test ./... -count=1 -race
+make manifests generate          # then `git diff --exit-code config api` must be empty
+```
+
+CI: `.github/workflows/{test,static,vuln}.yml`. `static` is gofmt+vet, **not** golangci-lint: no current
+release can decode this toolchain's export data (`export data version 5 > max 2`).
+
+## The test environment
+
+| | |
+|---|---|
+| Cluster | `jcallen3` — VMC, **OCP 5.0.4**, amd64, `system:admin` |
+| Kubeconfig | `/home/jcallen/before-installer-testing/vsphere-ipi/auth/kubeconfig` on **10.38.201.171**, copied locally to `~/.kube/jcallen3-vmc` |
+| SSH | `ssh -i ~/.ssh/id_ed25519_github jcallen@10.38.201.171` |
+| vCenter | `vcenter-130.ci.ibmc.devcluster.openshift.com`, datacenter `wldn-130-DC`, cluster `wldn-130-cl01`, datastore `wldn-130-cl01-vsan01`, network `ci-vlan-981` (a **DVPortgroup**, `dvportgroup-131`) |
+| Credentials | the cluster's own: `kube-system/vsphere-creds`, identity `administrator@vsphere.local`. Extract with `jq` on the `*.username` / `*.password` keys |
+| OVA host | `http://10.93.245.232:8080/` — ESXi 7.0u3q/8.0u2c/8.0u3/8.0u3g/9.0 and VCSA 7.0.3/8.0.2/8.0.3/9.1 |
+| Registry | **disabled** (`managementState: Removed`, no storage, no route). Do not try to push to it |
+
+Everything is reachable from the laptop: API server, OVA host, vCenter.
+
+### Objects created on the cluster (leave them, they are the test fixture)
+
+```sh
+NS=vsphere-infra-helpers
+oc get crd nestedenvironments.nested.openshift.io                    # our CRD
+oc get crd leases.vspherecapacitymanager.splat.io                    # VCM's, installed so we can read Leases
+oc get secret nested-vcenter -n $NS                                  # username/password from kube-system/vsphere-creds
+oc get lease.vspherecapacitymanager.splat.io lease-nested-test -n $NS # spec 16 vCPU/64GiB, status = the hosting topology above
+oc get nestedenv np-test-1 -n $NS                                    # the run that is stuck
+```
+
+The Lease's `status` was written by hand (`oc patch --subresource=status`), because no capacity manager
+runs here. It needs `name`, `region`, `zone`, `server` and `topology` or the CRD rejects it.
+
+### How to run the controller here (no image, no registry)
+
+```sh
+export KUBECONFIG=~/.kube/jcallen3-vmc
+cd ~/Development/nested-provisioner
+GOTOOLCHAIN=auto go build -o /tmp/np-manager ./cmd
+pkill -x np-manager        # never `pkill -f np-manager`: it matches the ssh/shell command line itself
+(nohup /tmp/np-manager > /tmp/np.log 2>&1 &)
+oc annotate nestedenv np-test-1 -n vsphere-infra-helpers run=$(date +%s) --overwrite   # force a reconcile
+tail -f /tmp/np.log
+```
+
+## What the real run proved
+
+Everything up to and including the OVF import worked against real infrastructure:
+
+- Lease read, `status.server` / `topology.datacenter` / `computeCluster` / `datastore` / `networks` parsed
+- credential Secret resolved, session authenticated to the real vCenter, finder resolved the leased DC,
+  cluster, datastore and the DVPortgroup
+- topology derived from the spec; conditions and `status.topology` written correctly
+- CRD schema enforcement verified on the API server (`spec.failureDomains: Required value`)
+- controller-side semantic validation verified (`Degraded/InvalidSpec` for a non-http OVF scheme)
+- finalizer added; blocked teardown reachable
+
+## Three real bugs the deploy found (all fixed and pushed)
+
+1. **Placement** (`0aa764c`): hosts and the appliance were cloned into the **nested** datacenter name
+   from the spec (`cidatacenter-nested-0`) against the **hosting** vCenter, where it cannot exist yet.
+   Placement now comes from the Lease (`vsphere.Target.Datacenter/Cluster/Networks`), and the spec's
+   names are only used by the fabric phase, which creates them inside the nested vCenter.
+2. **`.ova` parsing** (`fca3200`): the OVF path read the URL as XML. An appliance is a tar archive with
+   the descriptor inside, so line 1 is binary. Now uses govmomi's `ovf/importer`, downloads to a temp
+   file, and addresses the archive by its descriptor **entry name** (the reader matches entry names, not
+   archive paths).
+3. **Network mapping** (`842923d`): "Network 1" was hardcoded; the ESXi appliance declares **"VM
+   Network"**. Unmapped, vSphere fails the import with *"Host did not have any virtual network
+   defined"*, which reads like a host problem. Mappings are now built from the descriptor's own
+   NetworkSection, and the importer's `Log` is wired up because govmomi only *logs* a rejected mapping.
+
+## Where it stopped, and the next step
+
+`np-test-1` is `Degraded` with:
+
+```
+vms: host np-test-1-1: ovf: import "np-test-1-1": Host did not have any virtual network defined.
+```
+
+**The mapping is not the problem.** A direct diagnostic (`/tmp/diag`, throwaway, not in the repo) ran the
+same import against the same vCenter:
+
+- with the OVF's `VM Network` mapped to `ci-vlan-981` → **the VM was created** (`vm-9529`), i.e. the
+  mapping is valid and the import works
+- unmapped → the same "Host did not have any virtual network defined"
+
+So the controller is not applying the mapping it computes. Start there:
+
+1. Run the controller with the new build and confirm the `ovf:` log lines appear at all — if they do not,
+   the binary being run is stale or the mapping code is unreachable (the `opts` struct is built before
+   `archiveEntry`, and `opts.NetworkMapping` is set afterwards; check that ordering survived).
+2. Compare against `/tmp/diag/main.go`, which is known-good: same `Importer`, `Folder: "vm"`,
+   `ResourcePool: cluster.ResourcePool()`, `Archive: &importer.TapeArchive{...}`.
+3. If it then fails deeper (disk upload of an 864 MB appliance), the next suspects are the folder
+   `vm/nested` (create it first, the fabric phase is not in the pipeline for hosts) and the `Host` field
+   on `Importer`, which is `nil` in both paths.
+
+Expect the first success to take 10-20 minutes: the ESXi OVA is 864 MB, downloaded then uploaded.
+
+## Not done
+
+- **M3 remainder**: host power policy/autostart, HBA rescan, vMotion vmk0, maintenance-mode exit, NFS
+  mounts, the DVS host uplink join (`vmnic1`). `docs/design.md` Appendix A marks each row's status.
+- **M4** guest-ops certificates (`phase/certs` does not exist).
+- **M5** the GC sweep for leaked environments.
+- **M6** the CI step (the `commands.sh` that creates the CR and waits) — does not exist. Nothing in
+  `openshift/release` has been touched.
+- **A real Lease**: the one here is hand-written. `vsphere-capacity-manager` is not deployed anywhere in
+  this setup.
+- **The image**: builds fine on-cluster (the build reached "Successfully tagged"), but cannot be pushed:
+  the registry is disabled. A real deployment needs quay, or a registry with storage.
+
+## Traps worth remembering
+
+- `pkill -f <name>` in an ssh command kills the ssh shell itself. Use `pkill -x`.
+- `git commit -m "…"` with backticks executes them. Use `-F <file>` (one commit already had to be
+  amended for this).
+- VMC clusters have **no standard portgroup** — every network is a DVPortgroup. Anything that assumes
+  "VM Network" as a standard network fails here.
+- The OCP 5 build API exists, and an in-cluster binary build works, but the build output must be a
+  `DockerImage` referencing the registry service *and* the registry must be enabled; `ImageStreamTag`
+  output does not resolve without an existing tag.
+- `/tmp/esxi.ova` (864 MB) and `/tmp/diag` are scratch; delete them.
