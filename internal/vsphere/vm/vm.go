@@ -415,6 +415,21 @@ func EnsureDisk(ctx context.Context, vmObj *object.VirtualMachine, unit int32, s
 	return nil
 }
 
+// ApplyHardware converges the hardware the Ansible pinned: CPU count, cores per
+// socket, memory, high shares, hardware version and nested virtualisation. It runs
+// after a clone or an OVF deploy, because neither reliably carries all of it: an
+// OVF's own spec wins at deploy time, and older vCenters drop parts of a clone spec.
+func ApplyHardware(ctx context.Context, vmObj *object.VirtualMachine, spec CloneSpec) error {
+	task, err := vmObj.Reconfigure(ctx, *configSpec(spec))
+	if err != nil {
+		return fmt.Errorf("vm: reconfigure %q: %w", vmObj.Name(), err)
+	}
+	if err := task.Wait(ctx); err != nil {
+		return fmt.Errorf("vm: wait for reconfigure of %q: %w", vmObj.Name(), err)
+	}
+	return nil
+}
+
 // Disks returns a VM's disks.
 func Disks(ctx context.Context, vm *object.VirtualMachine) ([]DiskInfo, error) {
 	devices, err := vm.Device(ctx)

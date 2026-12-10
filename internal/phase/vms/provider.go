@@ -26,6 +26,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/vmware/govmomi/find"
+	"github.com/vmware/govmomi/object"
+	"github.com/vmware/govmomi/vim25"
 
 	"github.com/jcpowermac/nested-provisioner/api/v1alpha1"
 	"github.com/jcpowermac/nested-provisioner/internal/controller"
@@ -139,8 +141,14 @@ func (p *VSphereProvisioner) EnsureHost(ctx context.Context, env *v1alpha1.Neste
 		return Host{}, err
 	}
 
-	cloned, _, err := vm.CloneFromTemplate(ctx, c.Finder(), spec)
+	cloned, _, err := p.deployHost(ctx, c.Client, c.Finder(), env, target, spec)
 	if err != nil {
+		return Host{}, p.maybeAuth(ctx, cfg, err)
+	}
+
+	// Hardware is applied explicitly: an OVF deploy keeps the OVF's own spec, and a
+	// clone does not always carry ours.
+	if err := vm.ApplyHardware(ctx, cloned, spec); err != nil {
 		return Host{}, p.maybeAuth(ctx, cfg, err)
 	}
 
@@ -169,6 +177,38 @@ func (p *VSphereProvisioner) EnsureHost(ctx context.Context, env *v1alpha1.Neste
 		result.Address = address
 	}
 	return result, nil
+}
+
+// deployHost clones the host from the imported template when one exists, and
+// deploys it straight from the OVF when it does not. The second path is what makes
+// the operator self-contained: it needs no pre-synced template, and it can set the
+// vApp properties a clone cannot.
+func (p *VSphereProvisioner) deployHost(ctx context.Context, rt *vim25.Client, f *find.Finder, env *v1alpha1.NestedEnvironment, target vsphere.Target, spec vm.CloneSpec) (*object.VirtualMachine, bool, error) {
+	deployed, created, err := vm.CloneFromTemplate(ctx, f, spec)
+	if err == nil {
+		return deployed, created, nil
+	}
+	// Only a missing template falls back: a permission or connectivity error must
+	// surface, not turn into a second, slower failure.
+	if !strings.Contains(err.Error(), "not found") {
+		return nil, false, err
+	}
+	ovfSpec := vm.OVFSpec{
+		Name:       spec.Name,
+		OVFURL:     env.Spec.Media.ESXi.OVFURL,
+		Datacenter: spec.Datacenter,
+		Cluster:    spec.Cluster,
+		Folder:     spec.Folder,
+		Datastore:  spec.Datastore,
+		Networks:   spec.Networks,
+		Owner:      spec.Owner,
+		Properties: map[string]string{
+			// The ESXi appliance takes its root password from a vApp property, which
+			// only a deploy can set.
+			"guestinfo.password": target.Config.Password,
+		},
+	}
+	return vm.DeployFromOvf(ctx, rt, f, ovfSpec)
 }
 
 // DeleteHost removes one ESXi host by name. A host that is already gone is

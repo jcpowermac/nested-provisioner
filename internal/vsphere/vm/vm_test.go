@@ -292,3 +292,42 @@ func TestConfigSpec(t *testing.T) {
 		t.Errorf("extraConfig set without NestedHV: %v", got.ExtraConfig)
 	}
 }
+
+// ApplyHardware is what makes an OVF deploy usable as a nested host: the OVF's own
+// hardware spec wins at deploy time, so nested virtualisation, hardware version and
+// the CPU/memory the lease allows have to be applied afterwards.
+func TestApplyHardwareReconfigures(t *testing.T) {
+	_, f, templates := startVCSim(t)
+	ctx := context.Background()
+	spec := specFor(templates[0].Name())
+
+	vmObj, _, err := CloneFromTemplate(ctx, f, spec)
+	if err != nil {
+		t.Fatalf("clone: %v", err)
+	}
+	spec.CPUs = 6
+	spec.MemoryMiB = 12288
+	if err := ApplyHardware(ctx, vmObj, spec); err != nil {
+		t.Fatalf("ApplyHardware: %v", err)
+	}
+
+	var props mo.VirtualMachine
+	if err := vmObj.Properties(ctx, vmObj.Reference(), []string{"config"}, &props); err != nil {
+		t.Fatalf("properties: %v", err)
+	}
+	if props.Config.Hardware.NumCPU != 6 {
+		t.Errorf("numCPU = %d, want 6", props.Config.Hardware.NumCPU)
+	}
+	if int64(props.Config.Hardware.MemoryMB) != 12288 {
+		t.Errorf("memoryMB = %d, want 12288", props.Config.Hardware.MemoryMB)
+	}
+	extra := map[string]string{}
+	for _, kv := range props.Config.ExtraConfig {
+		if opt, ok := kv.(*vimtypes.OptionValue); ok {
+			extra[opt.Key] = fmt.Sprint(opt.Value)
+		}
+	}
+	if extra["vvtd.enabled"] != "TRUE" {
+		t.Error("nested virtualisation was lost by the reconfigure")
+	}
+}
