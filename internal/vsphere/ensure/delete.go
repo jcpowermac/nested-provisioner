@@ -1,0 +1,194 @@
+package ensure
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/vmware/govmomi/find"
+	"github.com/vmware/govmomi/object"
+	"github.com/vmware/govmomi/vim25/soap"
+	vimtypes "github.com/vmware/govmomi/vim25/types"
+)
+
+// The Delete* functions are the teardown half of each Ensure*. They are all the
+// same shape: resolve by name, destroy, and treat "already gone" as success,
+// because teardown is retried after a blocked pass.
+
+// DeleteDatacenter removes a nested datacenter and everything in it.
+func DeleteDatacenter(ctx context.Context, rt soap.RoundTripper, f *find.Finder, name string) error {
+	dc, err := f.Datacenter(ctx, name)
+	if err != nil {
+		if isNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("ensure: look up datacenter %q: %w", name, err)
+	}
+	task, err := dc.Destroy(ctx)
+	if err != nil {
+		if isNotFound(err) || isAlreadyGone(err) {
+			return nil
+		}
+		return fmt.Errorf("ensure: destroy datacenter %q: %w", name, err)
+	}
+	return waitOrGone(ctx, task, "datacenter "+name)
+}
+
+// DeleteCluster removes a nested cluster, by name or by the full path the spec
+// gave.
+func DeleteCluster(ctx context.Context, rt soap.RoundTripper, f *find.Finder, datacenter, name, fullPath string) error {
+	if _, err := DatacenterByName(ctx, f, datacenter); err != nil {
+		if isNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("ensure: datacenter %q: %w", datacenter, err)
+	}
+	lookup := name
+	if strings.TrimSpace(fullPath) != "" {
+		lookup = fullPath
+	}
+	cluster, err := f.ClusterComputeResource(ctx, lookup)
+	if err != nil {
+		if isNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("ensure: look up cluster %q: %w", lookup, err)
+	}
+	task, err := cluster.Destroy(ctx)
+	if err != nil {
+		if isAlreadyGone(err) {
+			return nil
+		}
+		return fmt.Errorf("ensure: destroy cluster %q: %w", name, err)
+	}
+	return waitOrGone(ctx, task, "cluster "+name)
+}
+
+// DeleteHost removes a nested ESXi host from its cluster.
+func DeleteHost(ctx context.Context, rt soap.RoundTripper, f *find.Finder, address string) error {
+	host, err := f.HostSystem(ctx, address)
+	if err != nil {
+		if isNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("ensure: look up host %q: %w", address, err)
+	}
+	task, err := host.Destroy(ctx)
+	if err != nil {
+		if isAlreadyGone(err) {
+			return nil
+		}
+		return fmt.Errorf("ensure: destroy host %q: %w", address, err)
+	}
+	return waitOrGone(ctx, task, "host "+address)
+}
+
+// DeleteDvs removes a distributed switch and its portgroups.
+func DeleteDvs(ctx context.Context, rt soap.RoundTripper, f *find.Finder, name string) error {
+	network, err := f.Network(ctx, name)
+	if err != nil {
+		if isNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("ensure: look up dvswitch %q: %w", name, err)
+	}
+	dvs, ok := network.(*object.DistributedVirtualSwitch)
+	if !ok {
+		return fmt.Errorf("ensure: %q is not a dvswitch", name)
+	}
+	task, err := dvs.Destroy(ctx)
+	if err != nil {
+		if isAlreadyGone(err) {
+			return nil
+		}
+		return fmt.Errorf("ensure: destroy dvswitch %q: %w", name, err)
+	}
+	return waitOrGone(ctx, task, "dvswitch "+name)
+}
+
+// DeletePortGroup removes one portgroup, leaving its switch alone.
+func DeletePortGroup(ctx context.Context, rt soap.RoundTripper, f *find.Finder, name string) error {
+	network, err := f.Network(ctx, name)
+	if err != nil {
+		if isNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("ensure: look up portgroup %q: %w", name, err)
+	}
+	pg, ok := network.(*object.DistributedVirtualPortgroup)
+	if !ok {
+		return fmt.Errorf("ensure: %q is not a distributed portgroup", name)
+	}
+	task, err := pg.Destroy(ctx)
+	if err != nil {
+		if isAlreadyGone(err) {
+			return nil
+		}
+		return fmt.Errorf("ensure: destroy portgroup %q: %w", name, err)
+	}
+	return waitOrGone(ctx, task, "portgroup "+name)
+}
+
+// DeleteHostGroup removes a DRS host group.
+func DeleteHostGroup(ctx context.Context, rt soap.RoundTripper, f *find.Finder, datacenter, clusterName, name string) error {
+	if _, err := DatacenterByName(ctx, f, datacenter); err != nil {
+		if isNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("ensure: datacenter %q: %w", datacenter, err)
+	}
+	cluster, err := f.ClusterComputeResource(ctx, clusterName)
+	if err != nil {
+		if isNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("ensure: cluster %q: %w", clusterName, err)
+	}
+
+	_, exists, err := hostGroupHosts(ctx, cluster, name)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return nil
+	}
+
+	spec := vimtypes.ClusterConfigSpecEx{
+		GroupSpec: []vimtypes.ClusterGroupSpec{{
+			// Remove identifies the entry by RemoveKey, not by Info: that is the
+			// ArrayUpdateSpec contract, and passing Info instead makes vSphere
+			// (and vcsim) fail to find the entry.
+			ArrayUpdateSpec: vimtypes.ArrayUpdateSpec{
+				Operation: vimtypes.ArrayUpdateOperationRemove,
+				RemoveKey: name,
+			},
+		}},
+	}
+	task, err := cluster.Reconfigure(ctx, &spec, true)
+	if err != nil {
+		return fmt.Errorf("ensure: remove host group %q: %w", name, err)
+	}
+	return waitOrGone(ctx, task, "host group "+name)
+}
+
+// waitOrGone waits for a destroy task, treating "the object is already gone" as
+// success. Teardown retries, and a retry after a lost response must not fail.
+func waitOrGone(ctx context.Context, task *object.Task, what string) error {
+	if err := task.Wait(ctx); err != nil {
+		if isNotFound(err) || isAlreadyGone(err) {
+			return nil
+		}
+		return fmt.Errorf("ensure: wait for %s: %w", what, err)
+	}
+	return nil
+}
+
+// isAlreadyGone reports the faults vSphere returns when the object a task was
+// operating on has disappeared: benign on a retried teardown.
+func isAlreadyGone(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "ManagedObjectNotFound") ||
+		strings.Contains(msg, "was not found") ||
+		strings.Contains(msg, "has already been deleted") ||
+		strings.Contains(msg, "ResourceInUse")
+}

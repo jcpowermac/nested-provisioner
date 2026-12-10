@@ -1,0 +1,411 @@
+package fabric
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/vmware/govmomi/find"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/jcpowermac/nested-provisioner/api/v1alpha1"
+	"github.com/jcpowermac/nested-provisioner/internal/controller"
+	"github.com/jcpowermac/nested-provisioner/internal/platform"
+	"github.com/jcpowermac/nested-provisioner/internal/vsphere"
+	"github.com/jcpowermac/nested-provisioner/internal/vsphere/ensure"
+)
+
+// DefaultDeviceCTD is the disk the nested ESXi data disk lands on. The Ansible
+// matches this controller:target:device because the canonical device name varies
+// between ESXi builds (create_datastore.yml:16-37).
+const DefaultDeviceCTD = "vmhba0:C0:T2:L0"
+
+// VSphereFabric is the real Fabric: it plans from the topology, then calls the
+// ensure functions over one cached connection to the nested vCenter.
+//
+// The nested vCenter's address and credentials come from status.vcenter, which
+// the vcenter phase wrote after the appliance answered its API.
+type VSphereFabric struct {
+	// Client reads the Lease and the credential Secret.
+	Client client.Client
+	// Cache holds the connection to the hosted (nested) vCenter.
+	Cache *vsphere.Cache
+	// HostUsername and HostPassword are the nested ESXi credentials. The Ansible
+	// used root (addhosts_vcenter.yml:109).
+	HostUsername string
+	HostPassword string
+	// DeviceCTD selects the VMFS disk; empty uses DefaultDeviceCTD.
+	DeviceCTD string
+	// DatastoreCreator builds a VMFSCreator for a host.
+	DatastoreCreator func(ctx context.Context, f *find.Finder, hostAddress string) (ensure.VMFSCreator, error)
+	// TagAPI builds the vAPI tag surface for the nested vCenter.
+	TagAPI func(ctx context.Context, c *vsphere.Client) (ensure.TagAPI, error)
+}
+
+// EnsureDatacenters creates the nested datacenters.
+func (f *VSphereFabric) EnsureDatacenters(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error) {
+	c, err := f.connect(ctx, env)
+	if err != nil {
+		return nil, err
+	}
+	var objects []v1alpha1.ObservedObject
+	for _, dc := range DatacenterPlans(top) {
+		if _, err := ensure.EnsureDatacenter(ctx, c.Client, c.Finder(), dc); err != nil {
+			return objects, err
+		}
+		objects = append(objects, Object("Datacenter", dc))
+	}
+	return objects, nil
+}
+
+// EnsureClusters creates the clusters and their resource pools.
+func (f *VSphereFabric) EnsureClusters(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error) {
+	c, err := f.connect(ctx, env)
+	if err != nil {
+		return nil, err
+	}
+	var objects []v1alpha1.ObservedObject
+	for _, plan := range ClusterPlans(top) {
+		if _, err := ensure.EnsureCluster(ctx, c.Client, c.Finder(), ensure.ClusterSpec{
+			Datacenter:   plan.Datacenter,
+			Name:         plan.Name,
+			FullPath:     plan.FullPath,
+			ResourcePool: ensure.ResourcePoolName,
+		}); err != nil {
+			return objects, err
+		}
+		objects = append(objects, Object("Cluster", plan.Name), Object("ResourcePool", ensure.ResourcePoolName))
+	}
+	return objects, nil
+}
+
+// EnsureHosts adds the nested ESXi hosts. A host without an address yet is
+// reported as not ready rather than added at an empty address.
+func (f *VSphereFabric) EnsureHosts(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error) {
+	c, err := f.connect(ctx, env)
+	if err != nil {
+		return nil, err
+	}
+	var objects []v1alpha1.ObservedObject
+	for _, plan := range HostPlans(top, HostAddresses(env)) {
+		if plan.Address == "" {
+			return objects, fmt.Errorf("%w: host %q has no address yet", ensure.ErrNotReady, plan.Name)
+		}
+		if _, err := ensure.EnsureHost(ctx, c.Client, c.Finder(), ensure.HostSpec{
+			Datacenter: plan.Datacenter,
+			Cluster:    plan.Cluster,
+			Address:    plan.Address,
+			Username:   f.hostUsername(),
+			Password:   f.hostPassword(),
+			Name:       plan.Address,
+		}); err != nil {
+			return objects, err
+		}
+		objects = append(objects, Object("HostSystem", plan.Address))
+	}
+	return objects, nil
+}
+
+// EnsureDatastores creates one VMFS datastore per host.
+func (f *VSphereFabric) EnsureDatastores(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error) {
+	c, err := f.connect(ctx, env)
+	if err != nil {
+		return nil, err
+	}
+	if f.DatastoreCreator == nil {
+		return nil, fmt.Errorf("fabric: no datastore creator configured")
+	}
+	var objects []v1alpha1.ObservedObject
+	for _, plan := range DatastorePlans(top, HostAddresses(env), f.deviceCTD()) {
+		if plan.Address == "" {
+			return objects, fmt.Errorf("%w: datastore %q has no host address", ensure.ErrNotReady, plan.Name)
+		}
+		creator, err := f.DatastoreCreator(ctx, c.Finder(), plan.Address)
+		if err != nil {
+			return objects, err
+		}
+		if _, err := ensure.EnsureVmfsDatastore(ctx, creator, ensure.VMFSDatastoreSpec{
+			Name:      plan.Name,
+			DeviceCTD: plan.DeviceCTD,
+		}); err != nil {
+			return objects, err
+		}
+		objects = append(objects, Object("Datastore", plan.Name))
+	}
+	return objects, nil
+}
+
+// EnsureDvs creates the distributed switches.
+func (f *VSphereFabric) EnsureDvs(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error) {
+	c, err := f.connect(ctx, env)
+	if err != nil {
+		return nil, err
+	}
+	var objects []v1alpha1.ObservedObject
+	for _, plan := range DvsPlans(top) {
+		if _, err := ensure.EnsureDvs(ctx, c.Client, c.Finder(), ensure.DVSSpec{
+			Datacenter: plan.Datacenter,
+			Name:       plan.Name,
+			MTU:        9000, // the failure domains assume jumbo frames
+			Version:    "6.6.0",
+			Uplinks:    1,
+		}); err != nil {
+			return objects, err
+		}
+		objects = append(objects, Object("Dvs", plan.Name))
+	}
+	return objects, nil
+}
+
+// EnsurePortGroups creates the portgroups the failure domains name.
+func (f *VSphereFabric) EnsurePortGroups(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error) {
+	c, err := f.connect(ctx, env)
+	if err != nil {
+		return nil, err
+	}
+	var objects []v1alpha1.ObservedObject
+	for _, plan := range PortGroupPlans(top) {
+		if _, err := ensure.EnsureDvsPortGroup(ctx, c.Client, c.Finder(), ensure.PortGroupSpec{
+			Datacenter: plan.Datacenter,
+			Switch:     plan.Switch,
+			Name:       plan.Name,
+			VLAN:       0, // the deployment network is untagged
+			Ports:      120,
+		}); err != nil {
+			return objects, err
+		}
+		objects = append(objects, Object("PortGroup", plan.Name))
+	}
+	return objects, nil
+}
+
+// EnsureTags creates the zone and region tags and attaches them to the objects
+// the installer's failure domains refer to.
+func (f *VSphereFabric) EnsureTags(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error) {
+	if f.TagAPI == nil {
+		return nil, fmt.Errorf("fabric: no tag api configured")
+	}
+	c, err := f.connect(ctx, env)
+	if err != nil {
+		return nil, err
+	}
+	api, err := f.TagAPI(ctx, c)
+	if err != nil {
+		return nil, err
+	}
+
+	var objects []v1alpha1.ObservedObject
+	if _, _, err := ensure.EnsureTagCategory(ctx, api, ensure.CategorySpec{
+		Name:            ensure.CategoryZone,
+		Description:     "Zone tags",
+		Cardinality:     "SINGLE",
+		AssociableTypes: []string{"HostSystem", "ClusterComputeResource"},
+	}); err != nil {
+		return objects, err
+	}
+	if _, _, err := ensure.EnsureTagCategory(ctx, api, ensure.CategorySpec{
+		Name:            ensure.CategoryRegion,
+		Description:     "Region tags",
+		Cardinality:     "SINGLE",
+		AssociableTypes: []string{"Datacenter", "ClusterComputeResource"},
+	}); err != nil {
+		return objects, err
+	}
+
+	for _, fd := range top.FailureDomains {
+		zone, region := ZoneRegionTags(fd, top)
+		zoneTag, _, err := ensure.EnsureTag(ctx, api, ensure.CategoryZone, zone, "zone "+zone)
+		if err != nil {
+			return objects, err
+		}
+		regionTag, _, err := ensure.EnsureTag(ctx, api, ensure.CategoryRegion, region, "region "+region)
+		if err != nil {
+			return objects, err
+		}
+		objects = append(objects, Object("Tag", zone), Object("Tag", region))
+
+		// The datacenter carries the region; the cluster carries both, which is
+		// what the installer's failure-domain lookup reads.
+		dcID, err := moID(ctx, c.Finder(), top.DatacenterFor(fd))
+		if err != nil {
+			return objects, err
+		}
+		if err := ensure.AttachTag(ctx, api, regionTag, dcID); err != nil {
+			return objects, err
+		}
+		if i, ok := clusterIndexFor(top, fd); ok {
+			clusterID, err := moID(ctx, c.Finder(), top.Clusters[i])
+			if err != nil {
+				return objects, err
+			}
+			if err := ensure.AttachTag(ctx, api, zoneTag, clusterID); err != nil {
+				return objects, err
+			}
+			if err := ensure.AttachTag(ctx, api, regionTag, clusterID); err != nil {
+				return objects, err
+			}
+		}
+	}
+	return objects, nil
+}
+
+// EnsureHostGroups creates the DRS host groups.
+func (f *VSphereFabric) EnsureHostGroups(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error) {
+	c, err := f.connect(ctx, env)
+	if err != nil {
+		return nil, err
+	}
+	var objects []v1alpha1.ObservedObject
+	for _, plan := range HostGroupPlans(top) {
+		if _, err := ensure.EnsureHostGroup(ctx, c.Client, c.Finder(), ensure.HostGroupSpec{
+			Datacenter: plan.Datacenter,
+			Cluster:    plan.Cluster,
+			Name:       plan.Name,
+			Hosts:      plan.Hosts,
+		}); err != nil {
+			return objects, err
+		}
+		objects = append(objects, Object("HostGroup", plan.Name))
+	}
+	return objects, nil
+}
+
+// DeleteStep removes one step's objects. The phase calls it in reverse order.
+func (f *VSphereFabric) DeleteStep(ctx context.Context, env *v1alpha1.NestedEnvironment, scope *controller.DeleteScope, step string) error {
+	c, err := f.connect(ctx, env)
+	if err != nil {
+		// The nested vCenter may already be gone, which is the goal.
+		if errors.Is(err, errNoNestedVCenter) {
+			return nil
+		}
+		return err
+	}
+
+	switch step {
+	case "host groups":
+		for _, plan := range HostGroupPlans(topOf(scope)) {
+			if err := ensure.DeleteHostGroup(ctx, c.Client, c.Finder(), plan.Datacenter, plan.Cluster, plan.Name); err != nil {
+				return err
+			}
+		}
+	case "tags":
+		// Tags are removed with the objects they are attached to; leaving them is
+		// harmless and deleting a category detaches everything under it.
+		return nil
+	case "portgroups":
+		for _, plan := range PortGroupPlans(topOf(scope)) {
+			if err := ensure.DeletePortGroup(ctx, c.Client, c.Finder(), plan.Name); err != nil {
+				return err
+			}
+		}
+	case "dvswitch":
+		for _, plan := range DvsPlans(topOf(scope)) {
+			if err := ensure.DeleteDvs(ctx, c.Client, c.Finder(), plan.Name); err != nil {
+				return err
+			}
+		}
+	case "datastores":
+		// Datastores live on the hosts, so removing the hosts removes them.
+		return nil
+	case "hosts":
+		for _, plan := range HostPlans(topOf(scope), HostAddresses(env)) {
+			if plan.Address == "" {
+				continue
+			}
+			if err := ensure.DeleteHost(ctx, c.Client, c.Finder(), plan.Address); err != nil {
+				return err
+			}
+		}
+	case "clusters":
+		for _, plan := range ClusterPlans(topOf(scope)) {
+			if err := ensure.DeleteCluster(ctx, c.Client, c.Finder(), plan.Datacenter, plan.Name, plan.FullPath); err != nil {
+				return err
+			}
+		}
+	case "datacenters":
+		for _, dc := range DatacenterPlans(topOf(scope)) {
+			if err := ensure.DeleteDatacenter(ctx, c.Client, c.Finder(), dc); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// errNoNestedVCenter means status.vcenter has not been written, so there is
+// nothing in the nested vCenter to tear down.
+var errNoNestedVCenter = errors.New("fabric: nested vCenter is not known")
+
+// connect returns a client for the *nested* vCenter, from status.vcenter. The
+// credentials are the same Secret the appliance was deployed with.
+func (f *VSphereFabric) connect(ctx context.Context, env *v1alpha1.NestedEnvironment) (*vsphere.Client, error) {
+	if f.Cache == nil {
+		return nil, fmt.Errorf("fabric: no vCenter cache configured")
+	}
+	if env.Status.VCenter == nil || env.Status.VCenter.Address == "" {
+		return nil, errNoNestedVCenter
+	}
+	// The nested vCenter authenticates with the same administrator credential the
+	// appliance was configured with, which comes from the same Secret.
+	target, err := vsphere.Resolve(ctx, f.Client, env.Spec.Lease.Name, env.Spec.Lease.Namespace,
+		env.Spec.CredentialsSecret.Name, env.Namespace)
+	if err != nil {
+		return nil, err
+	}
+	cfg := target.Config
+	cfg.URL = "https://" + env.Status.VCenter.Address + "/sdk"
+	if env.Spec.VCenter.Domain != "" {
+		cfg.Username = "administrator@" + env.Spec.VCenter.Domain
+	}
+	return f.Cache.Get(ctx, cfg)
+}
+
+func (f *VSphereFabric) hostUsername() string {
+	if f.HostUsername != "" {
+		return f.HostUsername
+	}
+	// The Ansible used root against the nested ESXi hosts.
+	return "root"
+}
+
+func (f *VSphereFabric) hostPassword() string { return f.HostPassword }
+
+func (f *VSphereFabric) deviceCTD() string {
+	if f.DeviceCTD != "" {
+		return f.DeviceCTD
+	}
+	return DefaultDeviceCTD
+}
+
+func topOf(scope *controller.DeleteScope) *platform.Topology {
+	if scope == nil || scope.Topology == nil {
+		return &platform.Topology{}
+	}
+	return scope.Topology
+}
+
+func clusterIndexFor(top *platform.Topology, fd string) (int, bool) {
+	for i, name := range top.FailureDomains {
+		if name == fd && i < len(top.Clusters) {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+// moID resolves an inventory name to its MoID, which is what vAPI tags attach to.
+func moID(ctx context.Context, f *find.Finder, name string) (string, error) {
+	// Datacenters, clusters and hosts all live in the same inventory; try each.
+	if dc, err := f.Datacenter(ctx, name); err == nil {
+		return dc.Reference().Value, nil
+	}
+	if cluster, err := f.ClusterComputeResource(ctx, name); err == nil {
+		return cluster.Reference().Value, nil
+	}
+	if host, err := f.HostSystem(ctx, name); err == nil {
+		return host.Reference().Value, nil
+	}
+	return "", fmt.Errorf("fabric: cannot resolve %q to a managed object", name)
+}
+
+var _ Fabric = (*VSphereFabric)(nil)

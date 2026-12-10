@@ -48,7 +48,26 @@ type Topology struct {
 	// FailureDomains is the spec order, kept so callers never rely on map order.
 	FailureDomains []string
 
-	hostsByFD map[string][]string
+	hostsByFD    map[string][]string
+	datacenterBy map[string]string
+	fdByHost     map[string]string
+}
+
+// DatacenterFor returns the datacenter a failure domain lives in. Several
+// failure domains may share one, which is why this is a lookup and not an index.
+func (t *Topology) DatacenterFor(fd string) string {
+	if t.datacenterBy == nil {
+		return ""
+	}
+	return t.datacenterBy[fd]
+}
+
+// FailureDomainOf returns the failure domain that owns a host.
+func (t *Topology) FailureDomainOf(host string) string {
+	if t.fdByHost == nil {
+		return ""
+	}
+	return t.fdByHost[host]
 }
 
 // HostsByFailureDomain returns the hosts of each failure domain.
@@ -100,6 +119,8 @@ func Derive(env *v1alpha1.NestedEnvironment) (*Topology, error) {
 		VCenterVM:             env.Name + VCenterVMSuffix,
 		HostsPerFailureDomain: perFD,
 		hostsByFD:             make(map[string][]string, len(env.Spec.FailureDomains)),
+		datacenterBy:          make(map[string]string, len(env.Spec.FailureDomains)),
+		fdByHost:              make(map[string]string),
 	}
 
 	seenDC := make(map[string]bool)
@@ -107,6 +128,7 @@ func Derive(env *v1alpha1.NestedEnvironment) (*Topology, error) {
 	index := 0
 	for _, fd := range env.Spec.FailureDomains {
 		top.FailureDomains = append(top.FailureDomains, fd.Name)
+		top.datacenterBy[fd.Name] = fd.Datacenter
 		if !seenDC[fd.Datacenter] {
 			seenDC[fd.Datacenter] = true
 			top.Datacenters = append(top.Datacenters, fd.Datacenter)
@@ -117,6 +139,7 @@ func Derive(env *v1alpha1.NestedEnvironment) (*Topology, error) {
 			host := fmt.Sprintf("%s-%d", env.Name, index)
 			top.Hosts = append(top.Hosts, host)
 			top.hostsByFD[fd.Name] = append(top.hostsByFD[fd.Name], host)
+			top.fdByHost[host] = fd.Name
 		}
 		for _, n := range fd.Networks {
 			if !seenNetwork[n] {

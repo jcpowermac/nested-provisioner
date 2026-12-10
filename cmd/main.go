@@ -40,6 +40,7 @@ import (
 
 	nestedv1alpha1 "github.com/jcpowermac/nested-provisioner/api/v1alpha1"
 	"github.com/jcpowermac/nested-provisioner/internal/controller"
+	"github.com/jcpowermac/nested-provisioner/internal/phase/fabric"
 	"github.com/jcpowermac/nested-provisioner/internal/phase/media"
 	"github.com/jcpowermac/nested-provisioner/internal/phase/vcenter"
 	"github.com/jcpowermac/nested-provisioner/internal/phase/vms"
@@ -218,10 +219,19 @@ func main() {
 
 	provisioner := vms.NewVSphereProvisioner(mgr.GetClient(), cache)
 	appliance := vcenter.NewVSphereProvisioner(mgr.GetClient(), cache)
+	nestedFabric := &fabric.VSphereFabric{
+		Client: mgr.GetClient(),
+		Cache:  cache,
+		// The nested ESXi hosts authenticate as root, as the Ansible did
+		// (addhosts_vcenter.yml:109).
+		HostUsername: "root",
+		HostPassword: os.Getenv("NESTED_HOST_PASSWORD"),
+	}
 	phases := []controller.Phase{
 		media.New(nil), // OVF reachability, before anything is cloned
-		vms.New(provisioner, maxConcurrentReconciles),
-		vcenter.New(appliance), // a guest of the hosts, so it runs after them
+		vms.New(provisioner, maxConcurrentReconciles), // the hosts
+		vcenter.New(appliance),                        // a guest of the hosts, so it runs after them
+		fabric.New(nestedFabric),                      // the nested vCenter's own configuration
 	}
 
 	if err := (&controller.Reconciler{

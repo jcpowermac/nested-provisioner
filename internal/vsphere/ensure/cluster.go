@@ -12,6 +12,10 @@ import (
 	vimtypes "github.com/vmware/govmomi/vim25/types"
 )
 
+// ResourcePoolName is created inside every nested cluster, matching the Ansible
+// (addhosts_vcenter.yml:205-212).
+const ResourcePoolName = "ipi-ci-clusters"
+
 // ClusterSpec is one nested cluster.
 type ClusterSpec struct {
 	// Datacenter is the nested datacenter to create it in.
