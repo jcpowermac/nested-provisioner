@@ -9,8 +9,11 @@ failure modes the code defends against.
 
 ```sh
 go install github.com/operator-framework/operator-sdk/cmd/operator-sdk@latest   # needs libgpgme
-make envtest                     # envtest binaries, if you use the ginkgo suite
 ```
+
+`make test` needs no API server, so the envtest binaries are not required. `make envtest` remains for
+anyone adding an envtest suite later. `golangci-lint` (`make lint`) is installed on demand but current
+releases cannot read this module's Go export data; `go vet` is the gate that works.
 
 ## Build and test
 
@@ -18,7 +21,7 @@ make envtest                     # envtest binaries, if you use the ginkgo suite
 make manifests generate          # CRD, RBAC, deepcopy
 make test                        # go test ./... (unit, fake client, vcsim, manifest)
 go build ./...
-api_lint_types api/v1alpha1      # required before any API change
+
 ```
 
 The tests need no cluster and no vCenter:
@@ -28,11 +31,12 @@ The tests need no cluster and no vCenter:
 | `api/v1alpha1` | JSON tag round-trip, deepcopy independence, generated-CRD marker assertions |
 | `internal/platform` | pure derivation and validation |
 | `internal/controller` | controller-runtime fake client, with stub phases |
-| `internal/platform` | pure derivation and validation |
 | `internal/deploy` | parses `deploy.yaml`: pinned image, namespaced Role, no ClusterRole |
 | `internal/phase/*` | the phase contracts: ordering, short-circuit, conditions, status hand-off |
-| `internal/vsphere/ensure` | vcsim where it can model the object, fake-backed tests where it cannot (VMFS, vAPI tags) |
-| `internal/vsphere` | govmomi `simulator` (vcsim) in-process |
+| `internal/vsphere` | govmomi `simulator` (vcsim) in-process: connection, cache, CA certificate |
+| `internal/vsphere/vm` | vcsim: clone, OVF import with vApp properties, disk resize, power |
+| `internal/vsphere/ensure` | vcsim for the objects it models (datacenter, cluster, host, DVS, portgroup, host group); fakes for VMFS and vAPI tags |
+
 ### What vcsim does not cover
 
 `docs/design.md` §9 has the verified matrix. In short: the distributed switch, clusters, host add and

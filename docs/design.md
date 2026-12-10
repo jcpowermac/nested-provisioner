@@ -87,7 +87,7 @@ Build **one controller** that talks to the hosting vCenter over govmomi, perform
 ordered, cancellable Go code inside reconcile loops, and **keeps no state file** — desired state is the
 `NestedEnvironment` object, and every object it creates is findable by name.
 
-There is one surface and one binary: `cmd/operator`, a controller-runtime manager. CI's only job is to
+There is one surface and one binary: `cmd/main.go`, a controller-runtime manager. CI's only job is to
 create the object and wait. That choice is what removes the per-change step image — the step's script is
 mounted from `openshift/release` (`run_as_script: true`) and runs nothing but `oc`.
 
@@ -135,36 +135,47 @@ reconcile mutates anything, and adding a preview mode would be a second code pat
 ### 5.2 Package layout
 
 ```
-cmd/operator/                   main.go: manager wiring only (controller-runtime)
-api/v1alpha1/                   NestedEnvironment types, conditions, deepcopy
-internal/controller/            the reconciler: phases, condition transitions, finalizer
-internal/platform/              NestedEnvironment spec -> typed topology; defaults; validation
-internal/lease/                  Lease object -> the scoped vCenter slice; scope validation
-internal/vsphere/               session, finder, task waits, property waits
-internal/vsphere/ensure/        EnsureDatacenter, EnsureCluster, EnsureHost, EnsureVmfsDatastore,
-                                EnsureNfsDatastore, EnsureDvs, EnsurePortGroup, EnsureResourcePool,
-                                EnsureTag/Category, EnsureHostGroup
-internal/vsphere/vm/            DeployFromOvf, CloneFromTemplate, ResizeDisk, AddNics, PowerOn, WaitReady
-internal/vsphere/guest/         guest-ops: run command in guest (cert install)
-internal/phase/media/           Content Library + item sync from OVA URL
-internal/phase/vms/             ESXi hosts (parallel) then vCenter
-internal/phase/fabric/          the nested vCenter configuration half
-internal/phase/teardown/        reverse-order delete + GC sweep
-internal/inventory/             derived values the step needs (vCenter address, CA cert) -> status
+cmd/main.go                     the manager: builds the phase list, owns the connection cache
+api/v1alpha1/                   NestedEnvironment types, conditions, deepcopy, CRD
+internal/controller/            the reconciler: phase loop, conditions, finalizer, timeout
+internal/platform/              spec -> typed topology; semantic validation
+internal/vsphere/               connection, session cache, lease/Secret resolution, TLS, CA cert
+internal/vsphere/ensure/        idempotent Ensure*/Delete* per vSphere object
+internal/vsphere/vm/            clone, OVF deploy, disks, power, guest address
+internal/phase/media/           OVF reachability, before anything is cloned
+internal/phase/vms/             the nested ESXi hosts, in parallel
+internal/phase/vcenter/         the appliance: OVF with vApp properties, API, CA certificate
+internal/phase/fabric/          the nested vCenter's own configuration, in dependency order
+internal/deploy/                tests for deploy.yaml (pinned image, namespaced RBAC)
+config/                         generated CRD, RBAC, kustomize
 ```
 
 The `internal/` boundary is deliberate: nothing here is a public library yet. If the ensure helpers
 prove generally useful, they can be lifted into an exported package later without a design change.
 
-Each phase is a function of the same shape, so the reconciler is a list rather than a switch:
+Each phase has the same shape, so the reconciler is a list rather than a switch:
 
 ```go
 type Phase interface {
 	Name() string
-	// Reconcile converges as much as it can without blocking, and reports whether it is done.
-	Reconcile(ctx context.Context, env *v1alpha1.NestedEnvironment) (done bool, requeueAfter time.Duration, err error)
+	// Reconcile converges as much as it can without blocking, and reports whether
+	// it is done, what it observed, and when to look again.
+	Reconcile(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) (Result, error)
+	// Delete removes what the phase created. It must be idempotent: teardown is
+	// retried after a blocked pass.
+	Delete(ctx context.Context, env *v1alpha1.NestedEnvironment, scope *DeleteScope) error
+}
+
+type Result struct {
+	Done         bool
+	RequeueAfter time.Duration
+	Objects      []v1alpha1.ObservedObject
+	VCenter      *v1alpha1.ObservedVCenter // only the vcenter phase sets this
 }
 ```
+
+`Result` is the only channel from a phase to status: a phase never writes `.status` itself, because the
+controller merges Results and would prune anything written behind its back.
 
 ### 5.3 Ownership and naming (the replacement for state)
 
@@ -574,7 +585,7 @@ cluster-side Secret is a copy the owner updates when the password rotates, and t
 ```
 today:  job → step pod → legacy provisioner (from an image) → vs
 
-§13:    job → step pod → oc apply NestedEnvironment → controller reconciles → oc wait → vs
+§13:    job → step pod → oc create NestedEnvironment → controller reconciles → oc wait → vs
 ```
 
 One CR per nested environment. The CI step stops carrying provisioning logic: it builds the CR from
@@ -878,7 +889,7 @@ milestones that are specific to the operator face are:
    **What we do not take:** the `manifests.sdk.operatorframework.io/v2` and `scorecard` plugins,
    `make bundle`, CSVs, `Subscription`s, webhooks — deployment is a plain `oc apply`, so OLM packaging
    would be dead weight.
-2. **One main, one scaffold.** `cmd/operator/main.go` only. The scaffolder writes `main.go` at the repo
+2. **One main, one scaffold.** `cmd/main.go` only. The scaffolder wrote it there; it stays. at the repo
    root; move it and keep everything else it generated that we use (`config/`, `PROJECT`).
    `make manifests` scans `paths="./..."`, so `+kubebuilder:rbac` markers on any package are collected.
 3. **Pin controller-runtime to the server.** `vsphere02` is k8s 1.31; locally the pairing rises 1:1 per
@@ -929,14 +940,14 @@ reconcile time and expensive to retrofit after a CI outage.
 | # | Condition | What happens | Cheapest defence |
 |---|---|---|---|
 | 1 | A reconcile blocks for 20–40 min on one OVA deploy or guest-IP wait | controller worker pool starves; every other CR queues behind one slow vCenter | never block: `RequeueAfter` + status patch, `MaxConcurrentReconciles` ≥ peak concurrent jobs (§5.5) |
-| 2 | 15 CRs hit the same leased vCenter at once | govmomi `TooManyTasks`, session throttling, synchronised retries | per-vCenter semaphore + jittered backoff; one client per vCenter, **cached**, not per reconcile. M0 opens no client, so nothing leaks yet; the cache lands with the first phase that does (M1) |
+| 2 | 15 CRs hit the same leased vCenter at once | govmomi `TooManyTasks`, session throttling, synchronised retries | one client per vCenter, cached, with singleflight so concurrent reconciles cannot open fifteen sessions. **No per-vCenter semaphore or jitter yet**: `TooManyTasks` is retried by requeue, not throttled ahead of time |
 | 3 | Controller restarts mid-wait (rollout, OOM) | in-memory requeue interval is lost; the CR sits in `Progressing` until the next resync | persist the next-poll time in `status.objects[].deadline`; re-list all non-`Ready` environments at `SetupWithManager` |
 | 4 | The step's `oc wait --timeout` expires first | job fails while the CR keeps provisioning an orphan; the next job reuses `CLUSTER_NAME` and collides | not left to step discipline: the step computes its wait from the CR itself — `oc get nestedenv -o jsonpath='{.spec.timeoutSeconds}'` + 10 min slack — and on expiry reports without deleting; the controller independently sets `Degraded`/`Timeout` at its own deadline, so the two cannot disagree |
 | 5 | Finalizer held while vCenter is unreachable | `oc delete` hangs, `ci-op-*` namespace wedges in `Terminating` | finalizer deadline → `Degraded`/`DeletingBlocked`, then release and hand the remainder to the sweep. Abandonment is *recoverable*, not lost: the sweep selects by the `nested.openshift.io/owner` label on the vSphere objects, so it needs no CR — which is the only reason releasing the finalizer is safe |
 | 6 | GC sweep deletes an environment another job is using | live nested vCenter torn down under a running installer | GC only when the referenced `Lease` is gone or expired **and** the owner namespace is gone; never by label alone |
 | 7 | CR deletion races an in-flight vSphere task | the clone completes after the finalizer returns; the VM is orphaned and unlabelled | `CancelTask` is not guaranteed for clone/add-host, so the finalizer **polls the task to completion and then deletes its result**, requeueing while any task is active. Never delete a VM whose task is still running |
-| 8 | The single shared credential expires or is locked | every reconcile fails at once and hot-loops | in-process breaker per vCenter (a package-level state, not cluster-wide consensus): after N consecutive auth failures, stop requeueing for `backoff*attempt`, set `Degraded`/`AuthFailed` on the environments it touches, and reset on the first success. Resets on restart, which is acceptable — a restart also clears whatever loop caused it |
-| 9 | Controller outage leaves `Ready=True` stale | installer reads a dead vCenter address out of `.status` and fails 20 minutes later | `lastSyncTime` + `observedGeneration`; `Ready` requires a recent successful poll; the step rejects stale status |
+| 8 | The single shared credential expires or is locked | every reconcile fails at once and hot-loops | the cached client is **invalidated** when a failure looks like `NotAuthenticated`/`InvalidLogin`, so the next pass reconnects with the current Secret. A true circuit breaker (stop requeueing on all environments, back off minutes) is **not implemented**: today each environment backs off on its own 2-minute requeue |
+| 9 | Controller outage leaves `Ready=True` stale | installer reads a dead vCenter address out of `.status` and fails 20 minutes later | `lastSyncTime` + `observedGeneration` are written and `Ready` requires a recent successful poll. **The step-side staleness check does not exist yet**: it lands with the step rewrite (M6) |
 | 10 | One `vim25.Client` per reconcile, never logged out | session/descriptor exhaustion on the hosting vCenter after hundreds of reconciles | per-vCenter client cache with TTL and `Logout` on client error; export the session count as a metric |
 
 Items 1–3 and 8 are the ones that only appear under concurrency, which is why they are cheap to miss in
@@ -959,23 +970,23 @@ of this row do not; **open** = not implemented.
 |---|---|---|---|
 | 1 | Resolve the OVA sources and prove they are reachable | `phase/media` | done |
 | 2 | Derive topology from the spec (datacenters, clusters, hosts, networks) | `internal/platform` | done |
-| 3 | Import an OVF into a template, or deploy from it directly | `vm.DeployFromOvf` | done |
+| 3 | Import an OVF into a template, or deploy from it directly | `vm.DeployFromOvf` | partial — the descriptor, property mapping and lease handshake are tested; disk upload (`lease.Wait` with real file items) is not, because vcsim transfers no bytes |
 | 4 | Deploy a nested ESXi host: memory, CPUs, cores-per-socket, high shares, nested virtualisation, hardware v21 | `vm.CloneFromTemplate`, `vm/configSpec` | done |
 | 5 | Attach and connect two vmxnet3 adapters on the deployment portgroup | `vm.CloneFromTemplate` (device changes), `vm.AttachNetworks` | done |
 | 6 | Grow the data disk thinly to the configured size, adding it when the template has none | `vm.EnsureDisk`, `vm.ResizeDisk` | done |
 | 7 | Power on, wait for guest addresses, wait for tools | `vm.PowerOn`, `vm.GuestAddress` | done |
-| 8 | Deploy the vCenter appliance from its OVF | `vm.DeployFromOvf` | done |
+| 8 | Deploy the vCenter appliance from its OVF | `vm.DeployFromOvf` | partial — same disk-upload caveat as row 3, and the real appliance is ~10 GB |
 | 9 | vApp properties: `DeploymentOption.value`, `guestinfo.cis.*` (address family, DHCP, passwords, domain, autoconfig, shell, ssh) | `vcenter.VAppProperties` | done |
 | 10 | Attach and connect the appliance's adapter | `vm.AttachNetworks` | done |
-| 11 | Power on, wait for the API to answer, then read its CA certificate | `vcenter/provider.go` (authenticated probe, `vsphere.CACert`) | done |
+| 11 | Power on, wait for the API to answer, then read its CA certificate | `vcenter/provider.go` (authenticated probe, `vsphere.CACert`) | partial — the appliance can regenerate its certificate during first boot, so the certificate read may be the pre-regeneration one. Verify on the leased run |
 | 12 | Create the nested datacenters | `ensure.EnsureDatacenter` | done |
 | 13 | Create clusters with DRS and HA enabled | `ensure.EnsureCluster` | partial — DRS/HA enabled, not tuned (`fullyAutomated`, HA advanced settings) |
 | 14 | Add the ESXi hosts to their clusters | `ensure.EnsureHost` | done |
 | 15 | Host power policy, host auto-start, HBA rescan | — | open |
-| 16 | A VMFS datastore per host (and optional NFS mounts) | `ensure.EnsureVmfsDatastore` + `HostVMFSCreator` | partial — VMFS implemented, NFS mounts open |
+| 16 | A VMFS datastore per host (and optional NFS mounts) | `ensure.EnsureVmfsDatastore` + `HostVMFSCreator` | partial — selection, ambiguity and already-in-use guards are tested; the format and the post-format rescan are not, and NFS mounts are open |
 | 17 | vMotion on vmk0, exit maintenance mode | — | open |
 | 18 | Resource pool `ipi-ci-clusters` | `ensure.EnsureResourcePool` | done |
-| 19 | Distributed switch (6.6.0, MTU 9000, one uplink), host uplink, untagged portgroup (120 static ports) | `ensure.EnsureDvs`, `ensure.EnsureDvsPortGroup` | partial — host uplink join (`vmnic1`) open |
+| 19 | Distributed switch (6.6.0, MTU 9000, one uplink), host uplink, untagged portgroup (120 static ports) | `ensure.EnsureDvs`, `ensure.EnsureDvsPortGroup` | partial — the switch, its MTU and an untagged portgroup are done and tested; adding hosts to it (`HostMemberConfig`, `vmnic1`) is open, so the installer's networking fails 20 minutes later rather than here |
 | 20 | Zone/region tag categories, tags, attach to datacenter and cluster | `ensure.EnsureTagCategory`, `EnsureTag`, `AttachTag`, `VAPITags` | done |
 | 21 | DRS host group per failure domain, membership exact | `ensure.EnsureHostGroup` | done |
 | 22 | Install the appliance's certificates | — | open (guest operations) |

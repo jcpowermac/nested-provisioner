@@ -5,7 +5,7 @@
 **Goal:** a deployed `NestedEnvironment` controller on the vSphere build cluster that takes a CR to
 `Ready` and back to gone, with the API frozen and linted, before any vSphere code exists.
 
-**Architecture:** controller-runtime manager (`cmd/operator`) reconciling a namespaced
+**Architecture:** controller-runtime manager (`cmd/main.go`) reconciling a namespaced
 `NestedEnvironment` in a persistent namespace. All vCenter work is behind a `Phase` interface so M0
 ships one no-op phase; the reconciler owns conditions, the finalizer and requeue. Tests use the
 controller-runtime fake client (no envtest binaries needed in M0) plus vcsim once vSphere code lands.
@@ -19,7 +19,7 @@ controller-runtime fake client (no envtest binaries needed in M0) plus vcsim onc
 ## Global Constraints
 
 - Module: `github.com/jcpowermac/nested-provisioner`. Apache-2.0.
-- **One main:** `cmd/operator`. No CLI, no `up`/`down`/`status` verbs.
+- **One main:** `cmd/main.go`. No CLI, no `up`/`down`/`status` verbs.
 - API group `nested.openshift.io`, version `v1alpha1`, kind `NestedEnvironment`, short name `nestedenv`.
 - Every field has `+optional`/`+required` and godoc; no booleans; no bare `int`; no `phase` field;
   conditions are `[]metav1.Condition`. `api_lint_types` must report zero errors on `api/v1alpha1`.
@@ -107,7 +107,7 @@ controller-runtime fake client (no envtest binaries needed in M0) plus vcsim onc
 ### Task 4: Manager wiring and the deployable
 
 **Files:**
-- Modify: `cmd/main.go` → move to `cmd/operator/main.go`; register the reconciler, `MaxConcurrentReconciles`
+- Modify: `cmd/main.go`; register the reconciler, `MaxConcurrentReconciles`
 - Create: `deploy.yaml` (Namespace, CRD, ServiceAccount, Role, RoleBinding, Deployment)
 - Create: `deploy_test.go` (parses `deploy.yaml`, asserts image carries a pinned tag, not `:latest` alone)
 

@@ -39,7 +39,7 @@ verbs, a `cmd/nested-provisioner` main, or anything that runs provisioning in a 
 ```sh
 make manifests generate   # CRD, RBAC, deepcopy via controller-gen
 make test                 # go test ./...
-make build                # build cmd/operator
+make build                # build the manager (cmd/main.go)
 go build ./...
 oc apply -f deploy.yaml   # install on a cluster
 ```

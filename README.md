@@ -6,8 +6,9 @@ that OpenShift CI (and anyone else) needs in order to test against vSphere witho
 One `NestedEnvironment` object describes the environment. A controller on the vSphere build cluster
 creates it, reports its progress in `.status`, and tears it down when the object is deleted.
 
-**Status: M3 — the provisioning path is implemented and unit-tested; it has not yet run against a
-real vCenter.** See [`docs/design.md`](docs/design.md) for the design,
+**Status: implemented and unit-tested, not yet run against a real vCenter.** The three things that
+still stand between this and a first real environment are operational, and `docs/developing.md` says
+what they are. See [`docs/design.md`](docs/design.md) for the design,
 [`docs/developing.md`](docs/developing.md) for how to build, test and run it, and
 [`AGENTS.md`](AGENTS.md) for the conventions.
 
@@ -36,12 +37,37 @@ status:
   vcenter: {address: "10.0.0.9", caCert: "-----BEGIN CERTIFICATE-----..."}
 ```
 
+`spec` is the whole request and it is **immutable**: to change a running environment, delete it and
+create another. The fields worth knowing:
+
+| Field | Required | Meaning |
+|---|---|---|
+| `lease.name` | yes | the `vsphere-capacity-manager` `Lease` this environment is scoped to. Everything created is validated against it, so a request naming a datacenter outside the lease is rejected rather than executed |
+| `credentialsSecret` | yes | a Secret in the same namespace with keys `username` and `password` for the hosting vCenter, shaped like cloud-provider-vSphere's |
+| `media.esxi` / `media.vcenter` | yes | the OVF each component is deployed from, with its version. The version→URL mapping is the caller's business; the object records what actually ran |
+| `hostsPerFailureDomain` | no (default 1) | ESXi hosts per failure domain |
+| `failureDomains[]` | yes | `name` (the zone name), `datacenter` and `cluster` it is placed in, and `networks`. Several failure domains may share one datacenter and cluster |
+| `vcenter.domain` / `.deploymentOption` | no | SSO domain (default `vsphere.local`) and appliance size (default `tiny`) |
+| `timeoutSeconds` | no (default 5400) | the whole-environment budget. A caller should wait longer than this |
+
 A CI step only has to create the object and wait:
 
 ```sh
 oc create -f nested-environment.yaml
 oc wait --for=condition=Ready nestedenv/my-cluster-abc123 -n vsphere-infra-helpers --timeout=60m
 ```
+
+Then read what happened from the object, not from a log:
+
+```sh
+oc get nestedenv my-cluster-abc123 -n vsphere-infra-helpers          # READY / REASON columns
+oc get nestedenv my-cluster-abc123 -n vsphere-infra-helpers -o yaml  # conditions, objects, vcenter
+```
+
+`Degraded` carries a reason that names the failing phase, and `.status.objects` lists every vSphere
+object with its own conditions — "stuck on host 2" is visible there rather than inferred. The two
+values the installer needs are `.status.vcenter.address` and `.status.vcenter.caCert`. A real
+environment takes 20-40 minutes, most of it the appliance booting and the hosts connecting.
 
 Teardown is the deletion. A finalizer removes the objects in reverse order, and a bounded grace period
 hands anything unreachable to a label sweep, so a dead vCenter cannot wedge a namespace.

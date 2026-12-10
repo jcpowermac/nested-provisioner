@@ -7,10 +7,17 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     name: Build and test
     runs-on: ubuntu-latest
+    # The suite starts a simulated vCenter per test; the race detector roughly
+    # doubles that. 15 minutes is generous, not tight.
+    timeout-minutes: 15
     steps:
       - name: Clone the code
         uses: actions/checkout@v4
@@ -20,19 +27,23 @@ jobs:
         with:
           go-version-file: go.mod
 
-      # A dirty tree after generation means the committed CRD, RBAC and deepcopy
-      # do not match the API types, which is the failure this gate exists for.
+      # `git add -A` first: a plain `git diff` is blind to generated files that
+      # were deleted or newly created, which is exactly the drift this catches.
       - name: Generated code is up to date
         run: |
           make manifests generate
-          if ! git diff --exit-code -- config/ api/; then
+          git add -A -- config api
+          if ! git diff --cached --exit-code; then
             echo "::error::generated CRD/RBAC/deepcopy are stale; run 'make manifests generate' and commit"
             exit 1
           fi
 
+      - name: Module files are tidy
+        run: go mod tidy -diff
+
       - name: Formatting
         run: |
-          unformatted=$(gofmt -l cmd internal api)
+          unformatted=$(gofmt -l $(go list -f '{{.Dir}}' ./...))
           if [ -n "$unformatted" ]; then
             echo "::error::not gofmt-clean:"; echo "$unformatted"; exit 1
           fi
@@ -43,7 +54,7 @@ jobs:
       - name: Build
         run: go build ./...
 
-      # The suite needs no cluster and no vCenter: vcsim runs in-process.
+      # No cluster and no vCenter: vcsim runs in-process.
       - name: Test
         run: go test ./... -count=1 -race -coverprofile cover.out
 
