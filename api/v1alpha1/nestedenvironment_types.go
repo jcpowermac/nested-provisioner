@@ -71,12 +71,18 @@ type NestedEnvironmentSpec struct {
 	// +optional
 	VCenter VCenterOptions `json:"vcenter,omitempty"`
 
-	// hostsPerFailureDomain is how many ESXi hosts to deploy in each failure
-	// domain. When omitted, one host per failure domain is deployed.
-	// +optional
-	// +kubebuilder:validation:Minimum=1
-	// +kubebuilder:default=1
-	HostsPerFailureDomain *int32 `json:"hostsPerFailureDomain,omitempty"`
+	// sizing is the default hardware for every nested host. A host may
+	// override it.
+	// +required
+	Sizing Sizing `json:"sizing"`
+
+	// hosts declares the nested ESXi hosts by name, in the order they are
+	// deployed. Every failure domain needs at least one host.
+	// +required
+	// +kubebuilder:validation:MinItems=1
+	// +listType=map
+	// +listMapKey=name
+	Hosts []Host `json:"hosts"`
 
 	// datastoreSharing selects whether failure domains share one datastore
 	// ("Shared") or each gets its own ("Dedicated").
@@ -173,6 +179,50 @@ type FailureDomain struct {
 	Networks []string `json:"networks"`
 }
 
+// Sizing is the hardware of one nested ESXi host.
+type Sizing struct {
+	// cpus is the number of vCPUs.
+	// +required
+	// +kubebuilder:validation:Minimum=1
+	CPUs int32 `json:"cpus"`
+
+	// memoryMiB is the memory in mebibytes.
+	// +required
+	// +kubebuilder:validation:Minimum=2048
+	MemoryMiB int32 `json:"memoryMiB"`
+
+	// diskGiB is the size of the host's VMFS datastore disk in gibibytes.
+	// The fabric step identifies that disk by size, so it must exceed the
+	// appliance's own boot disks.
+	// +required
+	// +kubebuilder:validation:Minimum=20
+	DiskGiB int32 `json:"diskGiB"`
+}
+
+// Host is one nested ESXi host.
+type Host struct {
+	// name is the host's name, which is also its VM name in the nested
+	// inventory. Ownership is still by label, not by this name.
+	//
+	// It must be a DNS-1123 label because vSphere is looked up by name and
+	// treats "/" as an inventory path separator: a name containing one would
+	// resolve somewhere else, or not at all.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Name string `json:"name"`
+
+	// failureDomain is the name of the failure domain this host belongs to.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	FailureDomain string `json:"failureDomain"`
+
+	// sizing overrides spec.sizing for this host only.
+	// +optional
+	Sizing *Sizing `json:"sizing,omitempty"`
+}
+
 // LeaseReference refers to a vspherecapacitymanager.splat.io/v1 Lease.
 type LeaseReference struct {
 	// name is the Lease's name.
@@ -246,7 +296,7 @@ type ObservedTopology struct {
 type ObservedObject struct {
 	// kind is the vSphere object type.
 	// +required
-	// +kubebuilder:validation:Enum:=VirtualMachine;Datacenter;Cluster;Datastore;Dvs;PortGroup;ResourcePool
+	// +kubebuilder:validation:Enum:=VirtualMachine;HostSystem;Datacenter;Cluster;Datastore;Dvs;PortGroup;ResourcePool;HostGroup;Tag
 	Kind string `json:"kind"`
 
 	// name is the object's name, derived from the environment name.

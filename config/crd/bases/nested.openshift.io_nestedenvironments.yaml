@@ -126,14 +126,65 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
-              hostsPerFailureDomain:
-                default: 1
+              hosts:
                 description: |-
-                  hostsPerFailureDomain is how many ESXi hosts to deploy in each failure
-                  domain. When omitted, one host per failure domain is deployed.
-                format: int32
-                minimum: 1
-                type: integer
+                  hosts declares the nested ESXi hosts by name, in the order they are
+                  deployed. Every failure domain needs at least one host.
+                items:
+                  description: Host is one nested ESXi host.
+                  properties:
+                    failureDomain:
+                      description: failureDomain is the name of the failure domain
+                        this host belongs to.
+                      minLength: 1
+                      type: string
+                    name:
+                      description: |-
+                        name is the host's name, which is also its VM name in the nested
+                        inventory. Ownership is still by label, not by this name.
+
+                        It must be a DNS-1123 label because vSphere is looked up by name and
+                        treats "/" as an inventory path separator: a name containing one would
+                        resolve somewhere else, or not at all.
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    sizing:
+                      description: sizing overrides spec.sizing for this host only.
+                      properties:
+                        cpus:
+                          description: cpus is the number of vCPUs.
+                          format: int32
+                          minimum: 1
+                          type: integer
+                        diskGiB:
+                          description: |-
+                            diskGiB is the size of the host's VMFS datastore disk in gibibytes.
+                            The fabric step identifies that disk by size, so it must exceed the
+                            appliance's own boot disks.
+                          format: int32
+                          minimum: 20
+                          type: integer
+                        memoryMiB:
+                          description: memoryMiB is the memory in mebibytes.
+                          format: int32
+                          minimum: 2048
+                          type: integer
+                      required:
+                      - cpus
+                      - diskGiB
+                      - memoryMiB
+                      type: object
+                  required:
+                  - failureDomain
+                  - name
+                  type: object
+                minItems: 1
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               lease:
                 description: |-
                   lease names the vsphere-capacity-manager Lease this environment is
@@ -196,6 +247,34 @@ spec:
                 - esxi
                 - vcenter
                 type: object
+              sizing:
+                description: |-
+                  sizing is the default hardware for every nested host. A host may
+                  override it.
+                properties:
+                  cpus:
+                    description: cpus is the number of vCPUs.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  diskGiB:
+                    description: |-
+                      diskGiB is the size of the host's VMFS datastore disk in gibibytes.
+                      The fabric step identifies that disk by size, so it must exceed the
+                      appliance's own boot disks.
+                    format: int32
+                    minimum: 20
+                    type: integer
+                  memoryMiB:
+                    description: memoryMiB is the memory in mebibytes.
+                    format: int32
+                    minimum: 2048
+                    type: integer
+                required:
+                - cpus
+                - diskGiB
+                - memoryMiB
+                type: object
               timeoutSeconds:
                 default: 5400
                 description: |-
@@ -231,8 +310,10 @@ spec:
             required:
             - credentialsSecret
             - failureDomains
+            - hosts
             - lease
             - media
+            - sizing
             type: object
             x-kubernetes-validations:
             - message: spec is immutable; delete and recreate the NestedEnvironment
@@ -398,12 +479,15 @@ spec:
                       description: kind is the vSphere object type.
                       enum:
                       - VirtualMachine
+                      - HostSystem
                       - Datacenter
                       - Cluster
                       - Datastore
                       - Dvs
                       - PortGroup
                       - ResourcePool
+                      - HostGroup
+                      - Tag
                       type: string
                     managedObjectID:
                       description: managedObjectID is the vSphere MoID once the object

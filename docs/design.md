@@ -421,10 +421,11 @@ The controller's image is separate and is not a CI image (§13.2): built and pus
 | Input | Source |
 |---|---|
 | `SHARED_DIR/<platform file>` | written by the zones/host-groups shim |
-| `SHARED_DIR/LEASE_single.json` | lease step (`status.server`, `status.topology.*`, `spec.vcpus`, `spec.memory`) |
+| `SHARED_DIR/LEASE_single.json` | lease step, **for placement only**: `status.server`, `status.topology.*` — datacenter, cluster, datastore, networks. The lease's `spec.vcpus`/`spec.memory` are not read: the CR sizes the hosts (§13.3) |
 | `GOVC_URL/USERNAME/PASSWORD/DATACENTER/DATASTORE/CLUSTER/NETWORK` | lease-derived env, as today |
-| `CLUSTER_NAME`, `NAMESPACE`, `NESTED_PASSWORD`, `HOSTS_PER_FAILURE_DOMAIN`, `VCPUS`, `MEMORY`, `DISKGB` | step env |
-| `VCENTER_VERSION` (7/8), `NESTED_DATACENTERS`, `NESTED_CLUSTERS`, `USING_NESTED_SHARED_DATASTORE`, `HOSTS` | step env |
+| `CLUSTER_NAME`, `NAMESPACE`, `NESTED_PASSWORD` | step env |
+| `VCENTER_VERSION` (7/8), `NESTED_DATACENTERS`, `NESTED_CLUSTERS`, `USING_NESTED_SHARED_DATASTORE` | step env |
+| host names, CPU, memory and disk size | **the CR**: `spec.hosts[]` names the hosts and assigns their failure domains, `spec.sizing` (overridable per host) sizes them. The legacy `HOSTS`, `HOSTS_PER_FAILURE_DOMAIN`, `VCPUS`, `MEMORY` and `DISKGB` env no longer exist |
 | vault mount `/var/run/vault/vsphere-ibmcloud-ci` | step credentials |
 
 **Output contract:**
@@ -710,7 +711,19 @@ spec:                                # +kubebuilder:validation:XValidation:rule=
     vcenter:                         # the vCenter appliance OVF
       ovfURL: "http://<ova-host>/VMware-vCenter-Server-Appliance-8.0.2.00100-22617221_OVF10.ova"
       version: "8.0u2c"
-  hostsPerFailureDomain: 4           # *int32, Minimum=1, kubebuilder default 1
+  sizing:                            # Sizing: the hardware every nested host gets unless it overrides it
+    cpus: 8                          # int32, Minimum=1
+    memoryMiB: 32768                 # int32, Minimum=2048
+    diskGiB: 1024                    # int32, Minimum=20: the datastore step identifies the data disk by size
+  hosts:                             # +required, MinItems=1, +listType=map +listMapKey=name
+  - name: <CLUSTER_NAME>-1           # the VM name in the nested inventory; ownership is still the owner label
+    failureDomain: zone-1
+  - name: <CLUSTER_NAME>-2           # a host may override the shared sizing
+    failureDomain: zone-2
+    sizing:                          # +optional, *Sizing
+      cpus: 16
+      memoryMiB: 65536
+      diskGiB: 512
   datastoreSharing: Shared           # Enum Shared|Dedicated; §12.4 semantics still open
   timeoutSeconds: 5400               # *int32, Minimum=60: the whole-environment deadline (§14.4)
   vcenter:                           # nested appliance options
@@ -733,9 +746,9 @@ status:                              # +kubebuilder:subresource:status
     status: "True"
     reason: Provisioned              # WaitingForGuestIP, WaitingForVCenterAPI, AuthFailed, Timeout, …
     lastTransitionTime: "2026-01-01T00:00:00Z"
-  topology: {datacenters: 2, clusters: 2, hosts: 8}   # observed totals; derived, never sent in spec
+  topology: {datacenters: 2, clusters: 2, hosts: 2}   # observed totals; derived, never sent in spec
   objects:                           # +listType=map +listMapKey=kind +listMapKey=name
-  - kind: VirtualMachine             # Enum VirtualMachine|Datacenter|Cluster|Datastore|Dvs|PortGroup|ResourcePool
+  - kind: VirtualMachine             # Enum VirtualMachine|HostSystem|Datacenter|Cluster|Datastore|Dvs|PortGroup|ResourcePool|HostGroup|Tag
     name: <CLUSTER_NAME>-1
     managedObjectID: vm-123          # allocated, from vSphere
     address: 10.0.0.5                # allocated; the per-host datastore is Datastore-<address>
@@ -760,7 +773,8 @@ What changed from the sketch, and why — each of these is frozen once a `v1` sh
 | `sharedDatastore: true` — booleans are forbidden in OpenShift APIs | `datastoreSharing` string enum |
 | `status.objects[].phase` — `phase` is forbidden, and a scalar cannot say *which* wait is stuck | per-object `conditions []metav1.Condition` |
 | no status subresource | `+kubebuilder:subresource:status`; without it the step's `oc apply` races the controller's status writes |
-| no immutability | spec-root `XValidation: self == oldSelf` — editing `hostsPerFailureDomain` mid-flight would silently redefine teardown |
+| no immutability | spec-root `XValidation: self == oldSelf` — editing `hosts` mid-flight would silently redefine teardown |
+| hosts counted from a per-domain multiplier and sized from the `Lease`'s `vcpus`/`memory` | **`spec.sizing` plus `spec.hosts[]`**: the hosts and their hardware are what the job asks for, so they live in the CR, and two hosts in one domain can differ in size. The `Lease` is placement only — datacenter, cluster, datastore, networks — plus whether the environment may deploy at all |
 | `datacenters`, `clustersPerDatacenter` in spec | deleted: one datacenter and cluster per failure domain is derivable (§5.3); the counts are reported in `status.topology` |
 | index-coupled `failureDomains: [names]` + `networks: [list]` | `failureDomains[]` objects keyed by `name`, each with its own networks |
 | failure domains implicitly mapped one datacenter/cluster per index | **`failureDomain.datacenter` and `.cluster` are explicit**, because production specs point several failure domains at one datacenter and cluster (the host-groups shim writes both zones at `cidatacenter-nested-0`/`cicluster-nested-0`). Deriving one per index would invent `cidatacenter-nested-1`, an object nothing else expects |
@@ -987,12 +1001,12 @@ of this row do not; **open** = not implemented.
 | 2 | Derive topology from the spec (datacenters, clusters, hosts, networks) | `internal/platform` | done |
 | 3 | Import an OVF into a template, or deploy from it directly | `vm.DeployFromOvf` | partial — the descriptor, property mapping and lease handshake are tested; disk upload (`lease.Wait` with real file items) is not, because vcsim transfers no bytes |
 | 4 | Deploy a nested ESXi host: memory, CPUs, cores-per-socket, high shares, nested virtualisation, hardware v21 | `vm.CloneFromTemplate`, `vm/configSpec` | done |
-| 5 | Attach and connect two vmxnet3 adapters on the deployment portgroup | `vm.CloneFromTemplate` (device changes), `vm.AttachNetworks` | done |
+| 5 | Attach and connect two vmxnet3 adapters on the deployment portgroup | `vm.CloneFromTemplate` (device changes); for an OVF deploy, `vm.ovfNetworkMappings` | done |
 | 6 | Grow the data disk thinly to the configured size, adding it when the template has none | `vm.EnsureDisk`, `vm.ResizeDisk` | done |
 | 7 | Power on, wait for guest addresses, wait for tools | `vm.PowerOn`, `vm.GuestAddress` | done |
 | 8 | Deploy the vCenter appliance from its OVF | `vm.DeployFromOvf` | partial — same disk-upload caveat as row 3, and the real appliance is ~10 GB |
-| 9 | vApp properties: `DeploymentOption.value`, `guestinfo.cis.*` (address family, DHCP, passwords, domain, autoconfig, shell, ssh) | `vcenter.VAppProperties` | done |
-| 10 | Attach and connect the appliance's adapter | `vm.AttachNetworks` | done |
+| 9 | vApp properties: `DeploymentOption.value`, `guestinfo.cis.*` (address family, DHCP, passwords, domain, autoconfig, shell, ssh) | `vcenter.VAppProperties`, split by `vm.ovfProperties` into OVF properties and `vm.SetVAppProperties` | done — the appliance marks autoconfig, root shell and ssh `userConfigurable="false"`, and the import RPC rejects those as OVF properties, so they are set as vApp properties after the import, as the Ansible does |
+| 10 | Attach and connect the appliance's adapter | `vm.ovfNetworkMappings` (the OVF's own network name, mapped at import) | done |
 | 11 | Power on, wait for the API to answer, then read its CA certificate | `vcenter/provider.go` (authenticated probe, `vsphere.CACert`) | partial — the appliance can regenerate its certificate during first boot, so the certificate read may be the pre-regeneration one. Verify on the leased run |
 | 12 | Create the nested datacenters | `ensure.EnsureDatacenter` | done |
 | 13 | Create clusters with DRS and HA enabled | `ensure.EnsureCluster` | partial — DRS/HA enabled, not tuned (`fullyAutomated`, HA advanced settings) |

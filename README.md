@@ -18,7 +18,7 @@ what they are. See [`docs/design.md`](docs/design.md) for the design,
 apiVersion: nested.openshift.io/v1alpha1
 kind: NestedEnvironment
 metadata:
-  name: my-cluster-abc123          # CLUSTER_NAME; host names derive from it
+  name: my-cluster-abc123          # CLUSTER_NAME; the CR's own name, used to label what it creates
   namespace: vsphere-infra-helpers
 spec:
   lease: {name: my-lease}          # the vsphere-capacity-manager Lease it is scoped to
@@ -26,7 +26,9 @@ spec:
   media:
     esxi:    {ovfURL: "http://ova-host/ESXi.ova",    version: "7.0u3q"}
     vcenter: {ovfURL: "http://ova-host/VCSA.ova",    version: "8.0u2c"}
-  hostsPerFailureDomain: 2
+  sizing: {cpus: 8, memoryMiB: 32768, diskGiB: 1024}
+  hosts:
+    - {name: my-cluster-abc123-1, failureDomain: zone-1}
   failureDomains:
     - name: zone-1
       datacenter: cidatacenter-nested-0
@@ -45,7 +47,8 @@ create another. The fields worth knowing:
 | `lease.name` | yes | the `vsphere-capacity-manager` `Lease` this environment is scoped to. Everything created is validated against it, so a request naming a datacenter outside the lease is rejected rather than executed |
 | `credentialsSecret` | yes | a Secret in the same namespace with keys `username` and `password` for the hosting vCenter, shaped like cloud-provider-vSphere's |
 | `media.esxi` / `media.vcenter` | yes | the OVF each component is deployed from, with its version. The version→URL mapping is the caller's business; the object records what actually ran |
-| `hostsPerFailureDomain` | no (default 1) | ESXi hosts per failure domain |
+| `sizing` | yes | `cpus`, `memoryMiB`, `diskGiB` for every nested host: its CPU and memory, and the size of the VMFS data disk the fabric step creates. `diskGiB` must exceed the ESXi appliance's own boot disks, because the datastore step identifies the data disk by size |
+| `hosts[]` | yes | `name` (the host's VM name in the nested inventory, a DNS-1123 label) and `failureDomain`, plus an optional per-host `sizing` override. Every failure domain needs at least one host |
 | `failureDomains[]` | yes | `name` (the zone name), `datacenter` and `cluster` it is placed in, and `networks`. Several failure domains may share one datacenter and cluster |
 | `vcenter.domain` / `.deploymentOption` | no | SSO domain (default `vsphere.local`) and appliance size (default `tiny`) |
 | `timeoutSeconds` | no (default 5400) | the whole-environment budget. A caller should wait longer than this |

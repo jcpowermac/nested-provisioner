@@ -90,7 +90,7 @@ cat <<'EOF' | oc apply -f -
 apiVersion: nested.openshift.io/v1alpha1
 kind: NestedEnvironment
 metadata:
-  name: my-cluster-abc123          # CLUSTER_NAME; host names derive from it
+  name: my-cluster-abc123          # CLUSTER_NAME; the CR's own name, used to label what it creates
   namespace: vsphere-infra-helpers
 spec:
   lease:
@@ -100,7 +100,13 @@ spec:
   media:
     esxi:    {ovfURL: "http://<ova-host>/Nested_ESXi7.0u3q_Appliance_Template_v1.ova", version: "7.0u3q"}
     vcenter: {ovfURL: "http://<ova-host>/VMware-vCenter-Server-Appliance-8.0.2.00100-22617221_OVF10.ova", version: "8.0u2c"}
-  hostsPerFailureDomain: 2
+  sizing:
+    cpus: 8
+    memoryMiB: 32768
+    diskGiB: 1024
+  hosts:
+    - name: my-cluster-abc123-1
+      failureDomain: zone-1
   failureDomains:
     - name: zone-1
       datacenter: cidatacenter-nested-0

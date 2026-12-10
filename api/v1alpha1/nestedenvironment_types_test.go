@@ -44,10 +44,14 @@ func full() *NestedEnvironment {
 				ESXi:    OVFSource{OVFURL: "http://ova-host/ESXi.ova", Version: "7.0u3q"},
 				VCenter: OVFSource{OVFURL: "http://ova-host/VCSA.ova", Version: "8.0u2c"},
 			},
-			VCenter:               v1alpha1VCenterOptions(),
-			HostsPerFailureDomain: i32ptr(2),
-			DatastoreSharing:      "Shared",
-			TimeoutSeconds:        i32ptr(5400),
+			VCenter:          v1alpha1VCenterOptions(),
+			Sizing:           Sizing{CPUs: 8, MemoryMiB: 32768, DiskGiB: 120},
+			DatastoreSharing: "Shared",
+			TimeoutSeconds:   i32ptr(5400),
+			Hosts: []Host{
+				{Name: "ns-abc-1", FailureDomain: "zone-1"},
+				{Name: "ns-abc-2", FailureDomain: "zone-1", Sizing: &Sizing{CPUs: 4, MemoryMiB: 8192, DiskGiB: 40}},
+			},
 			FailureDomains: []FailureDomain{
 				{Name: "zone-1", Datacenter: "cidatacenter-nested-0", Cluster: "cicluster-nested-0", Networks: []string{"VM Network"}},
 			},
@@ -78,7 +82,8 @@ func TestJSONTags(t *testing.T) {
 
 	for _, want := range []string{
 		`"lease"`, `"credentialsSecret"`, `"media"`, `"esxi"`, `"vcenter"`, `"ovfURL"`,
-		`"hostsPerFailureDomain"`, `"datastoreSharing"`, `"timeoutSeconds"`,
+		`"sizing"`, `"cpus"`, `"memoryMiB"`, `"diskGiB"`, `"hosts"`, `"failureDomain"`,
+		`"datastoreSharing"`, `"timeoutSeconds"`,
 		`"failureDomains"`, `"networks"`,
 		`"lastSyncTime"`, `"managedObjectID"`, `"leaseExpiry"`, `"observedGeneration"`,
 		`"objects"`, `"topology"`, `"address"`, `"domain"`, `"deploymentOption"`,
@@ -87,7 +92,7 @@ func TestJSONTags(t *testing.T) {
 			t.Errorf("marshalled object is missing %s", want)
 		}
 	}
-	for _, unwanted := range []string{`"phase"`, `"vcenterVersion"`, `"vcenters"`, `"credentialsSecretRef"`, `"leaseRef"`} {
+	for _, unwanted := range []string{`"phase"`, `"vcenterVersion"`, `"vcenters"`, `"credentialsSecretRef"`, `"leaseRef"`, `"hostsPerFailureDomain"`} {
 		if strings.Contains(got, unwanted) {
 			t.Errorf("marshalled object still contains %s", unwanted)
 		}
@@ -107,11 +112,65 @@ func TestRoundTrip(t *testing.T) {
 	if out.Spec.Media.VCenter.OVFURL != in.Spec.Media.VCenter.OVFURL {
 		t.Errorf("media.vcenter.ovfURL lost in round trip: %q", out.Spec.Media.VCenter.OVFURL)
 	}
-	if out.Spec.HostsPerFailureDomain == nil || *out.Spec.HostsPerFailureDomain != 2 {
-		t.Errorf("hostsPerFailureDomain lost in round trip")
+	if len(out.Spec.Hosts) != 2 || out.Spec.Hosts[0].Name != in.Spec.Hosts[0].Name {
+		t.Errorf("spec.hosts lost in round trip: %+v", out.Spec.Hosts)
 	}
 	if len(out.Status.Objects) != 1 || out.Status.Objects[0].ManagedObjectID != "vm-123" {
 		t.Errorf("status.objects lost in round trip: %+v", out.Status.Objects)
+	}
+}
+
+// A host without its own sizing inherits spec.sizing; one that has it wins.
+// Both halves have to survive the JSON round trip, because that is the contract
+// the controller reads and CI writes.
+func TestHostSizingRoundTrip(t *testing.T) {
+	tests := []struct {
+		name string
+		spec NestedEnvironmentSpec
+		want map[string]Sizing // host name -> effective sizing
+	}{
+		{
+			name: "host override wins over the shared sizing",
+			spec: NestedEnvironmentSpec{
+				Sizing: Sizing{CPUs: 8, MemoryMiB: 32768, DiskGiB: 120},
+				Hosts: []Host{
+					{Name: "host-1", FailureDomain: "zone-1"},
+					{Name: "host-2", FailureDomain: "zone-2", Sizing: &Sizing{CPUs: 16, MemoryMiB: 65536, DiskGiB: 200}},
+				},
+			},
+			want: map[string]Sizing{
+				"host-1": {CPUs: 8, MemoryMiB: 32768, DiskGiB: 120},
+				"host-2": {CPUs: 16, MemoryMiB: 65536, DiskGiB: 200},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			b, err := json.Marshal(NestedEnvironment{Spec: tc.spec})
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			var out NestedEnvironment
+			if err := json.Unmarshal(b, &out); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if out.Spec.Sizing != tc.spec.Sizing {
+				t.Errorf("spec.sizing lost in round trip: %+v", out.Spec.Sizing)
+			}
+			if len(out.Spec.Hosts) != len(tc.want) {
+				t.Fatalf("spec.hosts round tripped as %+v", out.Spec.Hosts)
+			}
+			for _, h := range out.Spec.Hosts {
+				effective := out.Spec.Sizing
+				if h.Sizing != nil {
+					effective = *h.Sizing
+				}
+				if effective != tc.want[h.Name] {
+					t.Errorf("host %s effective sizing is %+v, want %+v", h.Name, effective, tc.want[h.Name])
+				}
+			}
+		})
 	}
 }
 
