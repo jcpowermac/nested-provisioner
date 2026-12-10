@@ -116,7 +116,10 @@ Expect the first success to take 10-20 minutes: the ESXi OVA is 864 MB, download
 
 - **M3 remainder**: NFS mounts. `docs/design.md` Appendix A marks each row's status.
 - **M4** guest-ops certificates (`phase/certs` does not exist).
-- **M5** the GC sweep for leaked environments.
+- **M5** the GC sweep for leaked environments: implemented (`controller.Sweeper`, `--sweep-interval`),
+  and it only reclaims VMs that carry the `nested.openshift.io/lease` annotation. VMs created before
+  that annotation existed are not sweepable until they are re-created, which is the safe direction: an
+  unknown lease is not an absent one.
 - **M6** the CI step (the `commands.sh` that creates the CR and waits) — does not exist. Nothing in
   `openshift/release` has been touched.
 - **A real Lease**: the one here is hand-written. `vsphere-capacity-manager` is not deployed anywhere in

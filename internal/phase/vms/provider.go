@@ -87,6 +87,7 @@ func CloneSpecFor(env *v1alpha1.NestedEnvironment, top *platform.Topology, targe
 		Cluster:        target.Cluster,
 		Datastore:      target.Datastore,
 		Owner:          env.Name,
+		Lease:          env.Spec.Lease.Name,
 		Folder:         folder,
 		CPUs:           sizing.CPUs,
 		CoresPerSocket: sizing.CPUs,
@@ -200,6 +201,7 @@ func (p *VSphereProvisioner) deployHost(ctx context.Context, rt *vim25.Client, f
 		Datastore:  spec.Datastore,
 		Networks:   spec.Networks,
 		Owner:      spec.Owner,
+		Lease:      env.Spec.Lease.Name,
 		Properties: map[string]string{
 			// The ESXi appliance takes its root password from a vApp property, which
 			// only a deploy can set.

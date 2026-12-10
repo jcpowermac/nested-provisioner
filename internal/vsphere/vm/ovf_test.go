@@ -156,6 +156,7 @@ func TestDeployFromOvfIsIdempotent(t *testing.T) {
 		Name: "esxi-template", OVFURL: descriptor.URL + "/esxi.ovf",
 		Folder: "vm/nested", Datacenter: "DC0", Cluster: "DC0_C0",
 		Owner: "ci-op-abc-1",
+		Lease: "lease-1",
 	}
 	if _, _, err := DeployFromOvf(ctx, c.Client, f, spec); err != nil {
 		t.Fatalf("first deploy: %v", err)

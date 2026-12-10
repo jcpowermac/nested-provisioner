@@ -85,6 +85,7 @@ func specFor(template string) CloneSpec {
 		NestedHV:       true,
 		Networks:       []string{"DC0_DVPG0"},
 		Owner:          "ci-op-abc-12345",
+		Lease:          "lease-abc-12345",
 		DiskUnit:       0,
 		DiskBytes:      1024 * 1024 * 1024 * 1024, // 1 TiB, the unit-2 data disk
 	}
@@ -142,6 +143,11 @@ func TestCloneFromTemplateCreates(t *testing.T) {
 	// The owner annotation is what lets teardown prove it may delete this VM.
 	if !strings.Contains(props.Config.Annotation, OwnerAnnotation+"="+spec.Owner) {
 		t.Errorf("annotation = %q, want it to carry %s=%s", props.Config.Annotation, OwnerAnnotation, spec.Owner)
+	}
+	// The lease annotation is what lets the GC sweep prove the scope is gone
+	// without guessing the lease name from the environment name.
+	if !strings.Contains(props.Config.Annotation, LeaseAnnotation+"="+spec.Lease) {
+		t.Errorf("annotation = %q, want it to carry %s=%s", props.Config.Annotation, LeaseAnnotation, spec.Lease)
 	}
 }
 

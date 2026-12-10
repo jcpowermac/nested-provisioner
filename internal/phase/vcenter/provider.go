@@ -152,6 +152,7 @@ func OVFSpecFor(env *v1alpha1.NestedEnvironment, top *platform.Topology, target 
 		Properties:       VAppProperties(env, target.Config.Password),
 		Networks:         networks,
 		Owner:            env.Name,
+		Lease:            env.Spec.Lease.Name,
 	}
 }
 

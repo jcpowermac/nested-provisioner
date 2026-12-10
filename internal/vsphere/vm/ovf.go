@@ -63,6 +63,9 @@ type OVFSpec struct {
 	Networks []string
 	// Owner is written to the VM annotation so teardown can prove ownership.
 	Owner string
+	// Lease is the Lease the environment was scoped to, written beside the owner
+	// so the GC sweep can prove the scope is gone (design §14.6).
+	Lease string
 	// HTTPClient fetches the descriptor; nil uses a bounded default.
 	HTTPClient *http.Client
 }
@@ -85,12 +88,12 @@ func DeployFromOvf(ctx context.Context, c *vim25.Client, f *find.Finder, spec OV
 	}
 
 	if existing, err := f.VirtualMachine(ctx, spec.Name); err == nil {
-		owner, err := ownerOf(ctx, existing)
+		owner, err := ownershipOf(ctx, existing)
 		if err != nil {
 			return nil, false, err
 		}
-		if spec.Owner != "" && owner != spec.Owner {
-			return nil, false, fmt.Errorf("ovf: %q exists and is owned by %q, not %q", spec.Name, owner, spec.Owner)
+		if spec.Owner != "" && owner.Owner != spec.Owner {
+			return nil, false, fmt.Errorf("ovf: %q exists and is owned by %q, not %q", spec.Name, owner.Owner, spec.Owner)
 		}
 		// A deploy that finished the import but died before its properties were
 		// applied leaves an appliance that boots unconfigured, so a retry has to
@@ -165,7 +168,7 @@ func DeployFromOvf(ctx context.Context, c *vim25.Client, f *find.Finder, spec OV
 		Name:             &name,
 		DiskProvisioning: "thin",
 		Deployment:       spec.DeploymentOption,
-		Annotation:       OwnerAnnotation + "=" + spec.Owner,
+		Annotation:       annotations(spec.Owner, spec.Lease),
 		PowerOn:          false,
 		InjectOvfEnv:     false,
 		MarkAsTemplate:   false,
@@ -219,13 +222,13 @@ func DeployFromOvf(ctx context.Context, c *vim25.Client, f *find.Finder, spec OV
 		return nil, false, err
 	}
 
-	// The import carries the annotation through, but teardown depends on it, so
-	// repair it if the appliance came out unowned rather than leaving a VM nobody
-	// can delete.
+	// The import carries the annotations through, but teardown and the sweep
+	// depend on them, so repair them if the appliance came out unowned rather
+	// than leaving a VM nobody can delete.
 	if spec.Owner != "" {
-		if owner, ownerErr := ownerOf(ctx, deployed); ownerErr == nil && owner != spec.Owner {
+		if got, ownerErr := ownershipOf(ctx, deployed); ownerErr == nil && (got.Owner != spec.Owner || got.Lease != spec.Lease) {
 			task, err := deployed.Reconfigure(ctx, vimtypes.VirtualMachineConfigSpec{
-				Annotation: OwnerAnnotation + "=" + spec.Owner,
+				Annotation: annotations(spec.Owner, spec.Lease),
 			})
 			if err != nil {
 				return nil, false, fmt.Errorf("ovf: set owner annotation on %q: %w", spec.Name, err)

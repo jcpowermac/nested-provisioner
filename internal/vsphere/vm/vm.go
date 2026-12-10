@@ -69,10 +69,34 @@ type CloneSpec struct {
 	// Owner is written to the VM's annotation so teardown can prove it owns the
 	// object before destroying it (design §5.3, §13.6).
 	Owner string
+	// Lease is the Lease the environment was scoped to, written beside the owner
+	// so the GC sweep can prove that scope is gone without guessing the lease
+	// name from the environment name (design §14.6).
+	Lease string
 }
 
 // OwnerAnnotation carries the owning environment's name on every VM we create.
 const OwnerAnnotation = "nested.openshift.io/owner"
+
+// LeaseAnnotation carries the name of the Lease the environment was scoped to.
+// The sweep needs it: in CI a Lease is named from LEASED_RESOURCE, not after the
+// environment, so the owner name is not a statement about the lease at all.
+const LeaseAnnotation = "nested.openshift.io/lease"
+
+// annotations renders the ownership pair as the VM's annotation: one "key=value"
+// line each, which is the form ownerOf and the sweep read back. An empty value is
+// left out rather than written blank, so "not set" and "set to empty" stay the
+// same thing.
+func annotations(owner, lease string) string {
+	lines := make([]string, 0, 2)
+	if owner != "" {
+		lines = append(lines, OwnerAnnotation+"="+owner)
+	}
+	if lease != "" {
+		lines = append(lines, LeaseAnnotation+"="+lease)
+	}
+	return strings.Join(lines, "\n")
+}
 
 // DiskInfo is one disk of a VM.
 type DiskInfo struct {
@@ -95,12 +119,12 @@ func CloneFromTemplate(ctx context.Context, f *find.Finder, spec CloneSpec) (*ob
 		// An existing VM is only ours if it carries our owner annotation.
 		// Anything else is a collision, not an adoption: two environments must
 		// never share a VM name (design §5.3).
-		owner, err := ownerOf(ctx, existing)
+		owner, err := ownershipOf(ctx, existing)
 		if err != nil {
 			return nil, false, err
 		}
-		if spec.Owner != "" && owner != spec.Owner {
-			return nil, false, fmt.Errorf("vm: %q exists and is owned by %q, not %q", spec.Name, owner, spec.Owner)
+		if spec.Owner != "" && owner.Owner != spec.Owner {
+			return nil, false, fmt.Errorf("vm: %q exists and is owned by %q, not %q", spec.Name, owner.Owner, spec.Owner)
 		}
 		return existing, false, nil
 	} else if !isNotFound(err) {
@@ -127,11 +151,11 @@ func CloneFromTemplate(ctx context.Context, f *find.Finder, spec CloneSpec) (*ob
 		// Two reconciles can race on the same name (a retried job). The loser
 		// re-reads and adopts, which is the same rule as the check above.
 		if existing, lookupErr := f.VirtualMachine(ctx, spec.Name); lookupErr == nil {
-			owner, ownerErr := ownerOf(ctx, existing)
+			owner, ownerErr := ownershipOf(ctx, existing)
 			if ownerErr != nil {
 				return nil, false, ownerErr
 			}
-			if spec.Owner == "" || owner == spec.Owner {
+			if spec.Owner == "" || owner.Owner == spec.Owner {
 				return existing, false, nil
 			}
 		}
@@ -148,9 +172,9 @@ func CloneFromTemplate(ctx context.Context, f *find.Finder, spec CloneSpec) (*ob
 
 	// The clone does not reliably carry the annotation (vcsim drops it, and an
 	// older vCenter can too), and teardown depends on it, so set it explicitly.
-	if spec.Owner != "" {
+	if spec.Owner != "" || spec.Lease != "" {
 		task, err := created.Reconfigure(ctx, vimtypes.VirtualMachineConfigSpec{
-			Annotation: OwnerAnnotation + "=" + spec.Owner,
+			Annotation: annotations(spec.Owner, spec.Lease),
 		})
 		if err != nil {
 			return nil, false, fmt.Errorf("vm: set owner annotation on %q: %w", spec.Name, err)
@@ -206,8 +230,8 @@ func buildCloneSpec(ctx context.Context, f *find.Finder, spec CloneSpec) (vimtyp
 	}
 
 	config := configSpec(spec)
-	if spec.Owner != "" {
-		config.Annotation = OwnerAnnotation + "=" + spec.Owner
+	if spec.Owner != "" || spec.Lease != "" {
+		config.Annotation = annotations(spec.Owner, spec.Lease)
 	}
 	if nics, err := nicChanges(ctx, f, spec); err != nil {
 		return vimtypes.VirtualMachineCloneSpec{}, err
@@ -284,26 +308,45 @@ func diskResizeChange(ctx context.Context, f *find.Finder, spec CloneSpec) (*vim
 	return nil, nil
 }
 
-// ownerOf reads the owner annotation off a VM.
-func ownerOf(ctx context.Context, vmObj *object.VirtualMachine) (string, error) {
+// Ownership is what a VM says about itself: which environment created it and
+// which Lease that environment was scoped to.
+type Ownership struct {
+	Owner string
+	Lease string
+}
+
+// ownershipOf reads both ownership annotations off a VM in one round trip.
+func ownershipOf(ctx context.Context, vmObj *object.VirtualMachine) (Ownership, error) {
 	var props mo.VirtualMachine
 	if err := vmObj.Properties(ctx, vmObj.Reference(), []string{"config.annotation"}, &props); err != nil {
-		return "", fmt.Errorf("vm: read annotation of %q: %w", vmObj.Name(), err)
+		return Ownership{}, fmt.Errorf("vm: read annotation of %q: %w", vmObj.Name(), err)
 	}
+	var got Ownership
 	if props.Config == nil {
-		return "", nil
+		return got, nil
 	}
 	for _, line := range strings.Split(props.Config.Annotation, "\n") {
-		if v, ok := strings.CutPrefix(strings.TrimSpace(line), OwnerAnnotation+"="); ok {
-			return strings.TrimSpace(v), nil
+		line = strings.TrimSpace(line)
+		if v, ok := strings.CutPrefix(line, OwnerAnnotation+"="); ok {
+			got.Owner = strings.TrimSpace(v)
+		}
+		if v, ok := strings.CutPrefix(line, LeaseAnnotation+"="); ok {
+			got.Lease = strings.TrimSpace(v)
 		}
 	}
-	return "", nil
+	return got, nil
 }
 
 // OwnerOf exposes the owner annotation for teardown decisions.
 func OwnerOf(ctx context.Context, vmObj *object.VirtualMachine) (string, error) {
-	return ownerOf(ctx, vmObj)
+	got, err := ownershipOf(ctx, vmObj)
+	return got.Owner, err
+}
+
+// OwnershipOf exposes both annotations, for the GC sweep: it needs the lease the
+// scope came from, not only which environment claimed the VM.
+func OwnershipOf(ctx context.Context, vmObj *object.VirtualMachine) (Ownership, error) {
+	return ownershipOf(ctx, vmObj)
 }
 
 // RequireOwner refuses a VM whose owner annotation is not this environment.

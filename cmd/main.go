@@ -22,6 +22,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -93,6 +94,14 @@ func main() {
 	flag.IntVar(&maxConcurrentReconciles, "max-concurrent-reconciles", 8,
 		"How many NestedEnvironments to reconcile at once. Must cover peak concurrent vSphere jobs "+
 			"or new environments queue behind a 20-40 minute OVF deploy (design §14.1).")
+	var sweepInterval time.Duration
+	flag.DurationVar(&sweepInterval, "sweep-interval", 30*time.Minute,
+		"How often to reclaim nested VMs whose NestedEnvironment and Lease are both gone. "+
+			"0 disables the sweep (design §14.6).")
+	var sweepCredentialsSecret string
+	flag.StringVar(&sweepCredentialsSecret, "sweep-credentials-secret", "nested-vcenter",
+		"Secret in --namespace holding the hosting vCenter username and password for the sweep. "+
+			"It is configuration because the environment that named it may be gone.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
 	// The environment and its Lease live in the controller's own namespace, and the
@@ -262,6 +271,19 @@ func main() {
 		Phases: phases,
 	}).SetupWithManager(mgr, maxConcurrentReconciles); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "NestedEnvironment")
+		os.Exit(1)
+	}
+	// The GC sweep is a Runnable, not a controller: what it looks for (a VM whose
+	// environment is gone) has no object to watch, so it cannot be an event
+	// handler (design §5.7, §14.6).
+	if err := mgr.Add(&controller.Sweeper{
+		Client:     mgr.GetClient(),
+		Cache:      cache,
+		Namespace:  *watchNamespace,
+		SecretName: sweepCredentialsSecret,
+		Interval:   sweepInterval,
+	}); err != nil {
+		setupLog.Error(err, "unable to add the GC sweep to the manager")
 		os.Exit(1)
 	}
 	// +kubebuilder:scaffold:builder

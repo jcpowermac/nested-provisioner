@@ -92,6 +92,9 @@ spec:
           imagePullPolicy: Always
           args:
             - --max-concurrent-reconciles=8
+            # A leaked environment is reclaimed within half an hour instead of
+            # at lease expiry, hours later (design §14.6). 0 disables it.
+            - --sweep-interval=30m
           # The deployed RBAC is a Role in this namespace, so the watches are
           # scoped to it too (design §13.6).
           env:
