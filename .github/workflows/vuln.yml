@@ -1,0 +1,39 @@
+name: Vulnerabilities
+
+on:
+  push:
+  pull_request:
+  schedule:
+    # New advisories land against code that has not changed, so this has to run
+    # on a clock as well as on commits.
+    - cron: "0 6 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vuln-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  govulncheck:
+    name: govulncheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      # Reports vulnerabilities reachable from this code, not merely present in a
+      # module: an advisory in a package we never call is noise here.
+      - name: Scan
+        uses: golang/govulncheck-action@v1
+        with:
+          go-version-file: go.mod
+          go-package: ./...
+          govulncheck-version: v1.1.4

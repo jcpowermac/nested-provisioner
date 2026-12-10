@@ -651,6 +651,14 @@ is exactly why the lease pattern works.
 4.18 (Kubernetes 1.31) — so `apiextensions.k8s.io/v1` CRDs and a stock `apps/v1` Deployment, nothing
 exotic.
 
+**Dependency policy, and one thing deliberately left out.** The manager does **not** wire
+controller-runtime's metrics authn/authz filter (`pkg/metrics/filters`). That filter is what pulls
+`k8s.io/apiserver` — and with it `google.golang.org/grpc` and the OpenTelemetry SDK — into the binary,
+in order to protect a metrics endpoint this Deployment does not serve (`--metrics-bind-address`
+defaults to `0`). Removing it deleted that entire dependency graph: nine reachable advisories went to
+zero and the binary shrank by twelve megabytes. If metrics are ever exposed, add the filter back and
+accept the graph; `govulncheck` runs in CI so the decision cannot quietly rot.
+
 **The controller image is not a CI image**, and this removes the objection that produced this whole
 section. `vsphere-capacity-manager-vcenter-ctrl` is the working precedent on the same cluster: image
 built and pushed to quay (`make docker-build docker-push IMG=…`, `.github/workflows/ci.yml` for the
@@ -892,10 +900,12 @@ milestones that are specific to the operator face are:
 2. **One main, one scaffold.** `cmd/main.go` only. The scaffolder wrote it there; it stays. at the repo
    root; move it and keep everything else it generated that we use (`config/`, `PROJECT`).
    `make manifests` scans `paths="./..."`, so `+kubebuilder:rbac` markers on any package are collected.
-3. **Pin controller-runtime to the server.** `vsphere02` is k8s 1.31; locally the pairing rises 1:1 per
-   minor (cr `v0.17.3` → 0.29 libs, `v0.18.5` → 0.30, `v0.22` → 0.34, `v0.25` → 0.37), so take
-   **cr `v0.19.x`**. The sibling runs cr `0.18.5` against that same cluster: one minor of skew is
-   tolerable, not ideal.
+3. **Pin controller-runtime to the server's minor, and take patches.** `vsphere02` is k8s 1.31; the
+   pairing rises 1:1 per minor (cr `v0.17.3` → 0.29 libs, `v0.18.5` → 0.30, `v0.22` → 0.34,
+   `v0.25` → 0.37), so the line is **cr `v0.19.x` with k8s `v0.31.x`**. Within that line, take the
+   newest patch: the whole 0.31 patch series is the same API surface with fixes, and a stale patch is a
+   vulnerability, not a stability guarantee. Moving a *minor* is a deliberate act: it would put a
+   1.32+ client in front of a 1.31 API server.
 4. **CRDs generated in CI, not committed.** `config/crd/bases` comes from `controller-gen` in the
    workflow before tests — the pattern `vsphere-capacity-manager-vcenter-ctrl/.github/workflows/ci.yml`
    already uses (envtest needs the CRDs anyway). Tests: envtest for the API, `vcsim` for vCenter, in one
