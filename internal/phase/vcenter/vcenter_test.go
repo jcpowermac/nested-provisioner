@@ -28,6 +28,7 @@ import (
 	"github.com/jcpowermac/nested-provisioner/api/v1alpha1"
 	"github.com/jcpowermac/nested-provisioner/internal/controller"
 	"github.com/jcpowermac/nested-provisioner/internal/platform"
+	"github.com/jcpowermac/nested-provisioner/internal/vsphere"
 )
 
 func env() (*v1alpha1.NestedEnvironment, *platform.Topology) {
@@ -144,6 +145,33 @@ func TestReconcileRequiresACertificate(t *testing.T) {
 	}
 	if res.Done {
 		t.Fatal("Done = true without a CA certificate")
+	}
+}
+
+// A failed bundle fetch is a wait, not a fault: the appliance is reported not
+// ready and the phase requeues, exactly as while it boots. Only an empty
+// status.vcenter.caCert would be worse than waiting.
+func TestReconcileRequeuesWhenTheCABundleFetchFailed(t *testing.T) {
+	e, top := env()
+	prov := &VSphereProvisioner{
+		Prober:        func(context.Context, string, vsphere.Config) error { return nil },
+		CACertFetcher: func(context.Context, string) (string, error) { return "", errors.New("status 500") },
+	}
+	appliance := prov.observeAPI(context.Background(),
+		Appliance{Name: "ci-op-abc-1-vcenter", Address: "10.0.0.9", PoweredOn: true}, vsphere.Config{})
+
+	res, err := New(&fakeProvisioner{state: appliance}).Reconcile(context.Background(), e, top)
+	if err != nil {
+		t.Fatalf("Reconcile reported a fault for a failed fetch: %v", err)
+	}
+	if res.Done {
+		t.Fatal("Done = true without a CA certificate")
+	}
+	if res.RequeueAfter <= 0 {
+		t.Error("no requeue requested after a failed fetch")
+	}
+	if res.VCenter != nil {
+		t.Error("status.vcenter set without a CA certificate")
 	}
 }
 

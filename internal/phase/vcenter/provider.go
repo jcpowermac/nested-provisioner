@@ -18,8 +18,10 @@ package vcenter
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
+	"net/http"
 	"strings"
 	"time"
 
@@ -30,6 +32,7 @@ import (
 	"github.com/jcpowermac/nested-provisioner/internal/controller"
 	"github.com/jcpowermac/nested-provisioner/internal/platform"
 	"github.com/jcpowermac/nested-provisioner/internal/vsphere"
+	certs "github.com/jcpowermac/nested-provisioner/internal/vsphere/vcenter"
 	"github.com/jcpowermac/nested-provisioner/internal/vsphere/vm"
 )
 
@@ -49,8 +52,9 @@ type VSphereProvisioner struct {
 	Cache *vsphere.Cache
 	// Folder is the VM folder under the datacenter.
 	Folder string
-	// CACertFetcher is injectable for tests; nil uses vsphere.CACert.
-	CACertFetcher func(ctx context.Context, address string, timeout time.Duration) (string, error)
+	// CACertFetcher is injectable for tests; nil downloads the appliance's
+	// /certs/download.zip.
+	CACertFetcher func(ctx context.Context, baseURL string) (string, error)
 	// Prober is injectable for tests; nil uses an authenticated API call.
 	Prober func(ctx context.Context, address string, cfg vsphere.Config) error
 }
@@ -107,16 +111,24 @@ func (p *VSphereProvisioner) EnsureVCenter(ctx context.Context, env *v1alpha1.Ne
 	if err := p.probeAPI(ctx, address, target.Config); err != nil {
 		return appliance, nil
 	}
-	// The certificate is fetched only once the appliance is configured: it
-	// regenerates its self-signed certificate during first boot, so an earlier
-	// read is the wrong certificate.
-	ca, err := p.certificate(ctx, address)
+	return p.observeAPI(ctx, appliance, target.Config), nil
+}
+
+// observeAPI asks the appliance's API for an authenticated answer and then reads
+// its CA bundle. In that order: the appliance regenerates its certificate during
+// first boot, so a read before the API answers is the wrong certificate. Both a
+// silent API and a failed read are "not ready yet", not faults.
+func (p *VSphereProvisioner) observeAPI(ctx context.Context, appliance Appliance, cfg vsphere.Config) Appliance {
+	if err := p.probeAPI(ctx, appliance.Address, cfg); err != nil {
+		return appliance
+	}
+	ca, err := p.certificate(ctx, appliance.Address)
 	if err != nil {
-		return appliance, nil
+		return appliance
 	}
 	appliance.CACert = ca
 	appliance.Ready = true
-	return appliance, nil
+	return appliance
 }
 
 // OVFSpecFor builds the appliance deploy.
@@ -247,11 +259,22 @@ func (p *VSphereProvisioner) probeAPI(ctx context.Context, address string, cfg v
 	return client.Authenticated(probeCtx)
 }
 
+// certificate reads the trusted CA bundle the appliance serves. The client skips
+// verification because the appliance's own certificate is not trusted yet: the
+// bundle is the trust anchor, and it is what CI published as
+// additional_ca_cert.pem before this.
 func (p *VSphereProvisioner) certificate(ctx context.Context, address string) (string, error) {
+	baseURL := "https://" + net.JoinHostPort(address, "443")
 	if p.CACertFetcher != nil {
-		return p.CACertFetcher(ctx, address, vsphere.CACertTimeout)
+		return p.CACertFetcher(ctx, baseURL)
 	}
-	return vsphere.CACert(ctx, address, vsphere.CACertTimeout)
+	ctx, cancel := context.WithTimeout(ctx, vsphere.CACertTimeout)
+	defer cancel()
+
+	client := &http.Client{Transport: &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // the bundle is what becomes trusted
+	}}
+	return certs.FetchCABundle(ctx, baseURL, client)
 }
 
 // deploymentNetwork is the first portgroup: both ESXi adapters and the appliance

@@ -17,10 +17,77 @@ limitations under the License.
 package vcenter
 
 import (
+	"context"
+	"errors"
 	"testing"
 
 	"github.com/jcpowermac/nested-provisioner/internal/vsphere"
 )
+
+// The bundle is what CI publishes as $SHARED_DIR/additional_ca_cert.pem, so the
+// appliance is not Ready until it is in hand.
+func TestObserveAPISetsTheCABundleAfterTheProbe(t *testing.T) {
+	var fetchedFrom string
+	p := &VSphereProvisioner{
+		Prober: func(context.Context, string, vsphere.Config) error { return nil },
+		CACertFetcher: func(_ context.Context, baseURL string) (string, error) {
+			fetchedFrom = baseURL
+			return "-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n", nil
+		},
+	}
+
+	got := p.observeAPI(context.Background(), Appliance{Name: "vc", Address: "10.0.0.9"}, vsphere.Config{})
+
+	if !got.Ready {
+		t.Fatal("Ready = false with the API answering and the bundle in hand")
+	}
+	if got.CACert == "" {
+		t.Fatal("no CA certificate reported")
+	}
+	if fetchedFrom != "https://10.0.0.9:443" {
+		t.Errorf("fetched the bundle from %q, want the appliance's HTTPS endpoint", fetchedFrom)
+	}
+}
+
+// The appliance regenerates its certificate during first boot, so a read before
+// the API answers publishes the pre-regeneration bundle.
+func TestObserveAPIReadsNoBundleBeforeTheAPIAnswers(t *testing.T) {
+	fetched := false
+	p := &VSphereProvisioner{
+		Prober: func(context.Context, string, vsphere.Config) error { return errors.New("connection refused") },
+		CACertFetcher: func(context.Context, string) (string, error) {
+			fetched = true
+			return "PEM", nil
+		},
+	}
+
+	got := p.observeAPI(context.Background(), Appliance{Name: "vc", Address: "10.0.0.9"}, vsphere.Config{})
+
+	if fetched {
+		t.Error("read the CA bundle before the authenticated API probe answered")
+	}
+	if got.Ready || got.CACert != "" {
+		t.Errorf("appliance = %+v, want not ready and no certificate", got)
+	}
+}
+
+// A failed fetch is a wait, not a fault: observeAPI reports it as not ready, and
+// the phase requeues on that (TestReconcileRequeuesWhenTheCABundleFetchFailed).
+func TestObserveAPITreatsAFailedFetchAsNotReady(t *testing.T) {
+	p := &VSphereProvisioner{
+		Prober:        func(context.Context, string, vsphere.Config) error { return nil },
+		CACertFetcher: func(context.Context, string) (string, error) { return "", errors.New("status 500") },
+	}
+
+	got := p.observeAPI(context.Background(), Appliance{Name: "vc", Address: "10.0.0.9", PoweredOn: true}, vsphere.Config{})
+
+	if got.Ready || got.CACert != "" {
+		t.Errorf("appliance = %+v, want not ready and no certificate", got)
+	}
+	if !got.PoweredOn {
+		t.Error("a failed fetch dropped what was already observed")
+	}
+}
 
 // The appliance property set is what makes it configure itself on first boot;
 // the Ansible set exactly these (vcnested.yml:61-100).
