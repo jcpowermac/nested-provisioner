@@ -127,6 +127,69 @@ func (f *VSphereFabric) EnsureHosts(ctx context.Context, env *v1alpha1.NestedEnv
 	return objects, nil
 }
 
+// HostAutoStartDefaults is the nested hosts' auto-start configuration
+// (addhosts_vcenter.yml:121-129): the CI VMs run on these hosts, so they come
+// back after a nested ESXi reboots without CI asking.
+var HostAutoStartDefaults = ensure.AutoStartSpec{
+	Enabled:          true,
+	StartDelay:       100,
+	StopAction:       "guestShutdown",
+	WaitForHeartbeat: true,
+}
+
+// EnsureHostConfig converges the per-host settings the datastore step depends on:
+// the power policy, the auto-start defaults and a fresh HBA inventory.
+//
+// The Ansible does all three between adding the hosts and formatting their
+// datastores (addhosts_vcenter.yml:115-145), and the rescan is the reason: a
+// freshly added host can be missing the disk its data VMDK was attached as, so
+// the datastore step would find nothing to format.
+func (f *VSphereFabric) EnsureHostConfig(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error) {
+	c, err := f.connect(ctx, env)
+	if err != nil {
+		return nil, err
+	}
+	var objects []v1alpha1.ObservedObject
+	for _, plan := range HostPlans(top, HostAddresses(env)) {
+		if plan.Address == "" {
+			return objects, fmt.Errorf("%w: host %q has no address yet", ensure.ErrNotReady, plan.Name)
+		}
+		finder, err := c.FinderAt(ctx, plan.Datacenter)
+		if err != nil {
+			return objects, err
+		}
+		host, err := ensure.HostSystemOf(ctx, finder, plan.Address)
+		if err != nil {
+			return objects, err
+		}
+		// vCenter serves none of these settings until the host has finished
+		// connecting, which for a nested ESXi takes minutes.
+		connected, err := ensure.HostConnected(ctx, host)
+		if err != nil {
+			return objects, err
+		}
+		if !connected {
+			return objects, fmt.Errorf("%w: host %q", ensure.ErrNotReady, plan.Address)
+		}
+
+		if _, err := ensure.EnsurePowerPolicy(ctx, host, ensure.HighPerformance); err != nil {
+			return objects, err
+		}
+		if _, err := ensure.EnsureHostAutoStart(ctx, host, HostAutoStartDefaults); err != nil {
+			return objects, err
+		}
+		storage, err := host.ConfigManager().StorageSystem(ctx)
+		if err != nil {
+			return objects, fmt.Errorf("fabric: storage system of host %q: %w", plan.Address, err)
+		}
+		if err := ensure.RescanHba(ctx, storage); err != nil {
+			return objects, err
+		}
+		objects = append(objects, Object("HostSystem", plan.Address))
+	}
+	return objects, nil
+}
+
 // EnsureDatastores creates one VMFS datastore per host.
 func (f *VSphereFabric) EnsureDatastores(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error) {
 	c, err := f.connect(ctx, env)
@@ -334,6 +397,9 @@ func (f *VSphereFabric) DeleteStep(ctx context.Context, env *v1alpha1.NestedEnvi
 		}
 	case "datastores":
 		// Datastores live on the hosts, so removing the hosts removes them.
+		return nil
+	case "host config":
+		// Host settings go with the host, which the next case removes.
 		return nil
 	case "hosts":
 		for _, plan := range HostPlans(topOf(scope), HostAddresses(env)) {

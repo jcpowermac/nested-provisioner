@@ -43,6 +43,8 @@ type Fabric interface {
 	EnsureClusters(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error)
 	// EnsureHosts adds the nested ESXi hosts to their clusters.
 	EnsureHosts(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error)
+	// EnsureHostConfig converges the per-host settings the datastore step needs.
+	EnsureHostConfig(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error)
 	// EnsureDatastores creates the per-host VMFS datastores.
 	EnsureDatastores(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error)
 	// EnsureDvs creates the distributed switch.
@@ -78,11 +80,16 @@ type step struct {
 // steps is the dependency order, and it is not negotiable: a host needs its
 // cluster, a datastore needs its host, a portgroup needs its switch, tags need
 // the objects they tag, and host groups need the hosts.
+//
+// "host config" sits between the hosts and the datastores because it rescans
+// each host's HBAs: a freshly added host can be missing its disk inventory, and
+// the datastore step has nothing to format until that scan has run.
 func (p *Phase) steps() []step {
 	return []step{
 		{"datacenters", p.fabric.EnsureDatacenters},
 		{"clusters", p.fabric.EnsureClusters},
 		{"hosts", p.fabric.EnsureHosts},
+		{"host config", p.fabric.EnsureHostConfig},
 		{"datastores", p.fabric.EnsureDatastores},
 		{"dvswitch", p.fabric.EnsureDvs},
 		{"portgroups", p.fabric.EnsurePortGroups},

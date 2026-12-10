@@ -486,6 +486,8 @@ cannot wedge a `ci-op-*` namespace (§14.5).
    | VMFS datastore creation | **no** | `simulator/host_datastore_system.go` has `CreateLocalDatastore`, `CreateNasDatastore` and vSAN only |
    | vAPI tags | **no** | vcsim serves no REST vAPI at all |
    | DVS creation **and** DV portgroups | **yes** | `simulator/folder.go` (`CreateDVSTask`, covered by `folder_test.go:571`), `simulator/dvs.go:45` (`AddDVPortgroupTask`). Note: `DistributedVirtualSwitchManager.CreateDVS_Task` has no handler, only the folder path |
+   | HBA rescan (`RescanAllHba` + `RefreshStorageSystem`) | **yes** | `simulator/host_storage_system.go:34,52`; the first swaps in an inventory containing Fibre Channel HBAs, so the effect is observable through `config.storageDevice.hostBusAdapter` |
+   | host power policy, host auto-start defaults | **no** | the ESX fixture advertises `configManager.powerSystem` and `configManager.autoStartManager`, but neither object is in the vcsim registry (any read faults "already been deleted or has not been completely created") and there are no `ConfigurePowerPolicy`/`ReconfigureAutostart` handlers |
    | guest Tools / guest IP | simulated, not real | no guest OS runs; treat `WaitReady` as fixture-driven |
 
    So the VM path (M1, M2) *is* simulatable, including OVF properties, and so are host add and the
@@ -1011,7 +1013,7 @@ of this row do not; **open** = not implemented.
 | 12 | Create the nested datacenters | `ensure.EnsureDatacenter` | done |
 | 13 | Create clusters with DRS and HA enabled | `ensure.EnsureCluster` | partial — DRS/HA enabled, not tuned (`fullyAutomated`, HA advanced settings) |
 | 14 | Add the ESXi hosts to their clusters | `ensure.EnsureHost` | done |
-| 15 | Host power policy, host auto-start, HBA rescan | — | open |
+| 15 | Host power policy, host auto-start, HBA rescan | `ensure.EnsurePowerPolicy`, `EnsureHostAutoStart`, `RescanHba`, fabric step `host config` (between `hosts` and `datastores`) | partial — the rescan runs before the datastore step and is vcsim-tested end to end (vcsim's `RescanAllHba` swaps in an inventory with Fibre Channel HBAs); vcsim has no power-system or auto-start object, so those two are covered only by unit tests of the policy-key resolution, the request builder and the idempotency predicate — the value change itself needs the leased run |
 | 16 | A VMFS datastore per host (and optional NFS mounts) | `ensure.EnsureVmfsDatastore` + `HostVMFSCreator` | partial — selection, ambiguity and already-in-use guards are tested; the format and the post-format rescan are not, and NFS mounts are open |
 | 17 | vMotion on vmk0, exit maintenance mode | — | open |
 | 18 | Resource pool `ipi-ci-clusters` | `ensure.EnsureResourcePool` | done |

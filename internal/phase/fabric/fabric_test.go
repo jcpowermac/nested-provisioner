@@ -100,6 +100,10 @@ func (f *recordingFabric) EnsureHosts(context.Context, *v1alpha1.NestedEnvironme
 	return f.record("hosts")
 }
 
+func (f *recordingFabric) EnsureHostConfig(context.Context, *v1alpha1.NestedEnvironment, *platform.Topology) ([]v1alpha1.ObservedObject, error) {
+	return f.record("host config")
+}
+
 func (f *recordingFabric) EnsureDatastores(context.Context, *v1alpha1.NestedEnvironment, *platform.Topology) ([]v1alpha1.ObservedObject, error) {
 	return f.record("datastores")
 }
@@ -141,7 +145,7 @@ func TestReconcileRunsTheStepsInDependencyOrder(t *testing.T) {
 	if _, err := p.Reconcile(context.Background(), e, top); err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
-	want := []string{"datacenters", "clusters", "hosts", "datastores", "dvswitch", "portgroups", "tags", "host groups"}
+	want := []string{"datacenters", "clusters", "hosts", "host config", "datastores", "dvswitch", "portgroups", "tags", "host groups"}
 	if !reflect.DeepEqual(f.calls, want) {
 		t.Fatalf("call order = %v, want %v", f.calls, want)
 	}
@@ -159,9 +163,9 @@ func TestReconcileStopsAtTheFirstFailureAndReportsWhatExists(t *testing.T) {
 	if f.calls[len(f.calls)-1] != "datastores" {
 		t.Fatalf("kept going after the failure: %v", f.calls)
 	}
-	// Three successful steps before "datastores", two objects each, plus the one
+	// Four successful steps before "datastores", two objects each, plus the one
 	// object the failing step reported.
-	if want := 3*f.objects + 1; len(res.Objects) != want {
+	if want := 4*f.objects + 1; len(res.Objects) != want {
 		t.Errorf("Result.Objects = %d, want %d (predecessors plus the failing step's)", len(res.Objects), want)
 	}
 	if len(e.Status.Objects) != 0 {
@@ -184,7 +188,7 @@ func TestReconcileIsDoneWhenEveryStepSucceeds(t *testing.T) {
 	if res.RequeueAfter != 0 {
 		t.Errorf("RequeueAfter = %v, want 0 for a synchronous phase", res.RequeueAfter)
 	}
-	if len(res.Objects) != 8 {
+	if len(res.Objects) != 9 {
 		t.Errorf("Result.Objects = %d, want one per step", len(res.Objects))
 	}
 }
@@ -204,7 +208,7 @@ func TestDeleteRunsTheStepsInReverseOrder(t *testing.T) {
 	if err := New(f).Delete(context.Background(), e, &controller.DeleteScope{Environment: e.Name, Topology: top}); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-	want := []string{"host groups", "tags", "portgroups", "dvswitch", "datastores", "hosts", "clusters", "datacenters"}
+	want := []string{"host groups", "tags", "portgroups", "dvswitch", "datastores", "host config", "hosts", "clusters", "datacenters"}
 	if !reflect.DeepEqual(f.deletes, want) {
 		t.Fatalf("delete order = %v, want %v", f.deletes, want)
 	}
