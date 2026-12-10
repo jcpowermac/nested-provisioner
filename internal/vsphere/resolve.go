@@ -40,9 +40,21 @@ var LeaseGVK = schema.GroupVersionKind{
 // ErrLeasePending means the Lease exists but has not been fulfilled yet.
 var ErrLeasePending = errors.New("vsphere: lease is not fulfilled yet")
 
-// Target is everything needed to reach the leased vCenter for one environment.
+// Target is everything needed to reach the leased vCenter for one environment,
+// including the placement of the VMs we deploy *into* that vCenter.
+//
+// The distinction matters: these are the hosting placement from the Lease. The
+// datacenter and cluster names in the NestedEnvironment spec are the ones we
+// create inside the nested vCenter, which does not exist yet when the ESXi and
+// vCenter appliances are cloned.
 type Target struct {
 	Config Config
+	// Datacenter is the leased datacenter basename to place appliances in.
+	Datacenter string
+	// Cluster is the leased computeCluster basename.
+	Cluster string
+	// Networks are the leased portgroup basenames.
+	Networks []string
 	// Datastore is the lease's datastore basename, empty when the lease does not
 	// name one (the clone then uses the template's).
 	Datastore string
@@ -69,14 +81,23 @@ func Resolve(ctx context.Context, c client.Client, leaseName, leaseNamespace, se
 	}
 
 	server, _, _ := unstructured.NestedString(lease.Object, "status", "server")
-	datastore, _, _ := unstructured.NestedString(lease.Object, "status", "topology", "datastore")
+	topology, _, _ := unstructured.NestedMap(lease.Object, "status", "topology")
 	if pools, _, _ := unstructured.NestedSlice(lease.Object, "status", "poolInfo"); len(pools) > 0 {
-		if m, ok := pools[0].(map[string]any); ok {
+		if m, ok := pools[0].(map[string]any); ok && len(topology) == 0 {
 			if server == "" {
 				server, _, _ = unstructured.NestedString(m, "server")
 			}
-			if datastore == "" {
-				datastore, _, _ = unstructured.NestedString(m, "topology", "datastore")
+			topology, _, _ = unstructured.NestedMap(m, "topology")
+		}
+	}
+	datastore, _ := topology["datastore"].(string)
+	datacenter, _ := topology["datacenter"].(string)
+	cluster, _ := topology["computeCluster"].(string)
+	var networks []string
+	if raw, ok := topology["networks"].([]any); ok {
+		for _, n := range raw {
+			if v, ok := n.(string); ok && v != "" {
+				networks = append(networks, baseName(v))
 			}
 		}
 	}
@@ -98,9 +119,26 @@ func Resolve(ctx context.Context, c client.Client, leaseName, leaseNamespace, se
 	}
 
 	return Target{
-		Config:    Config{URL: server, Username: user, Password: password, Insecure: true},
-		Datastore: path.Base(strings.TrimSuffix(datastore, "/")),
-		VCPUs:     int(vcpus),
-		MemoryGiB: int(memory),
+		Config:     Config{URL: server, Username: user, Password: password, Insecure: true},
+		Datacenter: baseName(datacenter),
+		Cluster:    baseName(cluster),
+		Networks:   networks,
+		Datastore:  baseName(datastore),
+		VCPUs:      int(vcpus),
+		MemoryGiB:  int(memory),
 	}, nil
+}
+
+// baseName turns an inventory path into the name vSphere uses: "/DC0/datastore/ds"
+// -> "ds". An empty input stays empty.
+func baseName(p string) string {
+	trimmed := strings.TrimSuffix(strings.TrimSpace(p), "/")
+	if trimmed == "" {
+		return ""
+	}
+	name := path.Base(trimmed)
+	if name == "." || name == "/" {
+		return ""
+	}
+	return name
 }

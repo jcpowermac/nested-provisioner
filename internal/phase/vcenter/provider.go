@@ -73,18 +73,7 @@ func (p *VSphereProvisioner) EnsureVCenter(ctx context.Context, env *v1alpha1.Ne
 	}
 
 	name := env.Name + platform.VCenterVMSuffix
-	spec := vm.OVFSpec{
-		Name:             name,
-		OVFURL:           env.Spec.Media.VCenter.OVFURL,
-		Datacenter:       firstDatacenter(top),
-		Cluster:          firstCluster(top),
-		Folder:           p.Folder,
-		Datastore:        target.Datastore,
-		DeploymentOption: deploymentOption(env),
-		Properties:       VAppProperties(env, target.Config.Password),
-		Networks:         deploymentNetwork(top),
-		Owner:            env.Name,
-	}
+	spec := OVFSpecFor(env, top, target, name, p.Folder)
 
 	deployed, _, err := vm.DeployFromOvf(ctx, c.Client, c.Finder(), spec)
 	if err != nil {
@@ -128,6 +117,30 @@ func (p *VSphereProvisioner) EnsureVCenter(ctx context.Context, env *v1alpha1.Ne
 	appliance.CACert = ca
 	appliance.Ready = true
 	return appliance, nil
+}
+
+// OVFSpecFor builds the appliance deploy.
+//
+// Like the host clone, the appliance is deployed into the *leased* datacenter and
+// cluster (target), because the nested ones do not exist until this appliance
+// creates them. The networks are the lease's portgroups for the same reason.
+func OVFSpecFor(env *v1alpha1.NestedEnvironment, top *platform.Topology, target vsphere.Target, name, folder string) vm.OVFSpec {
+	networks := target.Networks
+	if len(networks) == 0 {
+		networks = deploymentNetwork(top)
+	}
+	return vm.OVFSpec{
+		Name:             name,
+		OVFURL:           env.Spec.Media.VCenter.OVFURL,
+		Datacenter:       target.Datacenter,
+		Cluster:          target.Cluster,
+		Folder:           folder,
+		Datastore:        target.Datastore,
+		DeploymentOption: deploymentOption(env),
+		Properties:       VAppProperties(env, target.Config.Password),
+		Networks:         networks,
+		Owner:            env.Name,
+	}
 }
 
 // DeleteVCenter removes the appliance, and treats a missing one as success

@@ -16,7 +16,11 @@ limitations under the License.
 
 package vcenter
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/jcpowermac/nested-provisioner/internal/vsphere"
+)
 
 // The appliance property set is what makes it configure itself on first boot;
 // the Ansible set exactly these (vcnested.yml:61-100).
@@ -64,5 +68,32 @@ func TestDeploymentNetworkIsTheFirst(t *testing.T) {
 	got := deploymentNetwork(top)
 	if len(got) != 1 || got[0] != "VM Network" {
 		t.Fatalf("deploymentNetwork = %v, want [VM Network]", got)
+	}
+}
+
+// The appliance is deployed into the leased vCenter, so its placement comes from
+// the Lease, not from the nested names in the spec.
+func TestOVFSpecForUsesHostingPlacementFromTheLease(t *testing.T) {
+	e, top := env()
+	target := vsphere.Target{
+		Datacenter: "wldn-130-DC",
+		Cluster:    "wldn-130-cl01",
+		Datastore:  "wldn-130-cl01-vsan01",
+		Networks:   []string{"ci-vlan-981"},
+		Config:     vsphere.Config{Password: "hunter2"},
+	}
+	spec := OVFSpecFor(e, top, target, "nested-vcenter", "vm/nested")
+
+	if spec.Datacenter != "wldn-130-DC" || spec.Cluster != "wldn-130-cl01" {
+		t.Errorf("placement = %s/%s, want the lease's", spec.Datacenter, spec.Cluster)
+	}
+	if spec.Datastore != "wldn-130-cl01-vsan01" {
+		t.Errorf("Datastore = %q", spec.Datastore)
+	}
+	if len(spec.Networks) != 1 || spec.Networks[0] != "ci-vlan-981" {
+		t.Errorf("Networks = %v, want the lease's portgroups", spec.Networks)
+	}
+	if spec.Properties["guestinfo.cis.vmdir.password"] != "hunter2" {
+		t.Error("the appliance password did not come from the credential")
 	}
 }

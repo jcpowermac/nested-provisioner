@@ -19,6 +19,7 @@ package vms
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/vmware/govmomi/find"
@@ -30,6 +31,7 @@ import (
 
 	"github.com/jcpowermac/nested-provisioner/api/v1alpha1"
 	"github.com/jcpowermac/nested-provisioner/internal/platform"
+	"github.com/jcpowermac/nested-provisioner/internal/vsphere"
 )
 
 func leaseObject(vcpus, memoryGiB int64, server string) *unstructured.Unstructured {
@@ -217,5 +219,58 @@ func TestVMIsNotFoundDistinguishesFailures(t *testing.T) {
 	}
 	if !vmIsNotFound(&find.NotFoundError{}) {
 		t.Error("a finder not-found was not recognised")
+	}
+}
+
+// The hosts are cloned into the *leased* vCenter, so their placement comes from
+// the Lease. The datacenter and cluster in the spec are the ones this operator
+// creates inside the nested vCenter, which does not exist yet at clone time; using
+// those names here asks the hosting vCenter for something that is not there.
+func TestCloneSpecForUsesHostingPlacementFromTheLease(t *testing.T) {
+	e, top := env()
+	e.Spec.FailureDomains[0].Datacenter = "cidatacenter-nested-0"
+	e.Spec.FailureDomains[0].Cluster = "cicluster-nested-0"
+
+	target := vsphere.Target{
+		Datacenter: "wldn-130-DC",
+		Cluster:    "wldn-130-cl01",
+		Datastore:  "wldn-130-cl01-vsan01",
+		Networks:   []string{"ci-vlan-981"},
+	}
+	spec, err := CloneSpecFor(e, top, target, top.Hosts[0], Sizing{CPUs: 4, MemoryMiB: 8192, DiskGiB: 1024}, "vm/nested")
+	if err != nil {
+		t.Fatalf("CloneSpecFor: %v", err)
+	}
+	if spec.Datacenter != "wldn-130-DC" {
+		t.Errorf("Datacenter = %q, want the lease's datacenter", spec.Datacenter)
+	}
+	if spec.Cluster != "wldn-130-cl01" {
+		t.Errorf("Cluster = %q, want the lease's cluster", spec.Cluster)
+	}
+	if spec.Datastore != "wldn-130-cl01-vsan01" {
+		t.Errorf("Datastore = %q, want the lease's datastore", spec.Datastore)
+	}
+	if len(spec.Networks) != 1 || spec.Networks[0] != "ci-vlan-981" {
+		t.Errorf("Networks = %v, want the lease's portgroups", spec.Networks)
+	}
+	// The template lives beside the leased cluster, so its name carries that
+	// cluster, not the nested one.
+	if !strings.Contains(spec.TemplatePath, "wldn-130-cl01") {
+		t.Errorf("TemplatePath = %q, want the leased cluster in the name", spec.TemplatePath)
+	}
+	for _, nested := range []string{"cidatacenter-nested-0", "cicluster-nested-0"} {
+		if strings.Contains(spec.Datacenter, nested) || strings.Contains(spec.Cluster, nested) || strings.Contains(spec.TemplatePath, nested) {
+			t.Errorf("the nested placement %q leaked into the hosting clone", nested)
+		}
+	}
+}
+
+func TestCloneSpecForRequiresALeasePlacement(t *testing.T) {
+	e, top := env()
+	if _, err := CloneSpecFor(e, top, vsphere.Target{Cluster: "c"}, top.Hosts[0], Sizing{CPUs: 1}, "vm/nested"); err == nil {
+		t.Error("CloneSpecFor accepted a lease with no datacenter")
+	}
+	if _, err := CloneSpecFor(e, top, vsphere.Target{Datacenter: "d"}, top.Hosts[0], Sizing{CPUs: 1}, "vm/nested"); err == nil {
+		t.Error("CloneSpecFor accepted a lease with no cluster")
 	}
 }

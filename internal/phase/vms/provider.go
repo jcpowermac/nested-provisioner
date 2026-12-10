@@ -61,15 +61,54 @@ func NewVSphereProvisioner(c client.Client, cache *vsphere.Cache) *VSphereProvis
 	return &VSphereProvisioner{Client: c, Cache: cache, Folder: "vm/" + platform.FolderName}
 }
 
-// EnsureFolder creates the VM folder if it is missing.
+// CloneSpecFor builds the clone for one host.
+//
+// Placement comes from the **lease** (target), not from the spec: the spec's
+// datacenter and cluster are the ones this operator creates *inside* the nested
+// vCenter, which does not exist when the hosts are cloned. Using the spec's names
+// here would ask the hosting vCenter for a datacenter that is not there yet.
+func CloneSpecFor(env *v1alpha1.NestedEnvironment, top *platform.Topology, target vsphere.Target, host string, sizing Sizing, folder string) (vm.CloneSpec, error) {
+	if target.Datacenter == "" {
+		return vm.CloneSpec{}, fmt.Errorf("vms: lease names no datacenter to place host %q in", host)
+	}
+	if target.Cluster == "" {
+		return vm.CloneSpec{}, fmt.Errorf("vms: lease names no cluster to place host %q in", host)
+	}
+	networks := target.Networks
+	if len(networks) == 0 {
+		networks = top.Networks
+	}
+	return vm.CloneSpec{
+		Name:           host,
+		TemplatePath:   TemplateName(env.Spec.Media.ESXi.OVFURL, target.Cluster),
+		Datacenter:     target.Datacenter,
+		Cluster:        target.Cluster,
+		Datastore:      target.Datastore,
+		Owner:          env.Name,
+		Folder:         folder,
+		CPUs:           sizing.CPUs,
+		CoresPerSocket: sizing.CPUs,
+		MemoryMiB:      sizing.MemoryMiB,
+		NestedHV:       true,
+		Networks:       networks,
+		DiskUnit:       2,
+		DiskBytes:      sizing.DiskGiB * 1024 * 1024 * 1024,
+	}, nil
+}
+
+// EnsureFolder creates the VM folder if it is missing, under the leased datacenter.
 func (p *VSphereProvisioner) EnsureFolder(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) error {
 	c, err := p.connect(ctx, env)
 	if err != nil {
 		return err
 	}
-	datacenter := firstDatacenter(top)
+	target, err := p.target(ctx, env)
+	if err != nil {
+		return err
+	}
+	datacenter := target.Datacenter
 	if datacenter == "" {
-		return fmt.Errorf("vms: environment has no datacenter")
+		return fmt.Errorf("vms: the lease names no datacenter")
 	}
 	if _, err := ensure.EnsureFolder(ctx, c.Client, c.Finder(), datacenter, platform.FolderName); err != nil {
 		return err
@@ -90,30 +129,14 @@ func (p *VSphereProvisioner) EnsureHost(ctx context.Context, env *v1alpha1.Neste
 	if err != nil {
 		return Host{}, err
 	}
-
-	cluster := clusterForHost(top, host)
-	datacenter := firstDatacenter(top)
-
-	datastore, err := p.datastore(ctx, env)
+	target, err := p.target(ctx, env)
 	if err != nil {
 		return Host{}, err
 	}
 
-	spec := vm.CloneSpec{
-		Name:           host,
-		TemplatePath:   TemplateName(env.Spec.Media.ESXi.OVFURL, cluster),
-		Datacenter:     datacenter,
-		Cluster:        cluster,
-		Datastore:      datastore,
-		Owner:          env.Name,
-		Folder:         p.Folder,
-		CPUs:           sizing.CPUs,
-		CoresPerSocket: sizing.CPUs,
-		MemoryMiB:      sizing.MemoryMiB,
-		NestedHV:       true,
-		Networks:       top.Networks,
-		DiskUnit:       2,
-		DiskBytes:      sizing.DiskGiB * 1024 * 1024 * 1024,
+	spec, err := CloneSpecFor(env, top, target, host, sizing, p.Folder)
+	if err != nil {
+		return Host{}, err
 	}
 
 	cloned, _, err := vm.CloneFromTemplate(ctx, c.Finder(), spec)
