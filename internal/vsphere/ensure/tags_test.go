@@ -1,0 +1,198 @@
+package ensure
+
+import (
+	"context"
+	"errors"
+	"testing"
+)
+
+type fakeTagAPI struct {
+	categories map[string]string
+	tags       map[string]map[string]string // categoryID -> name -> id
+	attached   map[string][]string
+	created    []string
+
+	categoryErr error
+	createErr   error
+	attachErr   error
+}
+
+func newFakeTagAPI() *fakeTagAPI {
+	return &fakeTagAPI{
+		categories: map[string]string{},
+		tags:       map[string]map[string]string{},
+		attached:   map[string][]string{},
+	}
+}
+
+func (f *fakeTagAPI) Category(_ context.Context, name string) (string, error) {
+	if f.categoryErr != nil {
+		return "", f.categoryErr
+	}
+	return f.categories[name], nil
+}
+
+func (f *fakeTagAPI) CreateCategory(_ context.Context, spec CategorySpec) (string, error) {
+	if f.createErr != nil {
+		return "", f.createErr
+	}
+	id := "cat-" + spec.Name
+	f.categories[spec.Name] = id
+	f.created = append(f.created, "category:"+spec.Name)
+	return id, nil
+}
+
+func (f *fakeTagAPI) Tag(_ context.Context, categoryID, name string) (string, error) {
+	if m, ok := f.tags[categoryID]; ok {
+		return m[name], nil
+	}
+	return "", nil
+}
+
+func (f *fakeTagAPI) CreateTag(_ context.Context, categoryID, name, _ string) (string, error) {
+	if f.createErr != nil {
+		return "", f.createErr
+	}
+	if f.tags[categoryID] == nil {
+		f.tags[categoryID] = map[string]string{}
+	}
+	id := "tag-" + name
+	f.tags[categoryID][name] = id
+	f.created = append(f.created, "tag:"+name)
+	return id, nil
+}
+
+func (f *fakeTagAPI) AttachedTags(_ context.Context, objectID string) ([]string, error) {
+	return f.attached[objectID], nil
+}
+
+func (f *fakeTagAPI) Attach(_ context.Context, tagID, objectID string) error {
+	if f.attachErr != nil {
+		return f.attachErr
+	}
+	f.attached[objectID] = append(f.attached[objectID], tagID)
+	return nil
+}
+
+func TestEnsureTagCategoryCreatesAndIsIdempotent(t *testing.T) {
+	api := newFakeTagAPI()
+	ctx := context.Background()
+	spec := CategorySpec{Name: CategoryZone, Description: "Zone tags", AssociableTypes: []string{"Host", "Cluster"}}
+
+	id, created, err := EnsureTagCategory(ctx, api, spec)
+	if err != nil {
+		t.Fatalf("EnsureTagCategory: %v", err)
+	}
+	if !created || id == "" {
+		t.Fatalf("created=%v id=%q", created, id)
+	}
+
+	again, created, err := EnsureTagCategory(ctx, api, spec)
+	if err != nil {
+		t.Fatalf("second call: %v", err)
+	}
+	if created {
+		t.Fatal("EnsureTagCategory is not idempotent")
+	}
+	if again != id {
+		t.Fatalf("second call returned %q, want %q", again, id)
+	}
+}
+
+func TestEnsureTagCategoryDefaultsCardinalityAndValidates(t *testing.T) {
+	api := newFakeTagAPI()
+	ctx := context.Background()
+
+	if _, _, err := EnsureTagCategory(ctx, api, CategorySpec{Name: "x"}); err == nil {
+		t.Error("EnsureTagCategory accepted a category with no associable types")
+	}
+	if _, _, err := EnsureTagCategory(ctx, api, CategorySpec{AssociableTypes: []string{"Host"}}); err == nil {
+		t.Error("EnsureTagCategory accepted a category with no name")
+	}
+	if _, _, err := EnsureTagCategory(ctx, nil, CategorySpec{Name: "x", AssociableTypes: []string{"Host"}}); err == nil {
+		t.Error("EnsureTagCategory accepted a nil api")
+	}
+
+	if _, _, err := EnsureTagCategory(ctx, api, CategorySpec{Name: "region", AssociableTypes: []string{"Datacenter"}}); err != nil {
+		t.Fatalf("EnsureTagCategory: %v", err)
+	}
+}
+
+func TestEnsureTagCreatesUnderItsCategory(t *testing.T) {
+	api := newFakeTagAPI()
+	ctx := context.Background()
+
+	id, created, err := EnsureTag(ctx, api, CategoryZone, "zone-1", "zone tag")
+	if err != nil {
+		t.Fatalf("EnsureTag: %v", err)
+	}
+	if !created || id != "tag-zone-1" {
+		t.Fatalf("created=%v id=%q", created, id)
+	}
+	if _, ok := api.categories[CategoryZone]; !ok {
+		t.Fatal("the category was not created first")
+	}
+
+	again, created, err := EnsureTag(ctx, api, CategoryZone, "zone-1", "zone tag")
+	if err != nil {
+		t.Fatalf("second call: %v", err)
+	}
+	if created || again != id {
+		t.Fatalf("second call created=%v id=%q", created, again)
+	}
+}
+
+func TestEnsureTagValidatesInput(t *testing.T) {
+	api := newFakeTagAPI()
+	if _, _, err := EnsureTag(context.Background(), api, CategoryZone, "", ""); err == nil {
+		t.Error("EnsureTag accepted an empty tag name")
+	}
+}
+
+// vAPI rejects a second attachment, so an already-attached tag must be success.
+func TestAttachTagIsIdempotent(t *testing.T) {
+	api := newFakeTagAPI()
+	ctx := context.Background()
+
+	if err := AttachTag(ctx, api, "tag-zone-1", "host-1"); err != nil {
+		t.Fatalf("AttachTag: %v", err)
+	}
+	if err := AttachTag(ctx, api, "tag-zone-1", "host-1"); err != nil {
+		t.Fatalf("second AttachTag: %v", err)
+	}
+	if got := api.attached["host-1"]; len(got) != 1 {
+		t.Fatalf("attached tags = %v, want one", got)
+	}
+}
+
+func TestAttachTagValidatesInput(t *testing.T) {
+	api := newFakeTagAPI()
+	ctx := context.Background()
+
+	if err := AttachTag(ctx, api, "", "host-1"); err == nil {
+		t.Error("AttachTag accepted an empty tag id")
+	}
+	if err := AttachTag(ctx, api, "tag", ""); err == nil {
+		t.Error("AttachTag accepted an empty object id")
+	}
+	if err := AttachTag(ctx, nil, "tag", "host"); err == nil {
+		t.Error("AttachTag accepted a nil api")
+	}
+}
+
+func TestAttachTagReportsAFailure(t *testing.T) {
+	api := newFakeTagAPI()
+	api.attachErr = errors.New("tag not compatible with object type")
+	if err := AttachTag(context.Background(), api, "tag-zone-1", "host-1"); err == nil {
+		t.Fatal("AttachTag swallowed an attach failure")
+	}
+}
+
+// The zone tag is the failure domain's own name and the region tag is its
+// datacenter (tagging.yml:40-90).
+func TestFailureDomainTags(t *testing.T) {
+	zone, region := FailureDomainTags("zone-1", "cidatacenter-nested-0")
+	if zone != "zone-1" || region != "cidatacenter-nested-0" {
+		t.Fatalf("FailureDomainTags = %q/%q", zone, region)
+	}
+}
