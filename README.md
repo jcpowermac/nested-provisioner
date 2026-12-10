@@ -130,5 +130,9 @@ operations the simulator covers and which need a leased environment.
 
 ## Licence
 
-Not yet chosen. Upstreaming to `openshift-eng` would require Apache-2.0; the reused patterns from
-`cluster-api-provider-vsphere` and `vm-operator` are Apache-2.0.
+Apache License 2.0 — see [`LICENSE`](LICENSE). Every Go file carries the header from
+`hack/boilerplate.go.txt`, which is what `make manifests generate` stamps into generated code, so the
+licence cannot drift per-file. Contributions are accepted under the same licence.
+
+Patterns were taken from `cluster-api-provider-vsphere` and `vm-operator`, both
+Apache-2.0, so there is no licence incompatibility to reconcile.

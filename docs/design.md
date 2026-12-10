@@ -651,6 +651,11 @@ is exactly why the lease pattern works.
 4.18 (Kubernetes 1.31) — so `apiextensions.k8s.io/v1` CRDs and a stock `apps/v1` Deployment, nothing
 exotic.
 
+**Licence: Apache-2.0.** Chosen because it is what upstreaming to `openshift-eng` requires and what
+both reference projects use, so their patterns can be reused without reconciliation. The header lives
+in `hack/boilerplate.go.txt`, which controller-gen stamps into generated files, so it is one place, not
+fifty-six.
+
 **Dependency policy, and one thing deliberately left out.** The manager does **not** wire
 controller-runtime's metrics authn/authz filter (`pkg/metrics/filters`). That filter is what pulls
 `k8s.io/apiserver` — and with it `google.golang.org/grpc` and the OpenTelemetry SDK — into the binary,

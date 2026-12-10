@@ -20,6 +20,12 @@ verbs, a `cmd/nested-provisioner` main, or anything that runs provisioning in a 
 | `../nested-ova-ansible/` | the implementation being replaced. Messy, but the behavioural reference for every task in `docs/design.md` Appendix A |
 | `../release/ci-operator/step-registry/ipi/conf/vsphere/{nested,check/vcm}/` | how CI requests this and how it requests a `Lease` |
 
+## Licence
+
+Apache-2.0 (`LICENSE`). Every Go file starts with the header in `hack/boilerplate.go.txt`; that file is
+also what `make manifests generate` stamps into generated code, so change the header there once rather
+than editing files by hand. New files get the same header.
+
 ## Conventions
 
 - **API group** `nested.openshift.io`, version `v1alpha1`, kind `NestedEnvironment`, short name `nestedenv`.
