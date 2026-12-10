@@ -43,6 +43,37 @@ The tests need no cluster and no vCenter:
 host groups **are** simulated; VMFS datastore creation and vAPI tags are **not**, and guest Tools/IP
 are simulated rather than real. Anything touching those needs the leased run below.
 
+## First deploy (no registry needed)
+
+`make deploy-local` builds the image **on the cluster** from the working tree (a binary build, so no
+registry or push credentials) and points the Deployment at the resulting ImageStream:
+
+```sh
+export KUBECONFIG=/path/to/kubeconfig
+make deploy-local                                  # namespace vsphere-infra-helpers, secret nested-vcenter
+make deploy-local NAMESPACE=my-ns SECRET=my-secret # or name them
+```
+
+It applies the CRD, creates the namespace, runs the build, applies `deploy.yaml`, overrides the image,
+waits for the rollout, then prints whether the two things the controller needs actually exist:
+
+- **a Lease** — `lease.vspherecapacitymanager.splat.io` in the namespace. Without the CRD installed on
+  the cluster, reading the Lease is a hard error, not a transient one; without a Lease object the
+  environment sits in `ErrLeasePending` and requeues.
+- **the credential Secret** — keys `username` and `password` for the *hosting* vCenter. Written by hand,
+  per §13.3.
+
+Then:
+
+```sh
+oc logs -n vsphere-infra-helpers deploy/nested-provisioner -f     # one line per object it converges
+oc get nestedenv -n vsphere-infra-helpers                          # READY / REASON
+```
+
+A first real environment takes 20-40 minutes. Expect the first failures to be in the two adapters that
+have never run against a real vCenter (VMFS formatting and vAPI tags: `internal/vsphere/ensure/vmfs_host.go`,
+`tags_vapi.go`); `docs/design.md` Appendix A lists which behaviour rows are `partial` and why.
+
 ## Run against a leased vCenter
 
 You need a lease and its kubeconfig. Both come from the same vault mount the CI
