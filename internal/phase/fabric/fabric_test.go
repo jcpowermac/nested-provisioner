@@ -149,7 +149,7 @@ func TestReconcileRunsTheStepsInDependencyOrder(t *testing.T) {
 	if _, err := p.Reconcile(context.Background(), e, top); err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
-	want := []string{"datacenters", "clusters", "hosts", "host config", "datastores", "dvswitch", "portgroups", "tags", "host groups"}
+	want := []string{"datacenters", "clusters", "hosts", "host config", "datastores", "dvswitch", "dvs host", "portgroups", "tags", "host groups"}
 	if !reflect.DeepEqual(f.calls, want) {
 		t.Fatalf("call order = %v, want %v", f.calls, want)
 	}
@@ -192,9 +192,7 @@ func TestReconcileIsDoneWhenEveryStepSucceeds(t *testing.T) {
 	if res.RequeueAfter != 0 {
 		t.Errorf("RequeueAfter = %v, want 0 for a synchronous phase", res.RequeueAfter)
 	}
-	// One object per step that reported any; the disabled "dvs host" step is not
-	// in the pipeline, so this tracks len(steps()), not a fixed count.
-	if len(res.Objects) != 9 {
+	if len(res.Objects) != 10 {
 		t.Errorf("Result.Objects = %d, want one per step", len(res.Objects))
 	}
 }
@@ -214,7 +212,7 @@ func TestDeleteRunsTheStepsInReverseOrder(t *testing.T) {
 	if err := New(f).Delete(context.Background(), e, &controller.DeleteScope{Environment: e.Name, Topology: top}); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-	want := []string{"host groups", "tags", "portgroups", "dvswitch", "datastores", "host config", "hosts", "clusters", "datacenters"}
+	want := []string{"host groups", "tags", "portgroups", "dvs host", "dvswitch", "datastores", "host config", "hosts", "clusters", "datacenters"}
 	if !reflect.DeepEqual(f.deletes, want) {
 		t.Fatalf("delete order = %v, want %v", f.deletes, want)
 	}

@@ -750,7 +750,7 @@ status:                              # +kubebuilder:subresource:status
     lastTransitionTime: "2026-01-01T00:00:00Z"
   topology: {datacenters: 2, clusters: 2, hosts: 2}   # observed totals; derived, never sent in spec
   objects:                           # +listType=map +listMapKey=kind +listMapKey=name
-  - kind: VirtualMachine             # Enum VirtualMachine|HostSystem|Datacenter|Cluster|Datastore|Dvs|PortGroup|ResourcePool|HostGroup|Tag
+  - kind: VirtualMachine             # Enum VirtualMachine|HostSystem|Datacenter|Cluster|Datastore|Dvs|PortGroup|ResourcePool|HostGroup|Tag|DvsHostMember
     name: <CLUSTER_NAME>-1
     managedObjectID: vm-123          # allocated, from vSphere
     address: 10.0.0.5                # allocated; the per-host datastore is Datastore-<address>

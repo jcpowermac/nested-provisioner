@@ -432,3 +432,25 @@ func TestEnsureDvsDoesNotPinAProductVersion(t *testing.T) {
 	// case is asserted live rather than here; the regression this guards is the
 	// hard-coded default.
 }
+
+// A switch older than the vCenter's own version refuses its hosts, so converging
+// the switch includes upgrading it. Versions are compared component by component
+// because they are dotted numerics of unequal length.
+func TestDvsNeedsUpgrade(t *testing.T) {
+	for _, tc := range []struct {
+		current, target string
+		want            bool
+	}{
+		{"6.6.0", "8.0.3", true},
+		{"7.0.3", "8.0.3", true},
+		{"8.0.3", "8.0.3", false},
+		{"8.0.3", "8.0.0", false},
+		{"7.0", "7.0.3", true},
+		{"", "8.0.3", false},
+		{"8.0.3", "", false},
+	} {
+		if got := dvsNeedsUpgrade(tc.current, tc.target); got != tc.want {
+			t.Errorf("dvsNeedsUpgrade(%q, %q) = %v, want %v", tc.current, tc.target, got, tc.want)
+		}
+	}
+}

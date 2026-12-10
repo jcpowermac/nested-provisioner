@@ -488,6 +488,7 @@ spec:
                       - ResourcePool
                       - HostGroup
                       - Tag
+                      - DvsHostMember
                       type: string
                     managedObjectID:
                       description: managedObjectID is the vSphere MoID once the object

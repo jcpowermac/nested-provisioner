@@ -97,12 +97,7 @@ func (p *Phase) steps() []step {
 		{"host config", p.fabric.EnsureHostConfig},
 		{"datastores", p.fabric.EnsureDatastores},
 		{"dvswitch", p.fabric.EnsureDvs},
-		// {"dvs host", p.fabric.EnsureDvsHosts},
-		// Disabled: vCenter rejects the host join with "spec.vmwareSetting" for every
-		// request shape tried (plain/VMwareDVS spec, with and without pnic backing or
-		// MaxProxySwitchPorts), and the switch version was not the cause either. The
-		// implementation and its tests exist; re-enable when the cause is known.
-		// docs/handoff.md carries the evidence.
+		{"dvs host", p.fabric.EnsureDvsHosts},
 		{"portgroups", p.fabric.EnsurePortGroups},
 		{"tags", p.fabric.EnsureTags},
 		{"host groups", p.fabric.EnsureHostGroups},

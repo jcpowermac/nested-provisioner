@@ -296,7 +296,7 @@ type ObservedTopology struct {
 type ObservedObject struct {
 	// kind is the vSphere object type.
 	// +required
-	// +kubebuilder:validation:Enum:=VirtualMachine;HostSystem;Datacenter;Cluster;Datastore;Dvs;PortGroup;ResourcePool;HostGroup;Tag
+	// +kubebuilder:validation:Enum:=VirtualMachine;HostSystem;Datacenter;Cluster;Datastore;Dvs;PortGroup;ResourcePool;HostGroup;Tag;DvsHostMember
 	Kind string `json:"kind"`
 
 	// name is the object's name, derived from the environment name.

@@ -19,6 +19,7 @@ package ensure
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/vmware/govmomi/find"
@@ -94,10 +95,20 @@ func EnsureDvs(ctx context.Context, rt soap.RoundTripper, f *find.Finder, spec D
 	// A portgroup or switch with the name is found through the network finder:
 	// govmomi v0.56 exposes no DistributedVirtualSwitch finder method.
 	if existing, err := f.Network(ctx, spec.Name); err == nil {
-		if _, ok := existing.(*object.DistributedVirtualSwitch); !ok {
+		dvs, ok := existing.(*object.DistributedVirtualSwitch)
+		if !ok {
 			return false, fmt.Errorf("ensure: object %q exists and is not a dvswitch", spec.Name)
 		}
-		return false, nil
+		// A switch whose product version is older than the one the vCenter offers
+		// refuses to take its own hosts: a 6.6 switch advertises an embeddedEsx 6.6
+		// compatibility envelope and an ESXi 8 host is rejected with
+		// "A specified parameter was not correct: spec.vmwareSetting". Upgrading it
+		// is part of converging the switch, not a manual step.
+		upgraded, err := upgradeDvsIfStale(ctx, rt, dvs, spec.Version)
+		if err != nil {
+			return false, err
+		}
+		return upgraded, nil
 	} else if !IsNotFound(err) {
 		return false, fmt.Errorf("ensure: look up dvswitch %q: %w", spec.Name, err)
 	}
@@ -276,6 +287,67 @@ func samePnicSet(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+// upgradeDvsIfStale brings an existing switch up to the version this vCenter
+// offers. It reports whether it changed anything.
+func upgradeDvsIfStale(ctx context.Context, rt soap.RoundTripper, dvs *object.DistributedVirtualSwitch, wanted string) (bool, error) {
+	target := wanted
+	if strings.TrimSpace(target) == "" {
+		target = defaultDvsVersion(ctx, rt)
+	}
+	if target == "" {
+		return false, nil
+	}
+	var props mo.DistributedVirtualSwitch
+	if err := dvs.Properties(ctx, dvs.Reference(), []string{"config"}, &props); err != nil {
+		return false, fmt.Errorf("ensure: config of dvswitch %q: %w", dvs.Name(), err)
+	}
+	current := props.Config.GetDVSConfigInfo().ProductInfo.Version
+	if !dvsNeedsUpgrade(current, target) {
+		return false, nil
+	}
+	client, ok := rt.(*vim25.Client)
+	if !ok {
+		return false, fmt.Errorf("ensure: cannot upgrade dvswitch %q: no vSphere client", dvs.Name())
+	}
+	res, err := methods.PerformDvsProductSpecOperation_Task(ctx, client, &vimtypes.PerformDvsProductSpecOperation_Task{
+		This:        dvs.Reference(),
+		Operation:   string(vimtypes.DistributedVirtualSwitchProductSpecOperationTypeUpgrade),
+		ProductSpec: &vimtypes.DistributedVirtualSwitchProductSpec{Version: target},
+	})
+	if err != nil {
+		return false, fmt.Errorf("ensure: upgrade dvswitch %q to %s: %w", dvs.Name(), target, err)
+	}
+	if err := object.NewTask(client, res.Returnval).Wait(ctx); err != nil {
+		return false, fmt.Errorf("ensure: wait for dvswitch %q upgrade to %s: %w", dvs.Name(), target, err)
+	}
+	return true, nil
+}
+
+// dvsNeedsUpgrade reports whether the switch is older than the version offered.
+// Versions are dotted numerics of unequal length ("7.0" vs "7.0.3"), so they are
+// compared component by component.
+func dvsNeedsUpgrade(current, target string) bool {
+	if strings.TrimSpace(current) == "" || strings.TrimSpace(target) == "" {
+		return false
+	}
+	if current == target {
+		return false
+	}
+	a := strings.Split(current, ".")
+	b := strings.Split(target, ".")
+	for i := 0; i < len(a) && i < len(b); i++ {
+		x, errA := strconv.Atoi(a[i])
+		y, errB := strconv.Atoi(b[i])
+		if errA != nil || errB != nil {
+			return false
+		}
+		if x != y {
+			return x < y
+		}
+	}
+	return len(a) < len(b)
 }
 
 // defaultDvsVersion asks the vCenter for the switch version it offers by default,
