@@ -27,7 +27,7 @@ import (
 
 	"github.com/vmware/govmomi/find"
 	"github.com/vmware/govmomi/object"
-	"github.com/vmware/govmomi/ovf"
+	"github.com/vmware/govmomi/ovf/importer"
 	"github.com/vmware/govmomi/vim25"
 	vimtypes "github.com/vmware/govmomi/vim25/types"
 )
@@ -61,9 +61,13 @@ type OVFSpec struct {
 	HTTPClient *http.Client
 }
 
-// DeployFromOvf converges an appliance by name from an OVF, with vApp property
-// values applied at deploy time. Property values cannot be set after the fact on
-// most appliances, so this is the only place they can go.
+// DeployFromOvf converges an appliance by name from an OVF or an OVA.
+//
+// It uses govmomi's importer rather than hand-rolling the pipeline: an appliance
+// is normally shipped as an .ova, which is a tar archive with the descriptor
+// inside, and the importer is what knows how to read it, map the properties and
+// upload the disks. Reading the URL as an XML document (the first version of this
+// function) fails with "not well-formed (invalid token)" on every real OVA.
 //
 // Returns created=true only when this call deployed it.
 func DeployFromOvf(ctx context.Context, c *vim25.Client, f *find.Finder, spec OVFSpec) (*object.VirtualMachine, bool, error) {
@@ -87,10 +91,11 @@ func DeployFromOvf(ctx context.Context, c *vim25.Client, f *find.Finder, spec OV
 		return nil, false, fmt.Errorf("ovf: look up %q: %w", spec.Name, err)
 	}
 
-	descriptor, err := fetchDescriptor(ctx, spec)
+	dc, err := f.Datacenter(ctx, spec.Datacenter)
 	if err != nil {
-		return nil, false, err
+		return nil, false, fmt.Errorf("ovf: datacenter %q: %w", spec.Datacenter, err)
 	}
+	f.SetDatacenter(dc)
 
 	folder, err := f.Folder(ctx, spec.Folder)
 	if err != nil {
@@ -105,79 +110,97 @@ func DeployFromOvf(ctx context.Context, c *vim25.Client, f *find.Finder, spec OV
 		return nil, false, err
 	}
 
-	params := vimtypes.OvfCreateImportSpecParams{
+	imp := &importer.Importer{
+		Client:       c,
+		Finder:       f,
+		Datacenter:   dc,
+		Datastore:    datastore,
+		ResourcePool: pool,
+		Folder:       folder,
+		// Archive type follows the URL: appliances ship as .ova (a tar with the
+		// descriptor inside), while a bare .ovf is a single XML file. Using the
+		// wrong one fails with "invalid tar header" or "not well-formed".
+		Archive: archiveFor(spec.OVFURL, c),
+	}
+
+	name := spec.Name
+	opts := importer.Options{
+		Name:             &name,
 		DiskProvisioning: "thin",
-		EntityName:       spec.Name,
-		DeploymentOption: spec.DeploymentOption,
-	}
-	params.PropertyMapping = propertyMappings(spec.Properties)
-	netMappings, err := networkMappings(ctx, f, spec.Networks)
-	if err != nil {
-		return nil, false, err
-	}
-	params.NetworkMapping = netMappings
-
-	manager := ovf.NewManager(c)
-	result, err := manager.CreateImportSpec(ctx, descriptor, pool, datastore, &params)
-	if err != nil {
-		return nil, false, fmt.Errorf("ovf: create import spec for %q: %w", spec.Name, err)
-	}
-	if result.Error != nil {
-		return nil, false, fmt.Errorf("ovf: import spec for %q: %s", spec.Name, describeOVFErrors(result.Error))
-	}
-	if result.ImportSpec == nil {
-		return nil, false, fmt.Errorf("ovf: no import spec produced for %q", spec.Name)
+		Deployment:       spec.DeploymentOption,
+		Annotation:       OwnerAnnotation + "=" + spec.Owner,
+		PowerOn:          false,
+		PropertyMapping:  ovfPropertyMapping(spec.Properties),
+		NetworkMapping:   ovfNetworkMapping(spec.Networks),
+		InjectOvfEnv:     false,
+		MarkAsTemplate:   false,
 	}
 
-	// The annotation goes in the import spec, not afterwards: if anything below
-	// fails, the VM still exists, and an unannotated VM is one the owner check
-	// would refuse to adopt (or delete) forever.
-	if spec.Owner != "" {
-		if vmImport, ok := result.ImportSpec.(*vimtypes.VirtualMachineImportSpec); ok {
-			vmImport.ConfigSpec.Annotation = OwnerAnnotation + "=" + spec.Owner
-		}
-	}
-
-	lease, err := pool.ImportVApp(ctx, result.ImportSpec, folder, nil)
+	ref, err := imp.Import(ctx, spec.OVFURL, opts)
 	if err != nil {
 		return nil, false, fmt.Errorf("ovf: import %q: %w", spec.Name, err)
-	}
-	// Wait uploads the appliance's virtual disks. The file items come from the
-	// import spec result; passing none (as this used to) would complete the lease
-	// with no disks on a real vCenter, producing a VM that cannot boot.
-	info, err := lease.Wait(ctx, result.FileItem)
-	if err != nil {
-		_ = lease.Abort(ctx, nil)
-		return nil, false, fmt.Errorf("ovf: upload for %q: %w", spec.Name, err)
-	}
-	_ = info // LeaseInfo carries the uploaded item state; errors surface from Wait.
-	if err := lease.Complete(ctx); err != nil {
-		_ = lease.Abort(ctx, nil)
-		return nil, false, fmt.Errorf("ovf: complete import of %q: %w", spec.Name, err)
 	}
 
 	deployed, err := f.VirtualMachine(ctx, spec.Name)
 	if err != nil {
-		return nil, false, fmt.Errorf("ovf: find %q after import: %w", spec.Name, err)
+		return nil, false, fmt.Errorf("ovf: find %q after import (ref %s): %w", spec.Name, ref.Value, err)
 	}
 
-	// Belt and braces: if the import spec did not carry the annotation through,
-	// repair it here rather than leaving an unowned VM behind.
+	// The import carries the annotation through, but teardown depends on it, so
+	// repair it if the appliance came out unowned rather than leaving a VM nobody
+	// can delete.
 	if spec.Owner != "" {
-		if owner, ownerErr := ownerOf(ctx, deployed); ownerErr == nil && owner == spec.Owner {
-			return deployed, true, nil
-		}
-		task, err := deployed.Reconfigure(ctx, vimtypes.VirtualMachineConfigSpec{
-			Annotation: OwnerAnnotation + "=" + spec.Owner,
-		})
-		if err != nil {
-			return nil, false, fmt.Errorf("ovf: set owner annotation on %q: %w", spec.Name, err)
-		}
-		if err := task.Wait(ctx); err != nil {
-			return nil, false, fmt.Errorf("ovf: wait for owner annotation on %q: %w", spec.Name, err)
+		if owner, ownerErr := ownerOf(ctx, deployed); ownerErr == nil && owner != spec.Owner {
+			task, err := deployed.Reconfigure(ctx, vimtypes.VirtualMachineConfigSpec{
+				Annotation: OwnerAnnotation + "=" + spec.Owner,
+			})
+			if err != nil {
+				return nil, false, fmt.Errorf("ovf: set owner annotation on %q: %w", spec.Name, err)
+			}
+			if err := task.Wait(ctx); err != nil {
+				return nil, false, fmt.Errorf("ovf: wait for owner annotation on %q: %w", spec.Name, err)
+			}
 		}
 	}
 	return deployed, true, nil
+}
+
+// archiveFor picks the reader for the URL's format.
+func archiveFor(ovfURL string, c *vim25.Client) importer.Archive {
+	opener := importer.Opener{Client: c}
+	if strings.HasSuffix(strings.ToLower(strings.Split(ovfURL, "?")[0]), ".ovf") {
+		return &importer.FileArchive{Path: ovfURL, Opener: opener}
+	}
+	return &importer.TapeArchive{Path: ovfURL, Opener: opener}
+}
+
+// ovfPropertyMapping turns vApp property values into the importer's form, in a
+// stable order.
+func ovfPropertyMapping(props map[string]string) []importer.Property {
+	if len(props) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(props))
+	for k := range props {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]importer.Property, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, importer.Property{Key: k, Value: props[k]})
+	}
+	return out
+}
+
+// ovfNetworkMapping maps each portgroup name onto itself: the appliance OVF names
+// its network "Network 1", so the mapping is by the inventory network the caller
+// wants, and the importer resolves it.
+func ovfNetworkMapping(networks []string) []importer.Network {
+	out := make([]importer.Network, 0, len(networks))
+	for _, n := range networks {
+		out = append(out, importer.Network{Name: "Network 1", Network: n})
+	}
+	return out
 }
 
 func fetchDescriptor(ctx context.Context, spec OVFSpec) (string, error) {
