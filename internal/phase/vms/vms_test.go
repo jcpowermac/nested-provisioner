@@ -31,8 +31,6 @@ import (
 	"github.com/jcpowermac/nested-provisioner/internal/platform"
 )
 
-func i32(v int32) *int32 { return &v }
-
 func env() (*v1alpha1.NestedEnvironment, *platform.Topology) {
 	e := &v1alpha1.NestedEnvironment{
 		ObjectMeta: metav1.ObjectMeta{Name: "ci-op-abc-1", Namespace: "vsphere-infra-helpers"},
@@ -43,7 +41,13 @@ func env() (*v1alpha1.NestedEnvironment, *platform.Topology) {
 				ESXi:    v1alpha1.OVFSource{OVFURL: "http://ova/esxi.ova"},
 				VCenter: v1alpha1.OVFSource{OVFURL: "http://ova/vcsa.ova"},
 			},
-			HostsPerFailureDomain: i32(2),
+			Sizing: v1alpha1.Sizing{CPUs: 8, MemoryMiB: 16384, DiskGiB: 1024},
+			Hosts: []v1alpha1.Host{
+				{Name: "ci-op-abc-1-1", FailureDomain: "zone-1"},
+				{Name: "ci-op-abc-1-2", FailureDomain: "zone-1"},
+				{Name: "ci-op-abc-1-3", FailureDomain: "zone-2"},
+				{Name: "ci-op-abc-1-4", FailureDomain: "zone-2"},
+			},
 			FailureDomains: []v1alpha1.FailureDomain{
 				{Name: "zone-1", Datacenter: "cidatacenter-nested-0", Cluster: "cicluster-nested-0", Networks: []string{"VM Network"}},
 				{Name: "zone-2", Datacenter: "cidatacenter-nested-0", Cluster: "cicluster-nested-3", Networks: []string{"VM Network"}},

@@ -40,9 +40,6 @@ import (
 // LeaseGVK is re-exported for tests and callers.
 var LeaseGVK = vsphere.LeaseGVK
 
-// defaultDiskGiB is the Ansible's DISKGB default for the nested data disk.
-const defaultDiskGiB = 1024
-
 // ErrLeasePending means the Lease exists but has not been fulfilled yet. It is
 // transient: the phase requeues instead of failing the job.
 var ErrLeasePending = vsphere.ErrLeasePending
@@ -69,7 +66,9 @@ func NewVSphereProvisioner(c client.Client, cache *vsphere.Cache) *VSphereProvis
 // datacenter and cluster are the ones this operator creates *inside* the nested
 // vCenter, which does not exist when the hosts are cloned. Using the spec's names
 // here would ask the hosting vCenter for a datacenter that is not there yet.
-func CloneSpecFor(env *v1alpha1.NestedEnvironment, top *platform.Topology, target vsphere.Target, host string, sizing Sizing, folder string) (vm.CloneSpec, error) {
+// Hardware comes from spec.sizing and spec.hosts[].sizing: the lease says where
+// the host goes, never how big it is.
+func CloneSpecFor(env *v1alpha1.NestedEnvironment, top *platform.Topology, target vsphere.Target, host string, folder string) (vm.CloneSpec, error) {
 	if target.Datacenter == "" {
 		return vm.CloneSpec{}, fmt.Errorf("vms: lease names no datacenter to place host %q in", host)
 	}
@@ -80,6 +79,7 @@ func CloneSpecFor(env *v1alpha1.NestedEnvironment, top *platform.Topology, targe
 	if len(networks) == 0 {
 		networks = top.Networks
 	}
+	sizing := top.SizingFor(host)
 	return vm.CloneSpec{
 		Name:           host,
 		TemplatePath:   TemplateName(env.Spec.Media.ESXi.OVFURL, target.Cluster),
@@ -90,11 +90,11 @@ func CloneSpecFor(env *v1alpha1.NestedEnvironment, top *platform.Topology, targe
 		Folder:         folder,
 		CPUs:           sizing.CPUs,
 		CoresPerSocket: sizing.CPUs,
-		MemoryMiB:      sizing.MemoryMiB,
+		MemoryMiB:      int64(sizing.MemoryMiB),
 		NestedHV:       true,
 		Networks:       networks,
 		DiskUnit:       2,
-		DiskBytes:      sizing.DiskGiB * 1024 * 1024 * 1024,
+		DiskBytes:      int64(sizing.DiskGiB) * 1024 * 1024 * 1024,
 	}, nil
 }
 
@@ -127,16 +127,12 @@ func (p *VSphereProvisioner) EnsureHost(ctx context.Context, env *v1alpha1.Neste
 		return Host{}, err
 	}
 
-	sizing, err := p.hostSizing(ctx, env, len(top.Hosts))
-	if err != nil {
-		return Host{}, err
-	}
 	target, err := p.target(ctx, env)
 	if err != nil {
 		return Host{}, err
 	}
 
-	spec, err := CloneSpecFor(env, top, target, host, sizing, p.Folder)
+	spec, err := CloneSpecFor(env, top, target, host, p.Folder)
 	if err != nil {
 		return Host{}, err
 	}
@@ -175,6 +171,8 @@ func (p *VSphereProvisioner) EnsureHost(ctx context.Context, env *v1alpha1.Neste
 	address, err := vm.GuestAddress(ctx, cloned)
 	if err == nil {
 		result.Address = address
+	} else {
+		result.AddressNote = err.Error()
 	}
 	return result, nil
 }
@@ -218,7 +216,18 @@ func (p *VSphereProvisioner) DeleteHost(ctx context.Context, env *v1alpha1.Neste
 	if err != nil {
 		return err
 	}
-	existing, err := c.Finder().VirtualMachine(ctx, name)
+	// Pinned to the leased datacenter: the shared finder's datacenter is whatever
+	// the last caller set, and a name lookup without one fails with "please
+	// specify a datacenter" (which reads like a missing VM).
+	target, err := p.target(ctx, env)
+	if err != nil {
+		return err
+	}
+	finder, err := c.FinderAt(ctx, target.Datacenter)
+	if err != nil {
+		return err
+	}
+	existing, err := finder.VirtualMachine(ctx, name)
 	if err != nil {
 		if vmIsNotFound(err) {
 			return nil // gone is the goal
@@ -231,52 +240,13 @@ func (p *VSphereProvisioner) DeleteHost(ctx context.Context, env *v1alpha1.Neste
 	if err != nil {
 		return err
 	}
-	if owner != "" && owner != env.Name {
-		return fmt.Errorf("vms: refusing to delete %q: owned by %q, not %q", name, owner, env.Name)
+	if err := vm.RequireOwner(name, owner, env.Name); err != nil {
+		return fmt.Errorf("vms: %w", err)
 	}
-	task, err := existing.Destroy(ctx)
-	if err != nil {
-		return fmt.Errorf("vms: destroy %q: %w", name, err)
+	if err := vm.Destroy(ctx, existing); err != nil {
+		return fmt.Errorf("vms: %w", err)
 	}
-	return task.Wait(ctx)
-}
-
-// Sizing is the per-host hardware, derived from the lease the way the Ansible
-// divided it (main.yml:110-113).
-type Sizing struct {
-	CPUs      int32
-	MemoryMiB int64
-	DiskGiB   int64
-}
-
-func (p *VSphereProvisioner) hostSizing(ctx context.Context, env *v1alpha1.NestedEnvironment, hosts int) (Sizing, error) {
-	if hosts < 1 {
-		hosts = 1
-	}
-	vcpus, memoryGiB, err := p.leaseCapacity(ctx, env)
-	if err != nil {
-		return Sizing{}, err
-	}
-	sizing := Sizing{DiskGiB: defaultDiskGiB}
-	if vcpus > 0 {
-		sizing.CPUs = int32(vcpus / hosts)
-	}
-	if sizing.CPUs < 1 {
-		sizing.CPUs = 1
-	}
-	if memoryGiB > 0 {
-		sizing.MemoryMiB = int64(memoryGiB) * 1024 / int64(hosts)
-	}
-	return sizing, nil
-}
-
-// leaseCapacity reads spec.vcpus and spec.memory (GiB) from the Lease.
-func (p *VSphereProvisioner) leaseCapacity(ctx context.Context, env *v1alpha1.NestedEnvironment) (int, int, error) {
-	target, err := p.target(ctx, env)
-	if err != nil {
-		return 0, 0, err
-	}
-	return target.VCPUs, target.MemoryGiB, nil
+	return nil
 }
 
 // target resolves the lease and Secret once, for every call that needs them.
@@ -355,31 +325,6 @@ func isAuthError(err error) bool {
 	return strings.Contains(msg, "NotAuthenticated") ||
 		strings.Contains(msg, "InvalidLogin") ||
 		strings.Contains(msg, "incorrect user name or password")
-}
-
-func firstDatacenter(top *platform.Topology) string {
-	if top == nil || len(top.Datacenters) == 0 {
-		return ""
-	}
-	return top.Datacenters[0]
-}
-
-// clusterForHost finds the cluster of the failure domain that owns this host.
-func clusterForHost(top *platform.Topology, host string) string {
-	if top == nil {
-		return ""
-	}
-	for i, fd := range top.FailureDomains {
-		for _, h := range top.HostsByFailureDomain()[fd] {
-			if h == host && i < len(top.Clusters) {
-				return top.Clusters[i]
-			}
-		}
-	}
-	if len(top.Clusters) > 0 {
-		return top.Clusters[0]
-	}
-	return ""
 }
 
 // TemplateName is the inventory name of the template to clone, matching what the

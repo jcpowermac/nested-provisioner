@@ -116,42 +116,12 @@ func TestDatastoreComesFromTheLease(t *testing.T) {
 	}
 }
 
-// The Ansible divides the lease's capacity across the hosts (main.yml:110-113).
-func TestHostSizingDividesTheLease(t *testing.T) {
-	p, e, top := providerWith(t, leaseObject(28, 112, "https://vc/sdk"), secretObject("u", "p"))
-
-	sizing, err := p.hostSizing(context.Background(), e, len(top.Hosts))
-	if err != nil {
-		t.Fatalf("hostSizing: %v", err)
-	}
-	// 4 hosts from the fixture: 28/4 = 7 vCPUs, 112 GiB / 4 = 28 GiB.
-	if sizing.CPUs != 7 {
-		t.Errorf("CPUs = %d, want 7", sizing.CPUs)
-	}
-	if sizing.MemoryMiB != 28*1024 {
-		t.Errorf("MemoryMiB = %d, want %d", sizing.MemoryMiB, 28*1024)
-	}
-	if sizing.DiskGiB != defaultDiskGiB {
-		t.Errorf("DiskGiB = %d, want the Ansible's default %d", sizing.DiskGiB, defaultDiskGiB)
-	}
-}
-
-func TestHostSizingNeverGoesBelowOneCPU(t *testing.T) {
-	p, e, top := providerWith(t, leaseObject(2, 0, "https://vc/sdk"), secretObject("u", "p"))
-	sizing, err := p.hostSizing(context.Background(), e, len(top.Hosts))
-	if err != nil {
-		t.Fatalf("hostSizing: %v", err)
-	}
-	if sizing.CPUs != 1 {
-		t.Errorf("CPUs = %d, want 1", sizing.CPUs)
-	}
-}
-
-func TestHostSizingReportsAMissingLease(t *testing.T) {
-	p, e, top := providerWith(t)
-	_, err := p.hostSizing(context.Background(), e, len(top.Hosts))
-	if err == nil {
-		t.Fatal("hostSizing succeeded without a lease")
+// The Lease no longer sizes anything, but it is still required: it decides
+// placement, so a missing one is an error rather than a default.
+func TestTargetReportsAMissingLease(t *testing.T) {
+	p, e, _ := providerWith(t)
+	if _, err := p.target(context.Background(), e); err == nil {
+		t.Fatal("target succeeded without a lease")
 	}
 }
 
@@ -193,15 +163,6 @@ func TestCredentialsRequiresBothKeys(t *testing.T) {
 	}
 }
 
-func TestClusterForHostMapsFailureDomain(t *testing.T) {
-	e, top := env()
-	_ = e
-	hosts := top.HostsByFailureDomain()
-	if got, want := clusterForHost(top, hosts["zone-2"][0]), top.Clusters[1]; got != want {
-		t.Errorf("clusterForHost = %q, want %q", got, want)
-	}
-}
-
 func TestEnsureHostNeedsAConnection(t *testing.T) {
 	p, e, top := providerWith(t, leaseObject(28, 112, "https://vc/sdk"), secretObject("u", "p"))
 	// No cache configured: the phase must fail with a clear message rather than
@@ -237,7 +198,7 @@ func TestCloneSpecForUsesHostingPlacementFromTheLease(t *testing.T) {
 		Datastore:  "wldn-130-cl01-vsan01",
 		Networks:   []string{"ci-vlan-981"},
 	}
-	spec, err := CloneSpecFor(e, top, target, top.Hosts[0], Sizing{CPUs: 4, MemoryMiB: 8192, DiskGiB: 1024}, "vm/nested")
+	spec, err := CloneSpecFor(e, top, target, top.Hosts[0], "vm/nested")
 	if err != nil {
 		t.Fatalf("CloneSpecFor: %v", err)
 	}
@@ -265,12 +226,47 @@ func TestCloneSpecForUsesHostingPlacementFromTheLease(t *testing.T) {
 	}
 }
 
+// Each host is cloned at its own sizing from the CR: an override on one host
+// must not be averaged with, or leak into, its siblings in the same failure
+// domain. The Lease decides placement only.
+func TestCloneSpecForUsesEachHostsSizing(t *testing.T) {
+	e, _ := env()
+	e.Spec.Hosts[1].Sizing = &v1alpha1.Sizing{CPUs: 16, MemoryMiB: 65536, DiskGiB: 2048}
+	top, err := platform.Derive(e)
+	if err != nil {
+		t.Fatalf("Derive: %v", err)
+	}
+
+	target := vsphere.Target{Datacenter: "wldn-130-DC", Cluster: "wldn-130-cl01"}
+	want := []struct {
+		cpus      int32
+		memoryMiB int64
+		diskBytes int64
+	}{
+		{8, 16384, 1024 << 30},  // spec.sizing
+		{16, 65536, 2048 << 30}, // spec.hosts[1].sizing
+	}
+	for i, w := range want {
+		spec, err := CloneSpecFor(e, top, target, top.Hosts[i], "vm/nested")
+		if err != nil {
+			t.Fatalf("CloneSpecFor(%s): %v", top.Hosts[i], err)
+		}
+		if spec.CPUs != w.cpus || spec.MemoryMiB != w.memoryMiB || spec.DiskBytes != w.diskBytes {
+			t.Errorf("%s cloned at %d vCPU/%d MiB/%d bytes, want %d/%d/%d",
+				top.Hosts[i], spec.CPUs, spec.MemoryMiB, spec.DiskBytes, w.cpus, w.memoryMiB, w.diskBytes)
+		}
+		if spec.CoresPerSocket != w.cpus {
+			t.Errorf("%s CoresPerSocket = %d, want %d", top.Hosts[i], spec.CoresPerSocket, w.cpus)
+		}
+	}
+}
+
 func TestCloneSpecForRequiresALeasePlacement(t *testing.T) {
 	e, top := env()
-	if _, err := CloneSpecFor(e, top, vsphere.Target{Cluster: "c"}, top.Hosts[0], Sizing{CPUs: 1}, "vm/nested"); err == nil {
+	if _, err := CloneSpecFor(e, top, vsphere.Target{Cluster: "c"}, top.Hosts[0], "vm/nested"); err == nil {
 		t.Error("CloneSpecFor accepted a lease with no datacenter")
 	}
-	if _, err := CloneSpecFor(e, top, vsphere.Target{Datacenter: "d"}, top.Hosts[0], Sizing{CPUs: 1}, "vm/nested"); err == nil {
+	if _, err := CloneSpecFor(e, top, vsphere.Target{Datacenter: "d"}, top.Hosts[0], "vm/nested"); err == nil {
 		t.Error("CloneSpecFor accepted a lease with no cluster")
 	}
 }

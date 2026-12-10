@@ -26,6 +26,8 @@ import (
 	"strconv"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/util/validation"
+
 	"github.com/jcpowermac/nested-provisioner/api/v1alpha1"
 )
 
@@ -42,7 +44,7 @@ const (
 // Topology is the derived shape of one nested environment.
 type Topology struct {
 	// Environment is the NestedEnvironment's name, which the step sets to
-	// CLUSTER_NAME so host names match the Ansible's <CLUSTER_NAME>-<i>.
+	// CLUSTER_NAME and which owns everything created here.
 	Environment string
 	// Datacenters are the distinct nested datacenter names, in the order they
 	// first appear in the spec. Several failure domains may share one.
@@ -51,22 +53,37 @@ type Topology struct {
 	// FailureDomains. Entries may repeat: the host-groups spec points both
 	// failure domains at the same cluster.
 	Clusters []string
-	// Hosts are the nested ESXi VM names, numbered cumulatively from 1 across
-	// all failure domains.
+	// Hosts are the nested ESXi VM names from spec.hosts, in spec order.
 	Hosts []string
 	// VCenterVM is the nested vCenter VM name.
 	VCenterVM string
 	// Networks are the distinct portgroups across all failure domains, in the
 	// order they first appear.
 	Networks []string
-	// HostsPerFailureDomain is the effective (defaulted) host count.
-	HostsPerFailureDomain int
 	// FailureDomains is the spec order, kept so callers never rely on map order.
 	FailureDomains []string
 
 	hostsByFD    map[string][]string
 	datacenterBy map[string]string
 	fdByHost     map[string]string
+	sizingBy     map[string]v1alpha1.Sizing
+}
+
+// SizingFor returns the effective sizing of a host: its own override when set,
+// otherwise the shared spec.sizing. An unknown host returns the zero Sizing.
+func (t *Topology) SizingFor(host string) v1alpha1.Sizing {
+	if t.sizingBy == nil {
+		return v1alpha1.Sizing{}
+	}
+	return t.sizingBy[host]
+}
+
+// effectiveSizing applies a host's override over the shared sizing.
+func effectiveSizing(shared v1alpha1.Sizing, override *v1alpha1.Sizing) v1alpha1.Sizing {
+	if override != nil {
+		return *override
+	}
+	return shared
 }
 
 // DatacenterFor returns the datacenter a failure domain lives in. Several
@@ -109,39 +126,32 @@ func (t *Topology) UniqueClusters() []string {
 	return out
 }
 
-// HostIndex returns the 1-based index of host in the cumulative host list.
-func (t *Topology) HostIndex(host string) int {
-	for i, h := range t.Hosts {
-		if h == host {
-			return i + 1
-		}
-	}
-	return 0
-}
-
 // Derive validates the spec and computes the object names.
 func Derive(env *v1alpha1.NestedEnvironment) (*Topology, error) {
 	if err := Validate(env); err != nil {
 		return nil, err
 	}
 
-	perFD := 1
-	if env.Spec.HostsPerFailureDomain != nil {
-		perFD = int(*env.Spec.HostsPerFailureDomain)
-	}
-
+	hostsOfFD := make(map[string][]string, len(env.Spec.FailureDomains))
 	top := &Topology{
-		Environment:           env.Name,
-		VCenterVM:             env.Name + VCenterVMSuffix,
-		HostsPerFailureDomain: perFD,
-		hostsByFD:             make(map[string][]string, len(env.Spec.FailureDomains)),
-		datacenterBy:          make(map[string]string, len(env.Spec.FailureDomains)),
-		fdByHost:              make(map[string]string),
+		Environment:  env.Name,
+		VCenterVM:    env.Name + VCenterVMSuffix,
+		hostsByFD:    make(map[string][]string, len(env.Spec.FailureDomains)),
+		datacenterBy: make(map[string]string, len(env.Spec.FailureDomains)),
+		fdByHost:     make(map[string]string),
+		sizingBy:     make(map[string]v1alpha1.Sizing, len(env.Spec.Hosts)),
+	}
+	// Hosts keeps the CR's order; the lookup maps are filled from each host's
+	// own failureDomain, so the two orders are independent.
+	for _, h := range env.Spec.Hosts {
+		top.Hosts = append(top.Hosts, h.Name)
+		hostsOfFD[h.FailureDomain] = append(hostsOfFD[h.FailureDomain], h.Name)
+		top.fdByHost[h.Name] = h.FailureDomain
+		top.sizingBy[h.Name] = effectiveSizing(env.Spec.Sizing, h.Sizing)
 	}
 
 	seenDC := make(map[string]bool)
 	seenNetwork := make(map[string]bool)
-	index := 0
 	for _, fd := range env.Spec.FailureDomains {
 		top.FailureDomains = append(top.FailureDomains, fd.Name)
 		top.datacenterBy[fd.Name] = fd.Datacenter
@@ -150,12 +160,8 @@ func Derive(env *v1alpha1.NestedEnvironment) (*Topology, error) {
 			top.Datacenters = append(top.Datacenters, fd.Datacenter)
 		}
 		top.Clusters = append(top.Clusters, fd.Cluster)
-		for j := 0; j < perFD; j++ {
-			index++
-			host := fmt.Sprintf("%s-%d", env.Name, index)
-			top.Hosts = append(top.Hosts, host)
+		for _, host := range hostsOfFD[fd.Name] {
 			top.hostsByFD[fd.Name] = append(top.hostsByFD[fd.Name], host)
-			top.fdByHost[host] = fd.Name
 		}
 		for _, n := range fd.Networks {
 			if !seenNetwork[n] {
@@ -197,9 +203,6 @@ func Validate(env *v1alpha1.NestedEnvironment) error {
 			spec.Media.ESXi.Version, spec.Media.VCenter.Version)
 	}
 
-	if spec.HostsPerFailureDomain != nil && *spec.HostsPerFailureDomain < 1 {
-		return fmt.Errorf("hostsPerFailureDomain must be at least 1, got %d", *spec.HostsPerFailureDomain)
-	}
 	if spec.TimeoutSeconds != nil && *spec.TimeoutSeconds < 60 {
 		return fmt.Errorf("timeoutSeconds must be at least 60, got %d", *spec.TimeoutSeconds)
 	}
@@ -209,9 +212,14 @@ func Validate(env *v1alpha1.NestedEnvironment) error {
 		return fmt.Errorf("datastoreSharing must be Shared or Dedicated, got %q", spec.DatastoreSharing)
 	}
 
+	if len(spec.Hosts) == 0 {
+		return fmt.Errorf("hosts: at least one host is required")
+	}
+
 	if len(spec.FailureDomains) == 0 {
 		return fmt.Errorf("failureDomains must list at least one failure domain")
 	}
+	hostCount := make(map[string]int, len(spec.FailureDomains))
 	seen := make(map[string]bool, len(spec.FailureDomains))
 	for i, fd := range spec.FailureDomains {
 		if strings.TrimSpace(fd.Name) == "" {
@@ -234,6 +242,50 @@ func Validate(env *v1alpha1.NestedEnvironment) error {
 			if strings.TrimSpace(n) == "" {
 				return fmt.Errorf("failureDomains[%d].networks[%d] is empty", i, j)
 			}
+		}
+	}
+
+	// Host names are VM names in the nested inventory, so they have to be
+	// names vSphere can look up: see Host.Name's schema for why a path
+	// separator is not allowed. The CRD checks this too; this is the check a
+	// Go-constructed spec gets.
+	seenHost := make(map[string]bool, len(spec.Hosts))
+	vcenterVM := env.Name + VCenterVMSuffix
+	for i, h := range spec.Hosts {
+		if errs := validation.IsDNS1123Label(h.Name); len(errs) > 0 {
+			return fmt.Errorf("hosts[%d].name %q is not a DNS-1123 label: %s", i, h.Name, strings.Join(errs, ", "))
+		}
+		if seenHost[h.Name] {
+			return fmt.Errorf("hosts[%d].name %q is a duplicate", i, h.Name)
+		}
+		seenHost[h.Name] = true
+		if h.Name == vcenterVM {
+			return fmt.Errorf("hosts[%d].name %q is also the nested vCenter VM's name (metadata.name + %q), so it would never be provisioned as a host",
+				i, h.Name, VCenterVMSuffix)
+		}
+		if !seen[h.FailureDomain] {
+			return fmt.Errorf("hosts[%d].failureDomain %q is not one of failureDomains", i, h.FailureDomain)
+		}
+		hostCount[h.FailureDomain]++
+	}
+	for j, fd := range spec.FailureDomains {
+		if hostCount[fd.Name] == 0 {
+			return fmt.Errorf("failureDomains[%d].name %q has no hosts", j, fd.Name)
+		}
+	}
+
+	// Sizing positive-ness is checked here rather than by the schema because a
+	// host's effective value may come from either spec.sizing or its override.
+	for i, h := range spec.Hosts {
+		s := effectiveSizing(spec.Sizing, h.Sizing)
+		if s.CPUs <= 0 {
+			return fmt.Errorf("hosts[%d] %q: effective sizing.cpus must be positive, got %d", i, h.Name, s.CPUs)
+		}
+		if s.MemoryMiB <= 0 {
+			return fmt.Errorf("hosts[%d] %q: effective sizing.memoryMiB must be positive, got %d", i, h.Name, s.MemoryMiB)
+		}
+		if s.DiskGiB <= 0 {
+			return fmt.Errorf("hosts[%d] %q: effective sizing.diskGiB must be positive, got %d", i, h.Name, s.DiskGiB)
 		}
 	}
 	return nil

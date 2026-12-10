@@ -44,7 +44,10 @@ type Host struct {
 	Name            string
 	ManagedObjectID string
 	Address         string
-	PoweredOn       bool
+	// AddressNote is why the host has no address yet, so status can say so
+	// instead of waiting silently.
+	AddressNote string
+	PoweredOn   bool
 }
 
 // Provisioner is the vSphere surface this phase needs. Keeping it an interface
@@ -150,10 +153,37 @@ func observedObjects(results []Host) []v1alpha1.ObservedObject {
 			Reason:             poweredOnReason(h.PoweredOn),
 			Message:            fmt.Sprintf("%s power state", h.Name),
 			LastTransitionTime: metav1.Now(),
+		}, {
+			Type:               "AddressKnown",
+			Status:             conditionStatus(h.Address != ""),
+			Reason:             addressReason(h.Address, h.AddressNote),
+			Message:            addressMessage(h.Address, h.AddressNote),
+			LastTransitionTime: metav1.Now(),
 		}}
 		objects = append(objects, obj)
 	}
 	return objects
+}
+
+// addressMessage explains a missing address, or names the one that exists.
+func addressMessage(address, note string) string {
+	if address != "" {
+		return "address " + address
+	}
+	if note != "" {
+		return note
+	}
+	return "no address yet"
+}
+
+func addressReason(address, note string) string {
+	if address != "" {
+		return "Known"
+	}
+	if note != "" {
+		return "NoLease"
+	}
+	return "Waiting"
 }
 
 // isPoweredOn reads the PoweredOn condition back off the object.

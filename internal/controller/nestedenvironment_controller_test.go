@@ -37,8 +37,6 @@ import (
 	"github.com/jcpowermac/nested-provisioner/internal/platform"
 )
 
-func i32(v int32) *int32 { return &v }
-
 func newScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
 	s := runtime.NewScheme()
@@ -64,8 +62,12 @@ func newEnv() *v1alpha1.NestedEnvironment {
 				ESXi:    v1alpha1.OVFSource{OVFURL: "http://ova/esxi.ova"},
 				VCenter: v1alpha1.OVFSource{OVFURL: "http://ova/vcsa.ova"},
 			},
-			HostsPerFailureDomain: i32(2),
-			DatastoreSharing:      "Shared",
+			Sizing: v1alpha1.Sizing{CPUs: 8, MemoryMiB: 16384, DiskGiB: 1024},
+			Hosts: []v1alpha1.Host{
+				{Name: "ci-op-abc-1-1", FailureDomain: "zone-1"},
+				{Name: "ci-op-abc-1-2", FailureDomain: "zone-1"},
+			},
+			DatastoreSharing: "Shared",
 			FailureDomains: []v1alpha1.FailureDomain{
 				{Name: "zone-1", Datacenter: "cidatacenter-nested-0", Cluster: "cicluster-nested-0", Networks: []string{"VM Network"}},
 			},
@@ -357,7 +359,11 @@ func TestReconcileTwoEnvironmentsAreIndependent(t *testing.T) {
 	a := newEnv()
 	b := newEnv()
 	b.Name = "ci-op-abc-2"
-	b.Spec.HostsPerFailureDomain = i32(3)
+	b.Spec.Hosts = []v1alpha1.Host{
+		{Name: "ci-op-abc-2-1", FailureDomain: "zone-1"},
+		{Name: "ci-op-abc-2-2", FailureDomain: "zone-1"},
+		{Name: "ci-op-abc-2-3", FailureDomain: "zone-1"},
+	}
 	r, c := newReconciler(t, []Phase{&stubPhase{name: "p", done: true}}, a, b)
 
 	reconcile(t, r, a.Name)
@@ -593,4 +599,32 @@ func (f *flakyDeletePhase) Delete(context.Context, *v1alpha1.NestedEnvironment, 
 		return errors.New("vCenter unreachable")
 	}
 	return nil
+}
+
+// A phase that fails must not throw away what the phases before it observed in the
+// same pass: the stale object then keeps an address (or an object) it no longer
+// has, and the phases behind it act on it forever.
+func TestReconcileFailedPhaseKeepsEarlierObservations(t *testing.T) {
+	env := newEnv()
+	host := &stubPhase{name: "vms", done: true, objects: []v1alpha1.ObservedObject{
+		{Kind: "VirtualMachine", Name: "np-test-1-1"},
+	}}
+	failing := &stubPhase{name: "fabric", err: errors.New("datastores: no host")}
+	r, c := newReconciler(t, []Phase{host, failing}, env)
+
+	reconcile(t, r, env.Name)
+	got := get(t, c, env.Name)
+
+	found := false
+	for _, o := range got.Status.Objects {
+		if o.Kind == "VirtualMachine" && o.Name == "np-test-1-1" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("status.objects lost the host the vms phase observed this pass: %+v", got.Status.Objects)
+	}
+	if cond := condition(got, "Degraded"); cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Error("a failing phase did not degrade the environment")
+	}
 }

@@ -39,12 +39,19 @@ func env() *v1alpha1.NestedEnvironment {
 				ESXi:    v1alpha1.OVFSource{OVFURL: "http://ova.example.com/esxi.ova", Version: "7.0u3q"},
 				VCenter: v1alpha1.OVFSource{OVFURL: "http://ova.example.com/vcsa.ova", Version: "8.0u2c"},
 			},
-			HostsPerFailureDomain: i32(2),
-			DatastoreSharing:      "Shared",
-			TimeoutSeconds:        i32(5400),
+			Sizing:           v1alpha1.Sizing{CPUs: 8, MemoryMiB: 16384, DiskGiB: 1024},
+			DatastoreSharing: "Shared",
+			TimeoutSeconds:   i32(5400),
 			FailureDomains: []v1alpha1.FailureDomain{
 				{Name: "zone-1", Datacenter: "cidatacenter-nested-0", Cluster: "cicluster-nested-0", Networks: []string{"VM Network"}},
 				{Name: "zone-2", Datacenter: "cidatacenter-nested-1", Cluster: "cicluster-nested-3", Networks: []string{"VM Network", "secondary"}},
+			},
+			// Interleaved on purpose: spec order is not failure-domain order, and
+			// only esxi-a2 overrides the shared sizing.
+			Hosts: []v1alpha1.Host{
+				{Name: "esxi-a1", FailureDomain: "zone-1"},
+				{Name: "esxi-b1", FailureDomain: "zone-2"},
+				{Name: "esxi-a2", FailureDomain: "zone-1", Sizing: &v1alpha1.Sizing{CPUs: 4, MemoryMiB: 8192, DiskGiB: 1024}},
 			},
 		},
 	}
@@ -67,8 +74,8 @@ func TestDeriveTwoFailureDomains(t *testing.T) {
 	if got, want := top.Clusters[0], "cicluster-nested-0"; got != want {
 		t.Errorf("Clusters[0] = %q, want %q", got, want)
 	}
-	// 2 failure domains x 2 hosts, numbered cumulatively from the environment name.
-	want := []string{"ci-op-abc-12345-1", "ci-op-abc-12345-2", "ci-op-abc-12345-3", "ci-op-abc-12345-4"}
+	// Host names come from the CR, never derived from the environment name.
+	want := []string{"esxi-a1", "esxi-b1", "esxi-a2"}
 	if len(top.Hosts) != len(want) {
 		t.Fatalf("Hosts = %v, want %v", top.Hosts, want)
 	}
@@ -95,31 +102,49 @@ func TestDeriveHostsByFailureDomain(t *testing.T) {
 	if got, want := len(byFD["zone-1"]), 2; got != want {
 		t.Errorf("zone-1 hosts = %d, want %d", got, want)
 	}
-	if got, want := byFD["zone-2"][0], "ci-op-abc-12345-3"; got != want {
+	if got, want := byFD["zone-2"][0], "esxi-b1"; got != want {
 		t.Errorf("zone-2 first host = %q, want %q", got, want)
 	}
-	// Order must follow the spec's failureDomains order, not map iteration.
-	if top.Hosts[0] != byFD["zone-1"][0] || top.Hosts[1] != byFD["zone-1"][1] {
-		t.Errorf("host order does not follow the spec: %v", top.Hosts)
+	if got, want := byFD["zone-1"][1], "esxi-a2"; got != want {
+		t.Errorf("zone-1 second host = %q, want %q", got, want)
+	}
+	if got, want := top.FailureDomainOf("esxi-a2"), "zone-1"; got != want {
+		t.Errorf("FailureDomainOf(esxi-a2) = %q, want %q", got, want)
 	}
 }
 
-func TestDeriveDefaultsHostsPerFailureDomainToOne(t *testing.T) {
-	e := env()
-	e.Spec.HostsPerFailureDomain = nil
-	top, err := Derive(e)
+// Hosts is spec.hosts order: interleaving across failure domains must survive.
+func TestDeriveHostsFollowCROrder(t *testing.T) {
+	top, err := Derive(env())
 	if err != nil {
 		t.Fatalf("Derive: %v", err)
 	}
-	if got, want := len(top.Hosts), 2; got != want {
-		t.Errorf("len(Hosts) = %d, want %d", got, want)
+	want := []string{"esxi-a1", "esxi-b1", "esxi-a2"}
+	if strings.Join(top.Hosts, ",") != strings.Join(want, ",") {
+		t.Fatalf("Hosts = %v, want %v", top.Hosts, want)
+	}
+}
+
+// Two hosts in one failure domain may differ: the host's own sizing wins, the
+// shared sizing applies to the host without one.
+func TestSizingForHostOverrideElseShared(t *testing.T) {
+	top, err := Derive(env())
+	if err != nil {
+		t.Fatalf("Derive: %v", err)
+	}
+	shared := v1alpha1.Sizing{CPUs: 8, MemoryMiB: 16384, DiskGiB: 1024}
+	override := v1alpha1.Sizing{CPUs: 4, MemoryMiB: 8192, DiskGiB: 1024}
+	for host, want := range map[string]v1alpha1.Sizing{"esxi-a1": shared, "esxi-b1": shared, "esxi-a2": override} {
+		if got := top.SizingFor(host); got != want {
+			t.Errorf("SizingFor(%q) = %+v, want %+v", host, got, want)
+		}
 	}
 }
 
 func TestDeriveSingleFailureDomain(t *testing.T) {
 	e := env()
 	e.Spec.FailureDomains = e.Spec.FailureDomains[:1]
-	e.Spec.HostsPerFailureDomain = nil
+	e.Spec.Hosts = e.Spec.Hosts[:1]
 	top, err := Derive(e)
 	if err != nil {
 		t.Fatalf("Derive: %v", err)
@@ -178,7 +203,23 @@ func TestDeriveRejectsInvalidSpec(t *testing.T) {
 			e.Spec.Media.ESXi.Version = "8.0u2c"
 			e.Spec.Media.VCenter.Version = "7.0u3q"
 		}, "newer"},
-		{"hosts per failure domain zero", func(e *v1alpha1.NestedEnvironment) { e.Spec.HostsPerFailureDomain = i32(0) }, "hostsPerFailureDomain"},
+		{"no hosts", func(e *v1alpha1.NestedEnvironment) { e.Spec.Hosts = nil }, "hosts: at least one host is required"},
+		{"host name is not a DNS label", func(e *v1alpha1.NestedEnvironment) { e.Spec.Hosts[0].Name = "zone-1/esxi" }, `hosts[0].name "zone-1/esxi" is not a DNS-1123 label`},
+		{"duplicate host names", func(e *v1alpha1.NestedEnvironment) { e.Spec.Hosts[1].Name = "esxi-a1" }, `hosts[1].name "esxi-a1" is a duplicate`},
+		// vms.go skips <environment>-vcenter when it lists hosts, so a host with
+		// that name would be reported and never provisioned.
+		{"host named like the nested vCenter", func(e *v1alpha1.NestedEnvironment) {
+			e.Spec.Hosts[0].Name = e.Name + VCenterVMSuffix
+		}, "is also the nested vCenter VM's name"},
+		{"host names an undeclared failure domain", func(e *v1alpha1.NestedEnvironment) { e.Spec.Hosts[1].FailureDomain = "zone-9" }, `hosts[1].failureDomain "zone-9" is not one of failureDomains`},
+		{"declared failure domain has no hosts", func(e *v1alpha1.NestedEnvironment) { e.Spec.Hosts = e.Spec.Hosts[:1] }, `failureDomains[1].name "zone-2" has no hosts`},
+		{"shared sizing with no cpus", func(e *v1alpha1.NestedEnvironment) { e.Spec.Sizing.CPUs = 0 }, `hosts[0] "esxi-a1": effective sizing.cpus must be positive, got 0`},
+		{"host override with no memory", func(e *v1alpha1.NestedEnvironment) {
+			e.Spec.Hosts[2].Sizing = &v1alpha1.Sizing{CPUs: 4, MemoryMiB: 0, DiskGiB: 1024}
+		}, `hosts[2] "esxi-a2": effective sizing.memoryMiB must be positive, got 0`},
+		{"host override with no disk", func(e *v1alpha1.NestedEnvironment) {
+			e.Spec.Hosts[2].Sizing = &v1alpha1.Sizing{CPUs: 4, MemoryMiB: 8192, DiskGiB: 0}
+		}, `hosts[2] "esxi-a2": effective sizing.diskGiB must be positive, got 0`},
 		{"timeout too small", func(e *v1alpha1.NestedEnvironment) { e.Spec.TimeoutSeconds = i32(5) }, "timeoutSeconds"},
 		{"unknown datastore sharing", func(e *v1alpha1.NestedEnvironment) { e.Spec.DatastoreSharing = "Sometimes" }, "datastoreSharing"},
 		{"missing lease name", func(e *v1alpha1.NestedEnvironment) { e.Spec.Lease.Name = "" }, "lease.name"},
@@ -264,7 +305,10 @@ func TestDeriveSharedDatacenterAndCluster(t *testing.T) {
 		{Name: "zone-1", Datacenter: "cidatacenter-nested-0", Cluster: "cicluster-nested-0", Networks: []string{"VM Network"}},
 		{Name: "zone-2", Datacenter: "cidatacenter-nested-0", Cluster: "cicluster-nested-0", Networks: []string{"VM Network"}},
 	}
-	e.Spec.HostsPerFailureDomain = i32(1)
+	e.Spec.Hosts = []v1alpha1.Host{
+		{Name: "esxi-a1", FailureDomain: "zone-1"},
+		{Name: "esxi-b1", FailureDomain: "zone-2"},
+	}
 	top, err := Derive(e)
 	if err != nil {
 		t.Fatalf("Derive: %v", err)
@@ -282,8 +326,8 @@ func TestDeriveSharedDatacenterAndCluster(t *testing.T) {
 	if len(top.Hosts) != 2 {
 		t.Fatalf("Hosts = %v, want 2", top.Hosts)
 	}
-	if got := top.HostsByFailureDomain()["zone-2"][0]; got != "ci-op-abc-12345-2" {
-		t.Errorf("zone-2 host = %q, want ci-op-abc-12345-2", got)
+	if got := top.HostsByFailureDomain()["zone-2"][0]; got != "esxi-b1" {
+		t.Errorf("zone-2 host = %q, want esxi-b1", got)
 	}
 }
 
