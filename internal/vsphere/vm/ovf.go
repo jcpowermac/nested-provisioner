@@ -17,10 +17,14 @@ limitations under the License.
 package vm
 
 import (
+	"archive/tar"
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
+	"os"
+	pathpkg "path"
 	"sort"
 	"strings"
 	"time"
@@ -91,6 +95,15 @@ func DeployFromOvf(ctx context.Context, c *vim25.Client, f *find.Finder, spec OV
 		return nil, false, fmt.Errorf("ovf: look up %q: %w", spec.Name, err)
 	}
 
+	// The importer reads the archive from a local path: its TapeArchive matches
+	// entry names against the file it opens, and a remote URL there fails with
+	// "file does not exist". Download once, then import from the copy.
+	ovfPath, cleanup, err := fetchArchive(ctx, spec)
+	if err != nil {
+		return nil, false, err
+	}
+	defer cleanup()
+
 	dc, err := f.Datacenter(ctx, spec.Datacenter)
 	if err != nil {
 		return nil, false, fmt.Errorf("ovf: datacenter %q: %w", spec.Datacenter, err)
@@ -111,6 +124,13 @@ func DeployFromOvf(ctx context.Context, c *vim25.Client, f *find.Finder, spec OV
 	}
 
 	imp := &importer.Importer{
+		// Surface the importer's own warnings: when a network mapping is rejected it
+		// only logs, and silence there becomes "Host did not have any virtual network
+		// defined" from vSphere.
+		Log: func(msg string) (int, error) {
+			log.Printf("ovf: %s", strings.TrimSpace(msg))
+			return len(msg), nil
+		},
 		Client:       c,
 		Finder:       f,
 		Datacenter:   dc,
@@ -120,7 +140,7 @@ func DeployFromOvf(ctx context.Context, c *vim25.Client, f *find.Finder, spec OV
 		// Archive type follows the URL: appliances ship as .ova (a tar with the
 		// descriptor inside), while a bare .ovf is a single XML file. Using the
 		// wrong one fails with "invalid tar header" or "not well-formed".
-		Archive: archiveFor(spec.OVFURL, c),
+		Archive: archiveFor(ovfPath, c),
 	}
 
 	name := spec.Name
@@ -131,12 +151,28 @@ func DeployFromOvf(ctx context.Context, c *vim25.Client, f *find.Finder, spec OV
 		Annotation:       OwnerAnnotation + "=" + spec.Owner,
 		PowerOn:          false,
 		PropertyMapping:  ovfPropertyMapping(spec.Properties),
-		NetworkMapping:   ovfNetworkMapping(spec.Networks),
 		InjectOvfEnv:     false,
 		MarkAsTemplate:   false,
 	}
 
-	ref, err := imp.Import(ctx, spec.OVFURL, opts)
+	// The archive reader matches the name it is given against entry names *inside*
+	// the archive, so an .ova must be addressed by its descriptor entry, not by the
+	// path of the archive itself.
+	entry, err := archiveEntry(ovfPath)
+	if err != nil {
+		return nil, false, err
+	}
+
+	// Map by the OVF's own network names. Guessing one ("Network 1") leaves the
+	// appliance's real network unmapped, and vSphere then fails with "Host did not
+	// have any virtual network defined".
+	if mapping, err := ovfNetworkMappings(entry, imp.Archive, spec.Networks); err != nil {
+		return nil, false, err
+	} else if len(mapping) > 0 {
+		opts.NetworkMapping = mapping
+	}
+
+	ref, err := imp.Import(ctx, entry, opts)
 	if err != nil {
 		return nil, false, fmt.Errorf("ovf: import %q: %w", spec.Name, err)
 	}
@@ -163,6 +199,83 @@ func DeployFromOvf(ctx context.Context, c *vim25.Client, f *find.Finder, spec OV
 		}
 	}
 	return deployed, true, nil
+}
+
+// fetchArchive makes the appliance readable from the local filesystem and returns
+// the path to use plus a cleanup function.
+func fetchArchive(ctx context.Context, spec OVFSpec) (string, func(), error) {
+	cleanup := func() {}
+	if !importer.IsRemotePath(spec.OVFURL) {
+		return spec.OVFURL, cleanup, nil
+	}
+
+	client := spec.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Minute}
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, spec.OVFURL, nil)
+	if err != nil {
+		return "", cleanup, fmt.Errorf("ovf: %q: %w", spec.OVFURL, err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", cleanup, fmt.Errorf("ovf: download %q: %w", spec.OVFURL, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", cleanup, fmt.Errorf("ovf: download %q: status %d", spec.OVFURL, resp.StatusCode)
+	}
+
+	ext := ".ova"
+	if strings.HasSuffix(strings.ToLower(strings.Split(spec.OVFURL, "?")[0]), ".ovf") {
+		ext = ".ovf"
+	}
+	tmp, err := os.CreateTemp("", "nested-provisioner-*"+ext)
+	if err != nil {
+		return "", cleanup, fmt.Errorf("ovf: temp file: %w", err)
+	}
+	if _, err := io.Copy(tmp, resp.Body); err != nil {
+		tmp.Close()
+		os.Remove(tmp.Name())
+		return "", cleanup, fmt.Errorf("ovf: write %q: %w", spec.OVFURL, err)
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmp.Name())
+		return "", cleanup, fmt.Errorf("ovf: close %q: %w", spec.OVFURL, err)
+	}
+	return tmp.Name(), func() { os.Remove(tmp.Name()) }, nil
+}
+
+// archiveEntry returns what the archive reader should be asked to open: the
+// descriptor's entry name for an .ova, or the file path for a bare .ovf.
+func archiveEntry(path string) (string, error) {
+	if strings.HasSuffix(strings.ToLower(path), ".ovf") {
+		return path, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("ovf: open archive %q: %w", path, err)
+	}
+	defer f.Close()
+
+	r := tar.NewReader(f)
+	for {
+		h, err := r.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return "", fmt.Errorf("ovf: read archive %q: %w", path, err)
+		}
+		if strings.HasSuffix(strings.ToLower(h.Name), ".ovf") {
+			// The reader matches against path.Base, so the base name is enough.
+			return pathpkg.Base(h.Name), nil
+		}
+	}
+	return "", fmt.Errorf("ovf: %q contains no .ovf descriptor", path)
 }
 
 // archiveFor picks the reader for the URL's format.
@@ -192,15 +305,36 @@ func ovfPropertyMapping(props map[string]string) []importer.Property {
 	return out
 }
 
-// ovfNetworkMapping maps each portgroup name onto itself: the appliance OVF names
-// its network "Network 1", so the mapping is by the inventory network the caller
-// wants, and the importer resolves it.
-func ovfNetworkMapping(networks []string) []importer.Network {
-	out := make([]importer.Network, 0, len(networks))
-	for _, n := range networks {
-		out = append(out, importer.Network{Name: "Network 1", Network: n})
+// ovfNetworkMappings reads the network names out of the appliance's descriptor and
+// maps them onto the portgroups the caller asked for, one portgroup per OVF
+// network (repeating if the caller gave fewer).
+func ovfNetworkMappings(entry string, archive importer.Archive, networks []string) ([]importer.Network, error) {
+	if len(networks) == 0 {
+		return nil, nil
 	}
-	return out
+	descriptor, err := importer.ReadOvf(entry, archive)
+	if err != nil {
+		return nil, fmt.Errorf("ovf: read descriptor %q: %w", entry, err)
+	}
+	envelope, err := importer.ReadEnvelope(descriptor)
+	if err != nil {
+		return nil, fmt.Errorf("ovf: parse descriptor %q: %w", entry, err)
+	}
+
+	if envelope.Network == nil {
+		return nil, fmt.Errorf("ovf: descriptor %q declares no network, so a portgroup cannot be attached", entry)
+	}
+	out := make([]importer.Network, 0, len(envelope.Network.Networks))
+	for i, n := range envelope.Network.Networks {
+		out = append(out, importer.Network{
+			Name:    n.Name,
+			Network: networks[i%len(networks)],
+		})
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("ovf: descriptor %q declares no network, so a portgroup cannot be attached", entry)
+	}
+	return out, nil
 }
 
 func fetchDescriptor(ctx context.Context, spec OVFSpec) (string, error) {
