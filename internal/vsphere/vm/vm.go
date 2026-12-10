@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 
 	"github.com/vmware/govmomi/find"
@@ -444,6 +445,27 @@ func ResizeDisk(ctx context.Context, vm *object.VirtualMachine, unit int32, size
 		return nil
 	}
 	return fmt.Errorf("vm: %q has no disk at unit %d", vm.Name(), unit)
+}
+
+// GuestAddress returns the VM's IPv4 address, and requires guest tools to be
+// running: an address without tools means the guest is not yet usable by the
+// next phase, which is the difference between the Ansible's `wait_for_ip` and
+// `wait_for_tools` (esxinested.yml:100-109).
+func GuestAddress(ctx context.Context, vmObj *object.VirtualMachine) (string, error) {
+	var props mo.VirtualMachine
+	if err := vmObj.Properties(ctx, vmObj.Reference(), []string{"guest"}, &props); err != nil {
+		return "", fmt.Errorf("vm: guest state of %q: %w", vmObj.Name(), err)
+	}
+	if props.Guest == nil || props.Guest.IpAddress == "" {
+		return "", fmt.Errorf("vm: %q has no guest address yet", vmObj.Name())
+	}
+	if props.Guest.ToolsRunningStatus != string(vimtypes.VirtualMachineToolsRunningStatusGuestToolsRunning) {
+		return "", fmt.Errorf("vm: %q guest tools are %q", vmObj.Name(), props.Guest.ToolsRunningStatus)
+	}
+	if net.ParseIP(props.Guest.IpAddress).To4() == nil {
+		return "", fmt.Errorf("vm: %q has a non-IPv4 address %q", vmObj.Name(), props.Guest.IpAddress)
+	}
+	return props.Guest.IpAddress, nil
 }
 
 // State reports the VM's power state.

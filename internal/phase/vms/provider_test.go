@@ -75,7 +75,7 @@ func TestTemplateName(t *testing.T) {
 // An unfulfilled lease is transient, not a failure: the step would otherwise
 // fail a job whose lease simply had not been allocated yet.
 func TestEndpointReportsAPendingLeaseAsTransient(t *testing.T) {
-	p, e, _ := providerWith(t, leaseObject(1, 1, "pending"))
+	p, e, _ := providerWith(t, leaseObject(1, 1, "pending"), secretObject("u", "p"))
 	_, err := p.endpoint(context.Background(), e)
 	if !errors.Is(err, ErrLeasePending) {
 		t.Fatalf("endpoint error = %v, want ErrLeasePending", err)
@@ -88,7 +88,7 @@ func TestDatastoreComesFromTheLease(t *testing.T) {
 	if err := unstructured.SetNestedField(lease.Object, "/DC0/datastore/dsnested", "status", "topology", "datastore"); err != nil {
 		t.Fatalf("set datastore: %v", err)
 	}
-	p, e, _ := providerWith(t, lease)
+	p, e, _ := providerWith(t, lease, secretObject("u", "p"))
 	ds, err := p.datastore(context.Background(), e)
 	if err != nil {
 		t.Fatalf("datastore: %v", err)
@@ -100,7 +100,7 @@ func TestDatastoreComesFromTheLease(t *testing.T) {
 
 // The Ansible divides the lease's capacity across the hosts (main.yml:110-113).
 func TestHostSizingDividesTheLease(t *testing.T) {
-	p, e, top := providerWith(t, leaseObject(28, 112, "https://vc/sdk"))
+	p, e, top := providerWith(t, leaseObject(28, 112, "https://vc/sdk"), secretObject("u", "p"))
 
 	sizing, err := p.hostSizing(context.Background(), e, len(top.Hosts))
 	if err != nil {
@@ -119,7 +119,7 @@ func TestHostSizingDividesTheLease(t *testing.T) {
 }
 
 func TestHostSizingNeverGoesBelowOneCPU(t *testing.T) {
-	p, e, top := providerWith(t, leaseObject(2, 0, "https://vc/sdk"))
+	p, e, top := providerWith(t, leaseObject(2, 0, "https://vc/sdk"), secretObject("u", "p"))
 	sizing, err := p.hostSizing(context.Background(), e, len(top.Hosts))
 	if err != nil {
 		t.Fatalf("hostSizing: %v", err)
@@ -144,7 +144,7 @@ func TestEndpointFallsBackToPoolInfo(t *testing.T) {
 	}, "status", "poolInfo"); err != nil {
 		t.Fatalf("set poolInfo: %v", err)
 	}
-	p, e, _ := providerWith(t, lease)
+	p, e, _ := providerWith(t, lease, secretObject("u", "p"))
 
 	got, err := p.endpoint(context.Background(), e)
 	if err != nil {
@@ -156,19 +156,19 @@ func TestEndpointFallsBackToPoolInfo(t *testing.T) {
 }
 
 func TestEndpointReportsALeaseWithoutAServer(t *testing.T) {
-	p, e, _ := providerWith(t, leaseObject(1, 1, ""))
+	p, e, _ := providerWith(t, leaseObject(1, 1, ""), secretObject("u", "p"))
 	if _, err := p.endpoint(context.Background(), e); err == nil {
 		t.Fatal("endpoint succeeded for a lease with no server")
 	}
 }
 
 func TestCredentialsRequiresBothKeys(t *testing.T) {
-	p, e, _ := providerWith(t, secretObject("administrator@vsphere.local", ""))
+	p, e, _ := providerWith(t, secretObject("administrator@vsphere.local", ""), leaseObject(1, 1, "https://vc/sdk"))
 	if _, _, err := p.credentials(context.Background(), e); err == nil {
 		t.Fatal("credentials accepted a secret without a password")
 	}
 
-	p2, e2, _ := providerWith(t, secretObject("administrator@vsphere.local", "hunter2"))
+	p2, e2, _ := providerWith(t, secretObject("administrator@vsphere.local", "hunter2"), leaseObject(1, 1, "https://vc/sdk"))
 	user, password, err := p2.credentials(context.Background(), e2)
 	if err != nil || user != "administrator@vsphere.local" || password != "hunter2" {
 		t.Fatalf("credentials = %q/%q err=%v", user, password, err)

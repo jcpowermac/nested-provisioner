@@ -1,0 +1,174 @@
+package vcenter
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/jcpowermac/nested-provisioner/api/v1alpha1"
+	"github.com/jcpowermac/nested-provisioner/internal/controller"
+	"github.com/jcpowermac/nested-provisioner/internal/platform"
+)
+
+func i32(v int32) *int32 { return &v }
+
+func env() (*v1alpha1.NestedEnvironment, *platform.Topology) {
+	e := &v1alpha1.NestedEnvironment{
+		ObjectMeta: metav1.ObjectMeta{Name: "ci-op-abc-1", Namespace: "vsphere-infra-helpers"},
+		Spec: v1alpha1.NestedEnvironmentSpec{
+			Lease:             v1alpha1.LeaseReference{Name: "lease-1"},
+			CredentialsSecret: corev1.LocalObjectReference{Name: "nested-vcenter"},
+			Media: v1alpha1.MediaSpec{
+				ESXi:    v1alpha1.OVFSource{OVFURL: "http://ova/esxi.ova"},
+				VCenter: v1alpha1.OVFSource{OVFURL: "http://ova/vcsa.ova"},
+			},
+			VCenter:               v1alpha1.VCenterOptions{Domain: "vsphere.local", DeploymentOption: "tiny"},
+			HostsPerFailureDomain: i32(1),
+			FailureDomains: []v1alpha1.FailureDomain{{
+				Name: "zone-1", Datacenter: "cidatacenter-nested-0",
+				Cluster: "cicluster-nested-0", Networks: []string{"VM Network"},
+			}},
+		},
+	}
+	top, err := platform.Derive(e)
+	if err != nil {
+		panic(err)
+	}
+	return e, top
+}
+
+type fakeProvisioner struct {
+	calls   int
+	deletes int
+	state   Appliance
+	err     error
+	delErr  error
+}
+
+func (f *fakeProvisioner) EnsureVCenter(context.Context, *v1alpha1.NestedEnvironment, *platform.Topology) (Appliance, error) {
+	f.calls++
+	if f.err != nil {
+		return Appliance{}, f.err
+	}
+	return f.state, nil
+}
+
+func (f *fakeProvisioner) DeleteVCenter(context.Context, *v1alpha1.NestedEnvironment, *controller.DeleteScope) error {
+	f.deletes++
+	return f.delErr
+}
+
+func TestPhaseName(t *testing.T) {
+	if got := New(nil).Name(); got != "vcenter" {
+		t.Errorf("Name() = %q, want vcenter", got)
+	}
+}
+
+func TestReconcileRequeuesWhileTheApplianceIsBooting(t *testing.T) {
+	e, top := env()
+	f := &fakeProvisioner{state: Appliance{Name: "ci-op-abc-1-vcenter", PoweredOn: true, Ready: false}}
+	p := New(f)
+
+	res, err := p.Reconcile(context.Background(), e, top)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if res.Done {
+		t.Fatal("Done = true before the vCenter API answered")
+	}
+	if res.RequeueAfter <= 0 {
+		t.Error("no requeue requested while the appliance boots")
+	}
+	if res.VCenter != nil {
+		t.Error("status.vcenter set before the appliance was ready")
+	}
+	if len(res.Objects) != 1 || res.Objects[0].Name != "ci-op-abc-1-vcenter" {
+		t.Fatalf("Result.Objects = %+v, want the appliance", res.Objects)
+	}
+}
+
+// Ready is only true when the API answers *and* the certificate is in hand,
+// because the CI step copies both into SHARED_DIR.
+func TestReconcileSetsVCenterStatusOnlyWhenComplete(t *testing.T) {
+	e, top := env()
+	f := &fakeProvisioner{state: Appliance{
+		Name: "ci-op-abc-1-vcenter", PoweredOn: true, Ready: true,
+		Address: "10.0.0.9", CACert: "PEM",
+	}}
+	p := New(f)
+
+	res, err := p.Reconcile(context.Background(), e, top)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if !res.Done {
+		t.Fatal("Done = false with a ready appliance")
+	}
+	if res.VCenter == nil || res.VCenter.Address != "10.0.0.9" || res.VCenter.CACert != "PEM" {
+		t.Fatalf("Result.VCenter = %+v", res.VCenter)
+	}
+	if res.VCenter.Server != "10.0.0.9" {
+		t.Errorf("server = %q, want the address the installer dials", res.VCenter.Server)
+	}
+}
+
+func TestReconcileRequiresACertificate(t *testing.T) {
+	e, top := env()
+	f := &fakeProvisioner{state: Appliance{
+		Name: "ci-op-abc-1-vcenter", PoweredOn: true, Ready: true, Address: "10.0.0.9",
+	}}
+	p := New(f)
+
+	res, err := p.Reconcile(context.Background(), e, top)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if res.Done {
+		t.Fatal("Done = true without a CA certificate")
+	}
+}
+
+func TestReconcileErrorIsAPhaseError(t *testing.T) {
+	e, top := env()
+	p := New(&fakeProvisioner{err: errors.New("OVF property guestinfo.password rejected")})
+
+	if _, err := p.Reconcile(context.Background(), e, top); err == nil {
+		t.Fatal("Reconcile swallowed a deploy error")
+	}
+}
+
+func TestDeleteRemovesTheAppliance(t *testing.T) {
+	e, top := env()
+	f := &fakeProvisioner{}
+	p := New(f)
+
+	scope := &controller.DeleteScope{Environment: e.Name, OwnerLabel: controller.OwnerLabel, Topology: top}
+	if err := p.Delete(context.Background(), e, scope); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if f.deletes != 1 {
+		t.Fatalf("DeleteVCenter called %d times, want 1", f.deletes)
+	}
+}
+
+func TestDeleteReportsABlockedTeardown(t *testing.T) {
+	e, top := env()
+	p := New(&fakeProvisioner{delErr: errors.New("vCenter unreachable")})
+	if err := p.Delete(context.Background(), e, &controller.DeleteScope{Environment: e.Name, Topology: top}); err == nil {
+		t.Fatal("Delete swallowed a blocked teardown")
+	}
+}
+
+func TestNewDefaultsTheRequeue(t *testing.T) {
+	p := New(nil)
+	if p.requeue != retryInterval {
+		t.Errorf("requeue = %v, want %v", p.requeue, retryInterval)
+	}
+	if time.Duration(p.requeue) <= 0 {
+		t.Error("requeue must be positive or a blocked appliance is never retried")
+	}
+}

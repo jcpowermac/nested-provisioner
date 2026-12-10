@@ -57,6 +57,10 @@ type Result struct {
 	// Objects is the observed state of the vSphere objects this phase owns,
 	// folded into status.objects.
 	Objects []v1alpha1.ObservedObject
+	// VCenter, when set, becomes status.vcenter. It is a separate channel
+	// because it is what the CI step copies out of status, and because only the
+	// vcenter phase can produce it.
+	VCenter *v1alpha1.ObservedVCenter
 }
 
 // DeleteScope is what teardown needs. Topology may be nil when the spec is

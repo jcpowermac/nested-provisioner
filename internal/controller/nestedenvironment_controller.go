@@ -98,11 +98,17 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			// created hosts must still report them, or status stops explaining
 			// what exists (and teardown loses its fallback list).
 			env.Status.Objects = mergeObjects(env.Status.Objects, res.Objects, false)
+			if res.VCenter != nil {
+				env.Status.VCenter = res.VCenter
+			}
 			return r.degrade(ctx, &env, statusBase, ReasonPhaseFailed,
 				fmt.Sprintf("%s: %v", phase.Name(), err), true)
 		}
 		results = append(results, res)
 		observed = append(observed, res.Objects...)
+		if res.VCenter != nil {
+			env.Status.VCenter = res.VCenter
+		}
 		if !res.Done {
 			// Stop at the first phase that still has work: later phases depend
 			// on earlier ones (design §13.4 ordering).

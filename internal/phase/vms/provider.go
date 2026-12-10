@@ -7,15 +7,9 @@ import (
 	"path"
 	"strings"
 
-	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/vmware/govmomi/find"
-	"github.com/vmware/govmomi/object"
-	"github.com/vmware/govmomi/vim25/mo"
 
 	"github.com/jcpowermac/nested-provisioner/api/v1alpha1"
 	"github.com/jcpowermac/nested-provisioner/internal/controller"
@@ -25,19 +19,15 @@ import (
 	"github.com/jcpowermac/nested-provisioner/internal/vsphere/vm"
 )
 
-// LeaseGVK is the vsphere-capacity-manager Lease. It is read as unstructured so
-// this operator does not compile against another operator's API package, which
-// would tie two release cadences together.
-var LeaseGVK = schema.GroupVersionKind{
-	Group: "vspherecapacitymanager.splat.io", Version: "v1", Kind: "Lease",
-}
+// LeaseGVK is re-exported for tests and callers.
+var LeaseGVK = vsphere.LeaseGVK
 
 // defaultDiskGiB is the Ansible's DISKGB default for the nested data disk.
 const defaultDiskGiB = 1024
 
 // ErrLeasePending means the Lease exists but has not been fulfilled yet. It is
 // transient: the phase requeues instead of failing the job.
-var ErrLeasePending = errors.New("vms: lease is not fulfilled yet")
+var ErrLeasePending = vsphere.ErrLeasePending
 
 // VSphereProvisioner is the real Provisioner: it resolves the lease and the
 // credential Secret, then drives ensure/ and vm/ over a cached connection.
@@ -135,7 +125,7 @@ func (p *VSphereProvisioner) EnsureHost(ctx context.Context, env *v1alpha1.Neste
 	}
 	result.PoweredOn = true
 
-	address, err := guestAddress(ctx, cloned)
+	address, err := vm.GuestAddress(ctx, cloned)
 	if err == nil {
 		result.Address = address
 	}
@@ -203,89 +193,45 @@ func (p *VSphereProvisioner) hostSizing(ctx context.Context, env *v1alpha1.Neste
 
 // leaseCapacity reads spec.vcpus and spec.memory (GiB) from the Lease.
 func (p *VSphereProvisioner) leaseCapacity(ctx context.Context, env *v1alpha1.NestedEnvironment) (int, int, error) {
-	lease, err := p.lease(ctx, env)
+	target, err := p.target(ctx, env)
 	if err != nil {
 		return 0, 0, err
 	}
-	vcpus, _, _ := unstructured.NestedInt64(lease.Object, "spec", "vcpus")
-	memory, _, _ := unstructured.NestedInt64(lease.Object, "spec", "memory")
-	return int(vcpus), int(memory), nil
+	return target.VCPUs, target.MemoryGiB, nil
 }
 
-func (p *VSphereProvisioner) lease(ctx context.Context, env *v1alpha1.NestedEnvironment) (*unstructured.Unstructured, error) {
-	if p.Client == nil {
-		return nil, fmt.Errorf("vms: no client configured")
+// target resolves the lease and Secret once, for every call that needs them.
+func (p *VSphereProvisioner) target(ctx context.Context, env *v1alpha1.NestedEnvironment) (vsphere.Target, error) {
+	leaseNS := env.Spec.Lease.Namespace
+	if leaseNS == "" {
+		leaseNS = env.Namespace
 	}
-	ns := env.Spec.Lease.Namespace
-	if ns == "" {
-		ns = env.Namespace
-	}
-	lease := &unstructured.Unstructured{}
-	lease.SetGroupVersionKind(LeaseGVK)
-	if err := p.Client.Get(ctx, types.NamespacedName{Name: env.Spec.Lease.Name, Namespace: ns}, lease); err != nil {
-		return nil, fmt.Errorf("vms: get lease %s/%s: %w", ns, env.Spec.Lease.Name, err)
-	}
-	return lease, nil
+	return vsphere.Resolve(ctx, p.Client, env.Spec.Lease.Name, leaseNS,
+		env.Spec.CredentialsSecret.Name, env.Namespace)
 }
 
-// endpoint resolves the hosting vCenter from the Lease: status.server, falling
-// back to the first pool for multi-pool leases.
 func (p *VSphereProvisioner) endpoint(ctx context.Context, env *v1alpha1.NestedEnvironment) (string, error) {
-	lease, err := p.lease(ctx, env)
+	target, err := p.target(ctx, env)
 	if err != nil {
 		return "", err
 	}
-	server, _, _ := unstructured.NestedString(lease.Object, "status", "server")
-	if server == "" {
-		pools, _, _ := unstructured.NestedSlice(lease.Object, "status", "poolInfo")
-		if len(pools) > 0 {
-			if m, ok := pools[0].(map[string]any); ok {
-				server, _, _ = unstructured.NestedString(m, "server")
-			}
-		}
-	}
-	if server == "" || server == "pending" {
-		return "", fmt.Errorf("%w: lease %q has server %q", ErrLeasePending, env.Spec.Lease.Name, server)
-	}
-	return server, nil
+	return target.Config.URL, nil
 }
 
-// datastore is the lease's datastore, which the Ansible pins on the clone
-// (esxinested.yml:44 sets datastore: {{ vc_datastore }}).
-func (p *VSphereProvisioner) datastore(ctx context.Context, env *v1alpha1.NestedEnvironment) (string, error) {
-	lease, err := p.lease(ctx, env)
-	if err != nil {
-		return "", err
-	}
-	ds, _, _ := unstructured.NestedString(lease.Object, "status", "topology", "datastore")
-	if ds == "" {
-		pools, _, _ := unstructured.NestedSlice(lease.Object, "status", "poolInfo")
-		if len(pools) > 0 {
-			if m, ok := pools[0].(map[string]any); ok {
-				ds, _, _ = unstructured.NestedString(m, "topology", "datastore")
-			}
-		}
-	}
-	// Empty is allowed: the clone then lands on the template's datastore.
-	return path.Base(strings.TrimSuffix(ds, "/")), nil
-}
-
-// credentials reads the Secret the spec names: keys username and password, the
-// cloud-provider-vSphere contract.
 func (p *VSphereProvisioner) credentials(ctx context.Context, env *v1alpha1.NestedEnvironment) (string, string, error) {
-	if p.Client == nil {
-		return "", "", fmt.Errorf("vms: no client configured")
+	target, err := p.target(ctx, env)
+	if err != nil {
+		return "", "", err
 	}
-	var secret corev1.Secret
-	if err := p.Client.Get(ctx, types.NamespacedName{Name: env.Spec.CredentialsSecret.Name, Namespace: env.Namespace}, &secret); err != nil {
-		return "", "", fmt.Errorf("vms: get secret %q: %w", env.Spec.CredentialsSecret.Name, err)
+	return target.Config.Username, target.Config.Password, nil
+}
+
+func (p *VSphereProvisioner) datastore(ctx context.Context, env *v1alpha1.NestedEnvironment) (string, error) {
+	target, err := p.target(ctx, env)
+	if err != nil {
+		return "", err
 	}
-	user := string(secret.Data["username"])
-	password := string(secret.Data["password"])
-	if user == "" || password == "" {
-		return "", "", fmt.Errorf("vms: secret %q must set username and password", env.Spec.CredentialsSecret.Name)
-	}
-	return user, password, nil
+	return target.Datastore, nil
 }
 
 // connect returns a cached client for this environment's vCenter.
@@ -300,24 +246,16 @@ func (p *VSphereProvisioner) connectWithConfig(ctx context.Context, env *v1alpha
 	if p.Cache == nil {
 		return nil, vsphere.Config{}, fmt.Errorf("vms: no vCenter cache configured")
 	}
-	server, err := p.endpoint(ctx, env)
+	target, err := p.target(ctx, env)
 	if err != nil {
 		return nil, vsphere.Config{}, err
 	}
-	user, password, err := p.credentials(ctx, env)
-	if err != nil {
-		return nil, vsphere.Config{}, err
-	}
-	cfg := configFor(server, user, password)
+	cfg := target.Config
 	c, err := p.Cache.Get(ctx, cfg)
 	if err != nil {
 		return nil, cfg, p.maybeAuth(ctx, cfg, err)
 	}
 	return c, cfg, nil
-}
-
-func configFor(server, user, password string) vsphere.Config {
-	return vsphere.Config{URL: server, Username: user, Password: password, Insecure: true}
 }
 
 // maybeAuth drops a cached connection when the failure looks like an
@@ -363,18 +301,6 @@ func clusterForHost(top *platform.Topology, host string) string {
 		return top.Clusters[0]
 	}
 	return ""
-}
-
-// guestAddress returns the VM's IPv4 address, or an error when it has none yet.
-func guestAddress(ctx context.Context, vmObj *object.VirtualMachine) (string, error) {
-	var props mo.VirtualMachine
-	if err := vmObj.Properties(ctx, vmObj.Reference(), []string{"guest.ipAddress"}, &props); err != nil {
-		return "", err
-	}
-	if props.Guest == nil || props.Guest.IpAddress == "" {
-		return "", fmt.Errorf("vm: %q has no guest address yet", vmObj.Name())
-	}
-	return props.Guest.IpAddress, nil
 }
 
 // TemplateName is the inventory name of the template to clone, matching what the

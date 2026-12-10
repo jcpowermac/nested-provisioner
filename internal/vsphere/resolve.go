@@ -1,0 +1,90 @@
+package vsphere
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path"
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+// LeaseGVK is the vsphere-capacity-manager Lease. Reading it as unstructured
+// keeps this operator off another operator's API package, so the two can move
+// independently.
+var LeaseGVK = schema.GroupVersionKind{
+	Group: "vspherecapacitymanager.splat.io", Version: "v1", Kind: "Lease",
+}
+
+// ErrLeasePending means the Lease exists but has not been fulfilled yet.
+var ErrLeasePending = errors.New("vsphere: lease is not fulfilled yet")
+
+// Target is everything needed to reach the leased vCenter for one environment.
+type Target struct {
+	Config Config
+	// Datastore is the lease's datastore basename, empty when the lease does not
+	// name one (the clone then uses the template's).
+	Datastore string
+	// VCPUs and MemoryGiB are the lease's total capacity, for dividing per host.
+	VCPUs     int
+	MemoryGiB int
+}
+
+// Resolve reads the environment's Lease and credential Secret and returns the
+// connection target. A lease that has not been fulfilled is ErrLeasePending,
+// which callers treat as transient rather than as a failure.
+func Resolve(ctx context.Context, c client.Client, leaseName, leaseNamespace, secretName, secretNamespace string) (Target, error) {
+	if c == nil {
+		return Target{}, fmt.Errorf("vsphere: no client configured")
+	}
+	if leaseNamespace == "" {
+		leaseNamespace = secretNamespace
+	}
+
+	lease := &unstructured.Unstructured{}
+	lease.SetGroupVersionKind(LeaseGVK)
+	if err := c.Get(ctx, types.NamespacedName{Name: leaseName, Namespace: leaseNamespace}, lease); err != nil {
+		return Target{}, fmt.Errorf("vsphere: get lease %s/%s: %w", leaseNamespace, leaseName, err)
+	}
+
+	server, _, _ := unstructured.NestedString(lease.Object, "status", "server")
+	datastore, _, _ := unstructured.NestedString(lease.Object, "status", "topology", "datastore")
+	if pools, _, _ := unstructured.NestedSlice(lease.Object, "status", "poolInfo"); len(pools) > 0 {
+		if m, ok := pools[0].(map[string]any); ok {
+			if server == "" {
+				server, _, _ = unstructured.NestedString(m, "server")
+			}
+			if datastore == "" {
+				datastore, _, _ = unstructured.NestedString(m, "topology", "datastore")
+			}
+		}
+	}
+	if server == "" || server == "pending" {
+		return Target{}, fmt.Errorf("%w: lease %q has server %q", ErrLeasePending, leaseName, server)
+	}
+
+	vcpus, _, _ := unstructured.NestedInt64(lease.Object, "spec", "vcpus")
+	memory, _, _ := unstructured.NestedInt64(lease.Object, "spec", "memory")
+
+	var secret corev1.Secret
+	if err := c.Get(ctx, types.NamespacedName{Name: secretName, Namespace: secretNamespace}, &secret); err != nil {
+		return Target{}, fmt.Errorf("vsphere: get secret %q: %w", secretName, err)
+	}
+	user := string(secret.Data["username"])
+	password := string(secret.Data["password"])
+	if user == "" || password == "" {
+		return Target{}, fmt.Errorf("vsphere: secret %q must set username and password", secretName)
+	}
+
+	return Target{
+		Config:    Config{URL: server, Username: user, Password: password, Insecure: true},
+		Datastore: path.Base(strings.TrimSuffix(datastore, "/")),
+		VCPUs:     int(vcpus),
+		MemoryGiB: int(memory),
+	}, nil
+}
