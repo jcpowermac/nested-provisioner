@@ -170,6 +170,104 @@ func autoStartMatches(current, want *vimtypes.AutoStartDefaults) bool {
 		current.StopAction == want.StopAction
 }
 
+// NicTypeVmotion is the VirtualNicManager nic type that carries vMotion
+// traffic.
+const NicTypeVmotion = "vmotion"
+
+// MaintenanceExitTimeoutSeconds is how long vCenter may take to evacuate a host
+// out of maintenance mode. The Ansible passes 3600 (addhosts_vcenter.yml:192).
+const MaintenanceExitTimeoutSeconds int32 = 3600
+
+// EnsureHostVmotion selects a vmkernel device for vMotion traffic, writing only
+// when the host does not already carry it there.
+//
+// vmk0 is the management vmkernel on vSwitch0's "Management Network"
+// portgroup, and it is the only vmkernel a freshly added nested host has
+// (addhosts_vcenter.yml:178-190).
+func EnsureHostVmotion(ctx context.Context, host *object.HostSystem, device string) (bool, error) {
+	cm, err := hostConfigManager(ctx, host)
+	if err != nil {
+		return false, err
+	}
+	if cm.VirtualNicManager == nil {
+		return false, fmt.Errorf("ensure: host %q has no virtual NIC manager", host.Name())
+	}
+	manager := object.NewHostVirtualNicManager(host.Client(), *cm.VirtualNicManager, host.Reference())
+	selected, err := selectVmotionVnic(ctx, manager, device)
+	if err != nil {
+		return false, fmt.Errorf("ensure: host %q: %w", host.Name(), err)
+	}
+	return selected, nil
+}
+
+// vnicSelector is the part of object.HostVirtualNicManager vMotion needs.
+type vnicSelector interface {
+	Info(context.Context) (*vimtypes.HostVirtualNicManagerInfo, error)
+	SelectVnic(ctx context.Context, nicType string, device string) error
+}
+
+// selectVmotionVnic reports whether it had to select device for vMotion traffic.
+func selectVmotionVnic(ctx context.Context, manager vnicSelector, device string) (bool, error) {
+	info, err := manager.Info(ctx)
+	if err != nil {
+		return false, fmt.Errorf("virtual NIC manager: %w", err)
+	}
+	selected, err := vnicSelected(info, NicTypeVmotion, device)
+	if err != nil {
+		return false, err
+	}
+	if selected {
+		return false, nil
+	}
+	if err := manager.SelectVnic(ctx, NicTypeVmotion, device); err != nil {
+		return false, fmt.Errorf("select %s for %s traffic: %w", device, NicTypeVmotion, err)
+	}
+	return true, nil
+}
+
+// vnicSelected reports whether device already carries traffic of nicType.
+// SelectedVnic holds the *candidate* keys, not device names, so the device is
+// matched to its candidate before the keys are compared.
+func vnicSelected(info *vimtypes.HostVirtualNicManagerInfo, nicType, device string) (bool, error) {
+	if info == nil {
+		return false, fmt.Errorf("the host reported no virtual NIC configuration")
+	}
+	for _, config := range info.NetConfig {
+		if config.NicType != nicType {
+			continue
+		}
+		for _, candidate := range config.CandidateVnic {
+			if candidate.Device == device {
+				return slices.Contains(config.SelectedVnic, candidate.Key), nil
+			}
+		}
+		return false, fmt.Errorf("%s is not a candidate for %s traffic", device, nicType)
+	}
+	return false, fmt.Errorf("the host supports no %s traffic", nicType)
+}
+
+// EnsureHostNotInMaintenance takes a host out of maintenance mode. A host in
+// maintenance runs no VMs, so every placement the installer asks for would
+// fail; the Ansible exits maintenance once the host settings are applied
+// (addhosts_vcenter.yml:192-199).
+func EnsureHostNotInMaintenance(ctx context.Context, host *object.HostSystem) (bool, error) {
+	var props mo.HostSystem
+	if err := host.Properties(ctx, host.Reference(), []string{"runtime.inMaintenanceMode"}, &props); err != nil {
+		return false, fmt.Errorf("ensure: maintenance state of host %q: %w", host.Name(), err)
+	}
+	if !props.Runtime.InMaintenanceMode {
+		return false, nil
+	}
+	task, err := host.ExitMaintenanceMode(ctx, MaintenanceExitTimeoutSeconds)
+	if err != nil {
+		return false, fmt.Errorf("ensure: exit maintenance mode on host %q: %w", host.Name(), err)
+	}
+	if err := task.Wait(ctx); err != nil {
+		return false, fmt.Errorf("ensure: wait for host %q to leave maintenance mode: %w", host.Name(), err)
+	}
+	return true, nil
+}
+
 // RescanHba rescans a host's host bus adapters and refreshes its storage
 // inventory. The Ansible rescans before it looks for the disk to format
 // (addhosts_vcenter.yml:141-145): a freshly added host can be missing the disk

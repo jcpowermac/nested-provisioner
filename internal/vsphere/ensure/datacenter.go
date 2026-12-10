@@ -47,13 +47,13 @@ func EnsureDatacenter(ctx context.Context, rt soap.RoundTripper, f *find.Finder,
 			return false, fmt.Errorf("ensure: object %q exists and is a %s, not a datacenter", name, dc.Reference().Type)
 		}
 		return false, nil
-	} else if !isNotFound(err) {
+	} else if !IsNotFound(err) {
 		return false, fmt.Errorf("ensure: look up datacenter %q: %w", name, err)
 	}
 	for _, candidate := range []string{"/" + name, name} {
 		if _, err := f.Folder(ctx, candidate); err == nil {
 			return false, fmt.Errorf("ensure: object %q exists at the inventory root and is not a datacenter", name)
-		} else if !isNotFound(err) {
+		} else if !IsNotFound(err) {
 			return false, fmt.Errorf("ensure: look up %q: %w", candidate, err)
 		}
 	}
@@ -91,7 +91,7 @@ func EnsureFolder(ctx context.Context, rt soap.RoundTripper, f *find.Finder, dat
 	folderPath := "vm/" + name
 	if _, err := f.Folder(ctx, folderPath); err == nil {
 		return false, nil
-	} else if !isNotFound(err) {
+	} else if !IsNotFound(err) {
 		return false, fmt.Errorf("ensure: look up folder %q: %w", folderPath, err)
 	}
 
@@ -120,7 +120,7 @@ func isAlreadyExists(err error) bool {
 }
 
 // isNotFound reports whether the finder could not resolve the object.
-func isNotFound(err error) bool {
+func IsNotFound(err error) bool {
 	var notFound *find.NotFoundError
 	var defNotFound *find.DefaultNotFoundError
 	return errors.As(err, &notFound) || errors.As(err, &defNotFound)

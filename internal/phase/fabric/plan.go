@@ -158,12 +158,17 @@ type DvsPlan struct {
 	Name       string
 }
 
-// DvsPlans lists one switch per distinct datacenter, named as the Ansible names
-// it: dvSwitch-nested-<datacenter> (dvs_hosts_vcenter.yml:28).
+// DvsName is the switch name for a datacenter, as the Ansible names it:
+// dvSwitch-nested-<datacenter> (dvs_hosts_vcenter.yml:28).
+func DvsName(datacenter string) string {
+	return "dvSwitch-nested-" + datacenter
+}
+
+// DvsPlans lists one switch per distinct datacenter.
 func DvsPlans(top *platform.Topology) []DvsPlan {
 	out := make([]DvsPlan, 0, len(top.Datacenters))
 	for _, dc := range top.Datacenters {
-		out = append(out, DvsPlan{Datacenter: dc, Name: "dvSwitch-nested-" + dc})
+		out = append(out, DvsPlan{Datacenter: dc, Name: DvsName(dc)})
 	}
 	return out
 }

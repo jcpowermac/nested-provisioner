@@ -22,6 +22,7 @@ import (
 	"fmt"
 
 	"github.com/vmware/govmomi/find"
+	"github.com/vmware/govmomi/object"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/jcpowermac/nested-provisioner/api/v1alpha1"
@@ -137,13 +138,21 @@ var HostAutoStartDefaults = ensure.AutoStartSpec{
 	WaitForHeartbeat: true,
 }
 
+// ManagementVmkernel is the vmkernel a nested host carries when it is added: on
+// vSwitch0's "Management Network" portgroup, and the one the Ansible selects for
+// vMotion (addhosts_vcenter.yml:178-190).
+const ManagementVmkernel = "vmk0"
+
 // EnsureHostConfig converges the per-host settings the datastore step depends on:
 // the power policy, the auto-start defaults and a fresh HBA inventory.
 //
 // The Ansible does all three between adding the hosts and formatting their
 // datastores (addhosts_vcenter.yml:115-145), and the rescan is the reason: a
 // freshly added host can be missing the disk its data VMDK was attached as, so
-// the datastore step would find nothing to format.
+// the datastore step would find nothing to format. It then enables vMotion and
+// exits maintenance mode (addhosts_vcenter.yml:178-199), which is why both live
+// here: a host left in maintenance runs no VMs, and every later step assumes it
+// can.
 func (f *VSphereFabric) EnsureHostConfig(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error) {
 	c, err := f.connect(ctx, env)
 	if err != nil {
@@ -183,6 +192,14 @@ func (f *VSphereFabric) EnsureHostConfig(ctx context.Context, env *v1alpha1.Nest
 			return objects, fmt.Errorf("fabric: storage system of host %q: %w", plan.Address, err)
 		}
 		if err := ensure.RescanHba(ctx, storage); err != nil {
+			return objects, err
+		}
+		// vMotion then maintenance, in the Ansible's order: the vmkernel has to
+		// be selectable while the host is still the way it was added.
+		if _, err := ensure.EnsureHostVmotion(ctx, host, ManagementVmkernel); err != nil {
+			return objects, err
+		}
+		if _, err := ensure.EnsureHostNotInMaintenance(ctx, host); err != nil {
 			return objects, err
 		}
 		objects = append(objects, Object("HostSystem", plan.Address))
@@ -235,12 +252,63 @@ func (f *VSphereFabric) EnsureDvs(ctx context.Context, env *v1alpha1.NestedEnvir
 			Datacenter: plan.Datacenter,
 			Name:       plan.Name,
 			MTU:        9000, // the failure domains assume jumbo frames
-			Version:    "6.6.0",
-			Uplinks:    1,
+			// Not the Ansible's 6.6.0: a switch pinned that low advertises an
+			// embeddedEsx 6.6 compatibility envelope and refuses our ESXi 8 hosts
+			// with "A specified parameter was not correct: spec.vmwareSetting".
+			// Empty asks the vCenter for its own default version.
+			Version: "",
+			Uplinks: 1,
 		}); err != nil {
 			return objects, err
 		}
 		objects = append(objects, Object("Dvs", plan.Name))
+	}
+	return objects, nil
+}
+
+// EnsureDvsHosts joins each host to its datacenter's distributed switch with
+// vmnic1 as the uplink (dvs_hosts_vcenter.yml:40-52). The installer's failure
+// domains place the VMs on that switch, so a host that is not a member has no
+// network to place them on.
+func (f *VSphereFabric) EnsureDvsHosts(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error) {
+	c, err := f.connect(ctx, env)
+	if err != nil {
+		return nil, err
+	}
+	var objects []v1alpha1.ObservedObject
+	for _, plan := range HostPlans(top, HostAddresses(env)) {
+		if plan.Address == "" {
+			return objects, fmt.Errorf("%w: host %q has no address yet", ensure.ErrNotReady, plan.Name)
+		}
+		finder, err := c.FinderAt(ctx, plan.Datacenter)
+		if err != nil {
+			return objects, err
+		}
+		host, err := ensure.HostSystemOf(ctx, finder, plan.Address)
+		if err != nil {
+			return objects, err
+		}
+		// A host still connecting has no proxy switch to add, and asking would
+		// fail the whole reconcile for a host that is simply booting.
+		connected, err := ensure.HostConnected(ctx, host)
+		if err != nil {
+			return objects, err
+		}
+		if !connected {
+			return objects, fmt.Errorf("%w: host %q", ensure.ErrNotReady, plan.Address)
+		}
+		network, err := finder.Network(ctx, DvsName(plan.Datacenter))
+		if err != nil {
+			return objects, fmt.Errorf("fabric: dvswitch %q for host %q: %w", DvsName(plan.Datacenter), plan.Address, err)
+		}
+		dvs, ok := network.(*object.DistributedVirtualSwitch)
+		if !ok {
+			return objects, fmt.Errorf("fabric: %q is not a dvswitch", DvsName(plan.Datacenter))
+		}
+		if _, err := ensure.EnsureDvsHostMember(ctx, dvs, host, []string{ensure.UplinkPnic}); err != nil {
+			return objects, err
+		}
+		objects = append(objects, Object("DvsHostMember", plan.Address))
 	}
 	return objects, nil
 }
@@ -386,6 +454,38 @@ func (f *VSphereFabric) DeleteStep(ctx context.Context, env *v1alpha1.NestedEnvi
 	case "portgroups":
 		for _, plan := range PortGroupPlans(topOf(scope)) {
 			if err := ensure.DeletePortGroup(ctx, c.Client, c.Finder(), plan.Name); err != nil {
+				return err
+			}
+		}
+	case "dvs host":
+		// The reference removes the host members before it deletes the switch.
+		for _, plan := range HostPlans(topOf(scope), HostAddresses(env)) {
+			if plan.Address == "" {
+				continue
+			}
+			finder, err := c.FinderAt(ctx, plan.Datacenter)
+			if err != nil {
+				return err
+			}
+			network, err := finder.Network(ctx, DvsName(plan.Datacenter))
+			if err != nil {
+				if ensure.IsNotFound(err) {
+					continue // the switch is gone, so the host is not a member of it
+				}
+				return err
+			}
+			dvs, ok := network.(*object.DistributedVirtualSwitch)
+			if !ok {
+				continue
+			}
+			host, err := finder.HostSystem(ctx, plan.Address)
+			if err != nil {
+				if ensure.IsNotFound(err) {
+					continue // a removed host is not a switch member either
+				}
+				return err
+			}
+			if err := ensure.DeleteDvsHostMember(ctx, dvs, host); err != nil {
 				return err
 			}
 		}

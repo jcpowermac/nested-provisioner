@@ -83,7 +83,7 @@ func EnsureCluster(ctx context.Context, rt soap.RoundTripper, f *find.Finder, sp
 			}
 		}
 		return false, nil
-	} else if !isNotFound(err) {
+	} else if !IsNotFound(err) {
 		return false, fmt.Errorf("ensure: look up cluster %q: %w", lookup, err)
 	}
 	hostFolder, err := dc.Folders(ctx)

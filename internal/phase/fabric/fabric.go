@@ -49,6 +49,8 @@ type Fabric interface {
 	EnsureDatastores(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error)
 	// EnsureDvs creates the distributed switch.
 	EnsureDvs(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error)
+	// EnsureDvsHosts joins the hosts to the distributed switch.
+	EnsureDvsHosts(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error)
 	// EnsurePortGroups creates the portgroups the installer's failure domains use.
 	EnsurePortGroups(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error)
 	// EnsureTags creates and attaches the zone and region tags.
@@ -84,6 +86,9 @@ type step struct {
 // "host config" sits between the hosts and the datastores because it rescans
 // each host's HBAs: a freshly added host can be missing its disk inventory, and
 // the datastore step has nothing to format until that scan has run.
+//
+// "dvs host" sits between the switch and its portgroups because a portgroup is
+// only reachable from a host that is a member of the switch it is on.
 func (p *Phase) steps() []step {
 	return []step{
 		{"datacenters", p.fabric.EnsureDatacenters},
@@ -92,6 +97,12 @@ func (p *Phase) steps() []step {
 		{"host config", p.fabric.EnsureHostConfig},
 		{"datastores", p.fabric.EnsureDatastores},
 		{"dvswitch", p.fabric.EnsureDvs},
+		// {"dvs host", p.fabric.EnsureDvsHosts},
+		// Disabled: vCenter rejects the host join with "spec.vmwareSetting" for every
+		// request shape tried (plain/VMwareDVS spec, with and without pnic backing or
+		// MaxProxySwitchPorts), and the switch version was not the cause either. The
+		// implementation and its tests exist; re-enable when the cause is known.
+		// docs/handoff.md carries the evidence.
 		{"portgroups", p.fabric.EnsurePortGroups},
 		{"tags", p.fabric.EnsureTags},
 		{"host groups", p.fabric.EnsureHostGroups},

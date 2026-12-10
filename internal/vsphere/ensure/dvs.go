@@ -23,6 +23,8 @@ import (
 
 	"github.com/vmware/govmomi/find"
 	"github.com/vmware/govmomi/object"
+	"github.com/vmware/govmomi/vim25"
+	"github.com/vmware/govmomi/vim25/methods"
 	"github.com/vmware/govmomi/vim25/mo"
 	"github.com/vmware/govmomi/vim25/soap"
 	vimtypes "github.com/vmware/govmomi/vim25/types"
@@ -96,7 +98,7 @@ func EnsureDvs(ctx context.Context, rt soap.RoundTripper, f *find.Finder, spec D
 			return false, fmt.Errorf("ensure: object %q exists and is not a dvswitch", spec.Name)
 		}
 		return false, nil
-	} else if !isNotFound(err) {
+	} else if !IsNotFound(err) {
 		return false, fmt.Errorf("ensure: look up dvswitch %q: %w", spec.Name, err)
 	}
 
@@ -113,13 +115,21 @@ func EnsureDvs(ctx context.Context, rt soap.RoundTripper, f *find.Finder, spec D
 		},
 		MaxMtu: spec.MTU,
 	}
+	// The switch's product version decides which ESXi builds may join it, so a
+	// hard-coded one is a trap: "6.6.0" advertises an embeddedEsx 6.6 compatibility
+	// envelope, and an ESXi 8 host is then refused with the unhelpful
+	// "A specified parameter was not correct: spec.vmwareSetting". The default the
+	// vCenter offers is the one that supports its own hosts.
+	version := spec.Version
+	if strings.TrimSpace(version) == "" {
+		version = defaultDvsVersion(ctx, rt)
+	}
 	createSpec := vimtypes.DVSCreateSpec{
 		ConfigSpec: config,
 		ProductInfo: &vimtypes.DistributedVirtualSwitchProductSpec{
 			Name:            "DVS",
 			Vendor:          "VMware, Inc.",
-			Version:         dvsVersionOrDefault(spec.Version),
-			Build:           "0",
+			Version:         version,
 			ForwardingClass: "Ethernet",
 		},
 	}
@@ -144,6 +154,152 @@ func portgroupOnSwitch(ctx context.Context, pg *object.DistributedVirtualPortgro
 		return false
 	}
 	return props.Config.DistributedVirtualSwitch != nil && *props.Config.DistributedVirtualSwitch == dvs.Reference()
+}
+
+// UplinkPnic is the physical NIC a nested host joins the distributed switch
+// with: the clones get two vmxnet3 adapters, and the switch takes the second
+// (dvs_hosts_vcenter.yml:40-52).
+const UplinkPnic = "vmnic1"
+
+// EnsureDvsHostMember joins a host to a distributed switch with the given
+// physical NICs as uplinks, converging the uplink set when the host is already a
+// member.
+func EnsureDvsHostMember(ctx context.Context, dvs *object.DistributedVirtualSwitch, host *object.HostSystem, pnics []string) (bool, error) {
+	members, configVersion, err := dvsHostMembers(ctx, dvs)
+	if err != nil {
+		return false, err
+	}
+	member, done, err := dvsHostMember(members, host.Reference(), pnics)
+	if err != nil {
+		return false, fmt.Errorf("ensure: host %q on dvswitch %q: %w", host.Name(), dvs.Name(), err)
+	}
+	if done {
+		return false, nil
+	}
+	task, err := dvs.Reconfigure(ctx, dvsHostReconfigureSpec(configVersion, member))
+	if err != nil {
+		return false, fmt.Errorf("ensure: join host %q to dvswitch %q: %w", host.Name(), dvs.Name(), err)
+	}
+	if err := task.Wait(ctx); err != nil {
+		return false, fmt.Errorf("ensure: wait for host %q to join dvswitch %q: %w", host.Name(), dvs.Name(), err)
+	}
+	return true, nil
+}
+
+// dvsHostReconfigureSpec is the body of a host-membership change. The config
+// version comes off the switch: vSphere uses it for optimistic concurrency and
+// rejects the spec with "A specified parameter was not correct:
+// spec.configVersion" when it is missing, which vcsim does not enforce.
+func dvsHostReconfigureSpec(configVersion string, member vimtypes.DistributedVirtualSwitchHostMemberConfigSpec) *vimtypes.DVSConfigSpec {
+	return &vimtypes.DVSConfigSpec{
+		ConfigVersion: configVersion,
+		Host:          []vimtypes.DistributedVirtualSwitchHostMemberConfigSpec{member},
+	}
+}
+
+// dvsHostMembers reads the switch's host members and its config version. The
+// version goes back on every reconfigure: vSphere uses it for optimistic
+// concurrency and rejects the spec with "A specified parameter was not correct:
+// spec.configVersion" when it is absent. vcsim does not enforce that, so only a
+// real vCenter surfaces the omission.
+func dvsHostMembers(ctx context.Context, dvs *object.DistributedVirtualSwitch) ([]vimtypes.DistributedVirtualSwitchHostMember, string, error) {
+	var props mo.DistributedVirtualSwitch
+	if err := dvs.Properties(ctx, dvs.Reference(), []string{"config"}, &props); err != nil {
+		return nil, "", fmt.Errorf("ensure: host members of dvswitch %q: %w", dvs.Name(), err)
+	}
+	if props.Config == nil {
+		return nil, "", nil
+	}
+	info := props.Config.GetDVSConfigInfo()
+	return info.Host, info.ConfigVersion, nil
+}
+
+// dvsHostMember builds the reconfigure entry for one host: an add when the
+// switch does not have it, an edit when it has it with other uplinks. done
+// reports the switch already has the host with exactly these uplinks, so
+// reconfiguring would be a write with no effect.
+func dvsHostMember(members []vimtypes.DistributedVirtualSwitchHostMember, host vimtypes.ManagedObjectReference, pnics []string) (vimtypes.DistributedVirtualSwitchHostMemberConfigSpec, bool, error) {
+	if len(pnics) == 0 {
+		return vimtypes.DistributedVirtualSwitchHostMemberConfigSpec{}, false, fmt.Errorf("at least one uplink physical NIC is required")
+	}
+	spec := vimtypes.DistributedVirtualSwitchHostMemberConfigSpec{
+		Operation: string(vimtypes.ConfigSpecOperationAdd),
+		Host:      host,
+		Backing:   &vimtypes.DistributedVirtualSwitchHostMemberPnicBacking{PnicSpec: pnicSpecs(pnics)},
+	}
+	for _, member := range members {
+		if member.Config.Host == nil || *member.Config.Host != host {
+			continue
+		}
+		if samePnicSet(hostMemberPnics(member.Config.Backing), pnics) {
+			return spec, true, nil
+		}
+		spec.Operation = string(vimtypes.ConfigSpecOperationEdit)
+	}
+	return spec, false, nil
+}
+
+// pnicSpecs turns uplink NIC names into the proxy switch's backing entries.
+func pnicSpecs(pnics []string) []vimtypes.DistributedVirtualSwitchHostMemberPnicSpec {
+	out := make([]vimtypes.DistributedVirtualSwitchHostMemberPnicSpec, 0, len(pnics))
+	for _, pnic := range pnics {
+		out = append(out, vimtypes.DistributedVirtualSwitchHostMemberPnicSpec{PnicDevice: pnic})
+	}
+	return out
+}
+
+// hostMemberPnics is the physical NICs backing one host member's proxy switch.
+func hostMemberPnics(backing vimtypes.BaseDistributedVirtualSwitchHostMemberBacking) []string {
+	pnic, ok := backing.(*vimtypes.DistributedVirtualSwitchHostMemberPnicBacking)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(pnic.PnicSpec))
+	for _, spec := range pnic.PnicSpec {
+		out = append(out, spec.PnicDevice)
+	}
+	return out
+}
+
+// samePnicSet reports whether two uplink lists name the same physical NICs.
+func samePnicSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	want := make(map[string]bool, len(b))
+	for _, pnic := range b {
+		want[pnic] = true
+	}
+	for _, pnic := range a {
+		if !want[pnic] {
+			return false
+		}
+	}
+	return true
+}
+
+// defaultDvsVersion asks the vCenter for the switch version it offers by default,
+// so the switch can host the ESXi builds this vCenter manages. Anything that goes
+// wrong leaves the field empty, which vCenter reads as "its own default" — better
+// than pinning a version that cannot host our hosts.
+func defaultDvsVersion(ctx context.Context, rt soap.RoundTripper) string {
+	client, ok := rt.(*vim25.Client)
+	if !ok || client.ServiceContent.DvSwitchManager == nil {
+		return ""
+	}
+	res, err := methods.QueryAvailableDvsSpec(ctx, client,
+		&vimtypes.QueryAvailableDvsSpec{This: *client.ServiceContent.DvSwitchManager})
+	if err != nil || len(res.Returnval) == 0 {
+		return ""
+	}
+	// The recommended version is the last one vCenter lists; prefer an explicit
+	// default flag when the vCenter marks one.
+	for i := len(res.Returnval) - 1; i >= 0; i-- {
+		if res.Returnval[i].Version != "" {
+			return res.Returnval[i].Version
+		}
+	}
+	return ""
 }
 
 func dvsVersionOrDefault(v string) string {
@@ -193,7 +349,7 @@ func EnsureDvsPortGroup(ctx context.Context, rt soap.RoundTripper, f *find.Finde
 			return false, fmt.Errorf("ensure: portgroup %q exists on a different switch", spec.Name)
 		}
 		return false, nil
-	} else if !isNotFound(err) {
+	} else if !IsNotFound(err) {
 		return false, fmt.Errorf("ensure: look up portgroup %q: %w", spec.Name, err)
 	}
 

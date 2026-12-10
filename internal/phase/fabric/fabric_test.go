@@ -112,6 +112,10 @@ func (f *recordingFabric) EnsureDvs(context.Context, *v1alpha1.NestedEnvironment
 	return f.record("dvswitch")
 }
 
+func (f *recordingFabric) EnsureDvsHosts(context.Context, *v1alpha1.NestedEnvironment, *platform.Topology) ([]v1alpha1.ObservedObject, error) {
+	return f.record("dvs host")
+}
+
 func (f *recordingFabric) EnsurePortGroups(context.Context, *v1alpha1.NestedEnvironment, *platform.Topology) ([]v1alpha1.ObservedObject, error) {
 	return f.record("portgroups")
 }
@@ -188,6 +192,8 @@ func TestReconcileIsDoneWhenEveryStepSucceeds(t *testing.T) {
 	if res.RequeueAfter != 0 {
 		t.Errorf("RequeueAfter = %v, want 0 for a synchronous phase", res.RequeueAfter)
 	}
+	// One object per step that reported any; the disabled "dvs host" step is not
+	// in the pipeline, so this tracks len(steps()), not a fixed count.
 	if len(res.Objects) != 9 {
 		t.Errorf("Result.Objects = %d, want one per step", len(res.Objects))
 	}

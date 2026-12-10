@@ -18,6 +18,8 @@ package ensure
 
 import (
 	"context"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/vmware/govmomi/object"
@@ -165,5 +167,189 @@ func TestAutoStartMatchesDetectsEveryDifference(t *testing.T) {
 		if autoStartMatches(&other, current) {
 			t.Errorf("autoStartMatches matched despite a different %s", name)
 		}
+	}
+}
+
+// vcsim models EnterMaintenanceMode and ExitMaintenanceMode against
+// runtime.inMaintenanceMode, so the exit is observable: the flag flips and the
+// second call has nothing to do.
+func TestEnsureHostNotInMaintenanceExitsAndIsIdempotent(t *testing.T) {
+	_, f := startVCSim(t)
+	ctx := context.Background()
+	if _, err := DatacenterByName(ctx, f, "DC0"); err != nil {
+		t.Fatalf("datacenter: %v", err)
+	}
+	host, err := HostSystemOf(ctx, f, "DC0_C0_H0")
+	if err != nil {
+		t.Fatalf("host: %v", err)
+	}
+	task, err := host.EnterMaintenanceMode(ctx, 60, false, nil)
+	if err != nil {
+		t.Fatalf("EnterMaintenanceMode: %v", err)
+	}
+	if err := task.Wait(ctx); err != nil {
+		t.Fatalf("wait for maintenance mode: %v", err)
+	}
+	if inMaintenance(t, ctx, host) != true {
+		t.Fatal("the host is not in maintenance mode after entering it")
+	}
+
+	exited, err := EnsureHostNotInMaintenance(ctx, host)
+	if err != nil {
+		t.Fatalf("EnsureHostNotInMaintenance: %v", err)
+	}
+	if !exited {
+		t.Fatal("EnsureHostNotInMaintenance reported exited=false for a host in maintenance")
+	}
+	if inMaintenance(t, ctx, host) {
+		t.Fatal("the host is still in maintenance mode")
+	}
+
+	again, err := EnsureHostNotInMaintenance(ctx, host)
+	if err != nil {
+		t.Fatalf("second call: %v", err)
+	}
+	if again {
+		t.Fatal("EnsureHostNotInMaintenance is not idempotent")
+	}
+}
+
+func inMaintenance(t *testing.T, ctx context.Context, host *object.HostSystem) bool {
+	t.Helper()
+	var props mo.HostSystem
+	if err := host.Properties(ctx, host.Reference(), []string{"runtime.inMaintenanceMode"}, &props); err != nil {
+		t.Fatalf("maintenance state: %v", err)
+	}
+	return props.Runtime.InMaintenanceMode
+}
+
+// vcsim's model hosts report a "management" NetConfig only: the full ESXi
+// template's "vmotion" entry is not part of the model, and SelectVnicForNicType
+// is not implemented at all. The read path is real, so a host without the nic
+// type fails instead of being reported as configured.
+func TestEnsureHostVmotionFailsWhenTheHostOffersNoVmotionNicType(t *testing.T) {
+	_, f := startVCSim(t)
+	ctx := context.Background()
+	if _, err := DatacenterByName(ctx, f, "DC0"); err != nil {
+		t.Fatalf("datacenter: %v", err)
+	}
+	host, err := HostSystemOf(ctx, f, "DC0_C0_H0")
+	if err != nil {
+		t.Fatalf("host: %v", err)
+	}
+	created, err := EnsureHostVmotion(ctx, host, "vmk0")
+	if err == nil {
+		t.Fatal("EnsureHostVmotion reported success on a host that offers no vmotion nic type")
+	}
+	if created {
+		t.Fatal("EnsureHostVmotion reported created=true for a failed selection")
+	}
+	if want := "supports no " + NicTypeVmotion; !strings.Contains(err.Error(), want) {
+		t.Fatalf("the error does not report the missing nic type (%q): %v", want, err)
+	}
+}
+
+// recordingVnicSelector is the write half of the vMotion step: it records
+// whether SelectVnic was called, which vcsim cannot show.
+type recordingVnicSelector struct {
+	info    vimtypes.HostVirtualNicManagerInfo
+	selects []string
+}
+
+func (r *recordingVnicSelector) Info(context.Context) (*vimtypes.HostVirtualNicManagerInfo, error) {
+	return &r.info, nil
+}
+
+func (r *recordingVnicSelector) SelectVnic(_ context.Context, nicType, device string) error {
+	r.selects = append(r.selects, nicType+"/"+device)
+	return nil
+}
+
+// The write is the point of the step: vmk0 must be selected when nothing is,
+// and left alone when it already carries vMotion.
+func TestSelectVmotionVnicWritesOnlyWhenNeeded(t *testing.T) {
+	ctx := context.Background()
+	manager := &recordingVnicSelector{info: vimtypes.HostVirtualNicManagerInfo{
+		NetConfig: []vimtypes.VirtualNicManagerNetConfig{{
+			NicType:       NicTypeVmotion,
+			CandidateVnic: []vimtypes.HostVirtualNic{vmkVnic(NicTypeVmotion, "vmk0")},
+		}},
+	}}
+
+	selected, err := selectVmotionVnic(ctx, manager, "vmk0")
+	if err != nil {
+		t.Fatalf("selectVmotionVnic: %v", err)
+	}
+	if !selected {
+		t.Fatal("selectVmotionVnic reported nothing to do for an unselected vmk0")
+	}
+	if want := []string{NicTypeVmotion + "/vmk0"}; !reflect.DeepEqual(manager.selects, want) {
+		t.Fatalf("SelectVnic calls = %v, want %v", manager.selects, want)
+	}
+
+	manager.info.NetConfig[0].SelectedVnic = []string{vmkVnic(NicTypeVmotion, "vmk0").Key}
+	manager.selects = nil
+	selected, err = selectVmotionVnic(ctx, manager, "vmk0")
+	if err != nil {
+		t.Fatalf("selectVmotionVnic on a selected device: %v", err)
+	}
+	if selected {
+		t.Fatal("selectVmotionVnic selected an already-selected device")
+	}
+	if len(manager.selects) != 0 {
+		t.Fatalf("selectVmotionVnic wrote when nothing needed changing: %v", manager.selects)
+	}
+}
+
+// vmkVnic is the candidate entry a host reports for a device and nic type.
+func vmkVnic(nicType, device string) vimtypes.HostVirtualNic {
+	return vimtypes.HostVirtualNic{Device: device, Key: nicType + ".key-vim.host.VirtualNic-" + device}
+}
+
+func TestVnicSelected(t *testing.T) {
+	info := &vimtypes.HostVirtualNicManagerInfo{NetConfig: []vimtypes.VirtualNicManagerNetConfig{
+		{
+			NicType: "vmotion",
+			CandidateVnic: []vimtypes.HostVirtualNic{
+				vmkVnic(NicTypeVmotion, "vmk0"),
+				vmkVnic(NicTypeVmotion, "vmk1"),
+			},
+		},
+	}}
+
+	selected, err := vnicSelected(info, NicTypeVmotion, "vmk0")
+	if err != nil {
+		t.Fatalf("vnicSelected: %v", err)
+	}
+	if selected {
+		t.Error("vnicSelected reported an unselected device as selected")
+	}
+
+	info.NetConfig[0].SelectedVnic = []string{vmkVnic(NicTypeVmotion, "vmk1").Key}
+	selected, err = vnicSelected(info, NicTypeVmotion, "vmk0")
+	if err != nil {
+		t.Fatalf("vnicSelected: %v", err)
+	}
+	if selected {
+		t.Error("vnicSelected reported vmk0 as selected while vmk1 carries the traffic")
+	}
+
+	info.NetConfig[0].SelectedVnic = []string{vmkVnic(NicTypeVmotion, "vmk0").Key}
+	selected, err = vnicSelected(info, NicTypeVmotion, "vmk0")
+	if err != nil {
+		t.Fatalf("vnicSelected: %v", err)
+	}
+	if !selected {
+		t.Error("vnicSelected missed the selected device")
+	}
+
+	if _, err := vnicSelected(info, NicTypeVmotion, "vmk9"); err == nil {
+		t.Error("vnicSelected accepted a device the host does not offer")
+	}
+	if _, err := vnicSelected(info, "vsan", "vmk0"); err == nil {
+		t.Error("vnicSelected accepted a nic type the host does not offer")
+	}
+	if _, err := vnicSelected(nil, NicTypeVmotion, "vmk0"); err == nil {
+		t.Error("vnicSelected accepted an empty configuration")
 	}
 }

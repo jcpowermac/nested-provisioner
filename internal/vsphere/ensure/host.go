@@ -94,7 +94,7 @@ func EnsureHost(ctx context.Context, rt soap.RoundTripper, f *find.Finder, spec 
 			return false, fmt.Errorf("%w: host %q", ErrNotReady, spec.Address)
 		}
 		return false, nil
-	} else if !isNotFound(err) {
+	} else if !IsNotFound(err) {
 		return false, fmt.Errorf("ensure: look up host %q: %w", spec.Address, err)
 	}
 

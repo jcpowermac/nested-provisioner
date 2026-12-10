@@ -114,8 +114,7 @@ Expect the first success to take 10-20 minutes: the ESXi OVA is 864 MB, download
 
 ## Not done
 
-- **M3 remainder**: host power policy/autostart, HBA rescan, vMotion vmk0, maintenance-mode exit, NFS
-  mounts, the DVS host uplink join (`vmnic1`). `docs/design.md` Appendix A marks each row's status.
+- **M3 remainder**: NFS mounts. `docs/design.md` Appendix A marks each row's status.
 - **M4** guest-ops certificates (`phase/certs` does not exist).
 - **M5** the GC sweep for leaked environments.
 - **M6** the CI step (the `commands.sh` that creates the CR and waits) — does not exist. Nothing in
@@ -124,6 +123,18 @@ Expect the first success to take 10-20 minutes: the ESXi OVA is 864 MB, download
   this setup.
 - **The image**: builds fine on-cluster (the build reached "Successfully tagged"), but cannot be pushed:
   the registry is disabled. A real deployment needs quay, or a registry with storage.
+- **M3 row 19, the DVS host join is blocked on a vCenter fault** (Appendix A still calls row 19 partial).
+  `dvs.Reconfigure` with a host member add fails on the nested vCenter with
+  `DvsOperationBulkFault` → per-host `InvalidArgument: A specified parameter was not correct:
+  spec.vmwareSetting`. Requests tried, all identical: plain `DVSConfigSpec`; `VMwareDVSConfigSpec`;
+  with and without `DistributedVirtualSwitchHostMemberPnicBacking{vmnic1}`; with `MaxProxySwitchPorts:
+  128`; carrying the switch's own `configVersion`. The host is `connected`, `vmnic1` exists and is on no
+  other switch, the switch has one uplink portgroup and zero host members, and the config version is
+  propagated. govmomi v0.56.2 exposes no `vmwareSetting` field on any DVS type, so the rejected property
+  is not something our spec can set — the next step is to diff our `DVSCreateSpec` against a switch
+  created in the UI (the `ProductInfo` we send is `{Name: DVS, Vendor: VMware, Inc.}` with no Build), or
+  to create the switch through `DVSManager` with a fuller spec. The step is commented out of `steps()`
+  so a blocked row 19 does not wedge every environment; `EnsureDvsHosts` and its tests are in place.
 - **Logging is not usable for debugging** (asked for after the 2026-12-10 session; do this before the
   next on-call rotation). What is wrong, observed first-hand:
   - every ordinary phase failure prints a full controller-runtime stack trace, so the actual message is

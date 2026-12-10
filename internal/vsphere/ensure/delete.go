@@ -35,14 +35,14 @@ import (
 func DeleteDatacenter(ctx context.Context, rt soap.RoundTripper, f *find.Finder, name string) error {
 	dc, err := f.Datacenter(ctx, name)
 	if err != nil {
-		if isNotFound(err) {
+		if IsNotFound(err) {
 			return nil
 		}
 		return fmt.Errorf("ensure: look up datacenter %q: %w", name, err)
 	}
 	task, err := dc.Destroy(ctx)
 	if err != nil {
-		if isNotFound(err) || isAlreadyGone(err) {
+		if IsNotFound(err) || isAlreadyGone(err) {
 			return nil
 		}
 		return fmt.Errorf("ensure: destroy datacenter %q: %w", name, err)
@@ -54,7 +54,7 @@ func DeleteDatacenter(ctx context.Context, rt soap.RoundTripper, f *find.Finder,
 // gave.
 func DeleteCluster(ctx context.Context, rt soap.RoundTripper, f *find.Finder, datacenter, name, fullPath string) error {
 	if _, err := DatacenterByName(ctx, f, datacenter); err != nil {
-		if isNotFound(err) {
+		if IsNotFound(err) {
 			return nil
 		}
 		return fmt.Errorf("ensure: datacenter %q: %w", datacenter, err)
@@ -65,7 +65,7 @@ func DeleteCluster(ctx context.Context, rt soap.RoundTripper, f *find.Finder, da
 	}
 	cluster, err := f.ClusterComputeResource(ctx, lookup)
 	if err != nil {
-		if isNotFound(err) {
+		if IsNotFound(err) {
 			return nil
 		}
 		return fmt.Errorf("ensure: look up cluster %q: %w", lookup, err)
@@ -84,7 +84,7 @@ func DeleteCluster(ctx context.Context, rt soap.RoundTripper, f *find.Finder, da
 func DeleteHost(ctx context.Context, rt soap.RoundTripper, f *find.Finder, address string) error {
 	host, err := f.HostSystem(ctx, address)
 	if err != nil {
-		if isNotFound(err) {
+		if IsNotFound(err) {
 			return nil
 		}
 		return fmt.Errorf("ensure: look up host %q: %w", address, err)
@@ -103,7 +103,7 @@ func DeleteHost(ctx context.Context, rt soap.RoundTripper, f *find.Finder, addre
 func DeleteDvs(ctx context.Context, rt soap.RoundTripper, f *find.Finder, name string) error {
 	network, err := f.Network(ctx, name)
 	if err != nil {
-		if isNotFound(err) {
+		if IsNotFound(err) {
 			return nil
 		}
 		return fmt.Errorf("ensure: look up dvswitch %q: %w", name, err)
@@ -126,7 +126,7 @@ func DeleteDvs(ctx context.Context, rt soap.RoundTripper, f *find.Finder, name s
 func DeletePortGroup(ctx context.Context, rt soap.RoundTripper, f *find.Finder, name string) error {
 	network, err := f.Network(ctx, name)
 	if err != nil {
-		if isNotFound(err) {
+		if IsNotFound(err) {
 			return nil
 		}
 		return fmt.Errorf("ensure: look up portgroup %q: %w", name, err)
@@ -145,17 +145,48 @@ func DeletePortGroup(ctx context.Context, rt soap.RoundTripper, f *find.Finder, 
 	return waitOrGone(ctx, task, "portgroup "+name)
 }
 
+// DeleteDvsHostMember removes a host from a distributed switch. A host that is
+// not a member is already where teardown wants it.
+func DeleteDvsHostMember(ctx context.Context, dvs *object.DistributedVirtualSwitch, host *object.HostSystem) error {
+	members, configVersion, err := dvsHostMembers(ctx, dvs)
+	if err != nil {
+		return err
+	}
+	member := false
+	for _, m := range members {
+		if m.Config.Host != nil && *m.Config.Host == host.Reference() {
+			member = true
+			break
+		}
+	}
+	if !member {
+		return nil
+	}
+	task, err := dvs.Reconfigure(ctx, dvsHostReconfigureSpec(configVersion,
+		vimtypes.DistributedVirtualSwitchHostMemberConfigSpec{
+			Operation: string(vimtypes.ConfigSpecOperationRemove),
+			Host:      host.Reference(),
+		}))
+	if err != nil {
+		if isAlreadyGone(err) {
+			return nil
+		}
+		return fmt.Errorf("ensure: remove host %q from dvswitch %q: %w", host.Name(), dvs.Name(), err)
+	}
+	return waitOrGone(ctx, task, "host "+host.Name()+" leaving dvswitch "+dvs.Name())
+}
+
 // DeleteHostGroup removes a DRS host group.
 func DeleteHostGroup(ctx context.Context, rt soap.RoundTripper, f *find.Finder, datacenter, clusterName, name string) error {
 	if _, err := DatacenterByName(ctx, f, datacenter); err != nil {
-		if isNotFound(err) {
+		if IsNotFound(err) {
 			return nil
 		}
 		return fmt.Errorf("ensure: datacenter %q: %w", datacenter, err)
 	}
 	cluster, err := f.ClusterComputeResource(ctx, clusterName)
 	if err != nil {
-		if isNotFound(err) {
+		if IsNotFound(err) {
 			return nil
 		}
 		return fmt.Errorf("ensure: cluster %q: %w", clusterName, err)
@@ -191,7 +222,7 @@ func DeleteHostGroup(ctx context.Context, rt soap.RoundTripper, f *find.Finder, 
 // success. Teardown retries, and a retry after a lost response must not fail.
 func waitOrGone(ctx context.Context, task *object.Task, what string) error {
 	if err := task.Wait(ctx); err != nil {
-		if isNotFound(err) || isAlreadyGone(err) {
+		if IsNotFound(err) || isAlreadyGone(err) {
 			return nil
 		}
 		return fmt.Errorf("ensure: wait for %s: %w", what, err)
