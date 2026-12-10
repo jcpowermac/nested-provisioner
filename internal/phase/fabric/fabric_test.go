@@ -45,7 +45,7 @@ type recordingFabric struct {
 	calls   []string
 	failAt  string
 	objects int
-	deletes int
+	deletes []string
 	delErr  error
 }
 
@@ -94,8 +94,8 @@ func (f *recordingFabric) EnsureHostGroups(context.Context, *v1alpha1.NestedEnvi
 	return f.record("host groups")
 }
 
-func (f *recordingFabric) Delete(context.Context, *v1alpha1.NestedEnvironment, *controller.DeleteScope) error {
-	f.deletes++
+func (f *recordingFabric) DeleteStep(_ context.Context, _ *v1alpha1.NestedEnvironment, _ *controller.DeleteScope, step string) error {
+	f.deletes = append(f.deletes, step)
 	return f.delErr
 }
 
@@ -170,14 +170,17 @@ func TestReconcileRequiresAnImplementation(t *testing.T) {
 	}
 }
 
-func TestDeleteCallsThroughAndPropagates(t *testing.T) {
+// Teardown must be the exact reverse of creation, enforced by the phase: a
+// datacenter deleted before its clusters wedges on ResourceInUse.
+func TestDeleteRunsTheStepsInReverseOrder(t *testing.T) {
 	e, top := env()
 	f := &recordingFabric{}
 	if err := New(f).Delete(context.Background(), e, &controller.DeleteScope{Environment: e.Name, Topology: top}); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-	if f.deletes != 1 {
-		t.Fatalf("fabric.Delete called %d times, want 1", f.deletes)
+	want := []string{"host groups", "tags", "portgroups", "dvswitch", "datastores", "hosts", "clusters", "datacenters"}
+	if !reflect.DeepEqual(f.deletes, want) {
+		t.Fatalf("delete order = %v, want %v", f.deletes, want)
 	}
 
 	f2 := &recordingFabric{delErr: errors.New("vCenter unreachable")}

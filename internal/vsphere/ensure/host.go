@@ -2,11 +2,13 @@ package ensure
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/vmware/govmomi/find"
 	"github.com/vmware/govmomi/object"
+	"github.com/vmware/govmomi/vim25/mo"
 	"github.com/vmware/govmomi/vim25/soap"
 	vimtypes "github.com/vmware/govmomi/vim25/types"
 )
@@ -58,10 +60,18 @@ func EnsureHost(ctx context.Context, rt soap.RoundTripper, f *find.Finder, spec 
 	}
 
 	// Already a host? Then there is nothing to add, whoever added it.
-	// Already a host? Then there is nothing to add, whichever cluster it is in:
-	// re-running a reconcile must be a no-op rather than a second host entry.
+	// Already a host? Then there is nothing to add, whichever cluster it is in.
+	// But a host that is still connecting is not usable by the next step, and a
+	// nested ESXi takes minutes: report that as transient rather than letting the
+	// datastore step fail against a disconnected host.
 	if existing, err := f.HostSystem(ctx, spec.Address); err == nil {
-		_ = existing
+		connected, err := HostConnected(ctx, existing)
+		if err != nil {
+			return false, err
+		}
+		if !connected {
+			return false, fmt.Errorf("%w: host %q", ErrNotReady, spec.Address)
+		}
 		return false, nil
 	} else if !isNotFound(err) {
 		return false, fmt.Errorf("ensure: look up host %q: %w", spec.Address, err)
@@ -86,9 +96,11 @@ func EnsureHost(ctx context.Context, rt soap.RoundTripper, f *find.Finder, spec 
 			}
 			return false, fmt.Errorf("ensure: add host %q to %q: %w", spec.Address, spec.Cluster, err)
 		}
-		if err := task.Wait(ctx); err != nil {
-			return false, fmt.Errorf("ensure: wait for host %q: %w", spec.Address, err)
-		}
+		// Deliberately not waited on: connecting an ESXi host takes minutes, and a
+		// reconcile must not block (AGENTS.md). The task completes in the
+		// background; the next pass sees the host and gates on its connection
+		// state, which is the real readiness signal.
+		_ = task
 		return true, nil
 	}
 
@@ -103,10 +115,21 @@ func EnsureHost(ctx context.Context, rt soap.RoundTripper, f *find.Finder, spec 
 		}
 		return false, fmt.Errorf("ensure: add standalone host %q: %w", spec.Address, err)
 	}
-	if err := task.Wait(ctx); err != nil {
-		return false, fmt.Errorf("ensure: wait for standalone host %q: %w", spec.Address, err)
-	}
+	_ = task // see above: connecting is asynchronous and the gate handles it
 	return true, nil
+}
+
+// ErrNotReady means the object exists but is not usable yet. Phases treat it as
+// a requeue, never as a failure.
+var ErrNotReady = errors.New("ensure: object is not ready yet")
+
+// HostConnected reports whether a host has finished connecting.
+func HostConnected(ctx context.Context, host *object.HostSystem) (bool, error) {
+	var props mo.HostSystem
+	if err := host.Properties(ctx, host.Reference(), []string{"runtime.connectionState"}, &props); err != nil {
+		return false, fmt.Errorf("ensure: connection state of %q: %w", host.Name(), err)
+	}
+	return props.Runtime.ConnectionState == vimtypes.HostSystemConnectionStateConnected, nil
 }
 
 // HostSystemOf resolves a host by address, for callers that need its datastore

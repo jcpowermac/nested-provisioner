@@ -30,6 +30,10 @@ type VMFSCreator interface {
 	Datastores(ctx context.Context) ([]string, error)
 	// CandidateDisks lists the host's unmounted disks.
 	CandidateDisks(ctx context.Context) ([]VMFSDevice, error)
+	// DatastoreOnDevice returns the datastore already using this device, or ""
+	// when the device is free. It exists so a shared or reused LUN is never
+	// formatted a second time.
+	DatastoreOnDevice(ctx context.Context, canonicalName string) (string, error)
 	// CreateVMFS creates a VMFS datastore with this name on this device.
 	CreateVMFS(ctx context.Context, name, canonicalName string) error
 }
@@ -81,6 +85,16 @@ func EnsureVmfsDatastore(ctx context.Context, creator VMFSCreator, spec VMFSData
 	device, err := SelectDevice(devices, spec.DeviceCTD, spec.MinimumSizeBytes)
 	if err != nil {
 		return false, fmt.Errorf("ensure: datastore %q: %w", spec.Name, err)
+	}
+
+	// Formatting a device that already backs a datastore destroys it.
+	using, err := creator.DatastoreOnDevice(ctx, device.CanonicalName)
+	if err != nil {
+		return false, fmt.Errorf("ensure: check device %q for %q: %w", device.CanonicalName, spec.Name, err)
+	}
+	if using != "" {
+		return false, fmt.Errorf("ensure: device %q already backs datastore %q; refusing to format it for %q",
+			device.CanonicalName, using, spec.Name)
 	}
 
 	if err := creator.CreateVMFS(ctx, spec.Name, device.CanonicalName); err != nil {

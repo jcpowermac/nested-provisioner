@@ -34,8 +34,9 @@ type Fabric interface {
 	EnsureTags(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error)
 	// EnsureHostGroups creates the DRS host groups the zone affinity depends on.
 	EnsureHostGroups(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error)
-	// Delete removes the fabric objects this environment owns.
-	Delete(ctx context.Context, env *v1alpha1.NestedEnvironment, scope *controller.DeleteScope) error
+	// DeleteStep removes the objects of one named step. It must be idempotent and
+	// must tolerate the objects already being gone.
+	DeleteStep(ctx context.Context, env *v1alpha1.NestedEnvironment, scope *controller.DeleteScope, step string) error
 }
 
 // Phase runs the fabric steps in dependency order.
@@ -100,14 +101,19 @@ func (p *Phase) Reconcile(ctx context.Context, env *v1alpha1.NestedEnvironment, 
 	return controller.Result{Objects: objects, Done: true}, nil
 }
 
-// Delete removes the fabric objects. It is one call because the implementation
-// knows the reverse order; the phase does not second-guess it.
+// Delete removes the fabric objects in the reverse of the order they were
+// created. The order is enforced here rather than delegated: deleting a
+// datacenter before its clusters wedges teardown on ResourceInUse, and the
+// finalizer would then hold until the grace period expires.
 func (p *Phase) Delete(ctx context.Context, env *v1alpha1.NestedEnvironment, scope *controller.DeleteScope) error {
 	if p.fabric == nil {
 		return nil
 	}
-	if err := p.fabric.Delete(ctx, env, scope); err != nil {
-		return fmt.Errorf("fabric: delete: %w", err)
+	steps := p.steps()
+	for i := len(steps) - 1; i >= 0; i-- {
+		if err := p.fabric.DeleteStep(ctx, env, scope, steps[i].label); err != nil {
+			return fmt.Errorf("fabric: delete %s: %w", steps[i].label, err)
+		}
 	}
 	return nil
 }

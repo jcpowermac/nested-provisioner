@@ -3,6 +3,10 @@ package ensure
 import (
 	"context"
 	"testing"
+
+	"github.com/vmware/govmomi/object"
+	"github.com/vmware/govmomi/vim25/mo"
+	vimtypes "github.com/vmware/govmomi/vim25/types"
 )
 
 func TestEnsureDvsCreatesWithJumboFrames(t *testing.T) {
@@ -141,5 +145,68 @@ func TestEnsureDvsPortGroupValidatesInput(t *testing.T) {
 	}
 	if _, err := EnsureDvsPortGroup(ctx, c.Client, f, PortGroupSpec{Datacenter: "DC0", Name: "p", Switch: "missing"}); err == nil {
 		t.Error("EnsureDvsPortGroup accepted a missing switch")
+	}
+}
+
+// The deployment portgroup must be untagged: a trunk spec makes the guest tag
+// its own traffic and drops the nested ESXi VMs' untagged frames.
+func TestEnsureDvsPortGroupIsUntaggedNotTrunk(t *testing.T) {
+	c, f := startVCSim(t)
+	ctx := context.Background()
+	if _, err := EnsureDvs(ctx, c.Client, f, DVSSpec{Datacenter: "DC0", Name: "dvSwitch-nested-0"}); err != nil {
+		t.Fatalf("EnsureDvs: %v", err)
+	}
+	if _, err := EnsureDvsPortGroup(ctx, c.Client, f, PortGroupSpec{
+		Datacenter: "DC0", Switch: "dvSwitch-nested-0", Name: "untagged", VLAN: 0,
+	}); err != nil {
+		t.Fatalf("EnsureDvsPortGroup: %v", err)
+	}
+
+	network, err := f.Network(ctx, "untagged")
+	if err != nil {
+		t.Fatalf("network: %v", err)
+	}
+	pg, ok := network.(*object.DistributedVirtualPortgroup)
+	if !ok {
+		t.Fatal("not a distributed portgroup")
+	}
+	var props mo.DistributedVirtualPortgroup
+	if err := pg.Properties(ctx, pg.Reference(), []string{"config.defaultPortConfig"}, &props); err != nil {
+		t.Fatalf("properties: %v", err)
+	}
+	setting, ok := props.Config.DefaultPortConfig.(*vimtypes.VMwareDVSPortSetting)
+	if !ok {
+		t.Fatalf("default port config is %T", props.Config.DefaultPortConfig)
+	}
+	if _, isId := setting.Vlan.(*vimtypes.VmwareDistributedVirtualSwitchVlanIdSpec); !isId {
+		t.Fatalf("VLAN spec is %T, want VlanIdSpec (untagged), not a trunk", setting.Vlan)
+	}
+}
+
+// The switch must carry the MTU the failure domains assume.
+func TestEnsureDvsSetsTheMTU(t *testing.T) {
+	c, f := startVCSim(t)
+	ctx := context.Background()
+	if _, err := EnsureDvs(ctx, c.Client, f, DVSSpec{Datacenter: "DC0", Name: "dvSwitch-mtu", MTU: 9000}); err != nil {
+		t.Fatalf("EnsureDvs: %v", err)
+	}
+	network, err := f.Network(ctx, "dvSwitch-mtu")
+	if err != nil {
+		t.Fatalf("network: %v", err)
+	}
+	dvs, ok := network.(*object.DistributedVirtualSwitch)
+	if !ok {
+		t.Fatal("not a dvswitch")
+	}
+	var props mo.DistributedVirtualSwitch
+	if err := dvs.Properties(ctx, dvs.Reference(), []string{"config"}, &props); err != nil {
+		t.Fatalf("properties: %v", err)
+	}
+	info, ok := props.Config.(*vimtypes.VMwareDVSConfigInfo)
+	if !ok {
+		t.Fatalf("config is %T, want VMwareDVSConfigInfo", props.Config)
+	}
+	if info.MaxMtu != 9000 {
+		t.Fatalf("MTU = %d, want 9000", info.MaxMtu)
 	}
 }

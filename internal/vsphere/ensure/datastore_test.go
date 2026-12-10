@@ -12,6 +12,8 @@ type fakeVMFSCreator struct {
 	created    []string
 	listErr    error
 	createErr  error
+	// inUse maps a canonical device name to the datastore already using it.
+	inUse map[string]string
 }
 
 func (f *fakeVMFSCreator) Datastores(context.Context) ([]string, error) {
@@ -20,6 +22,10 @@ func (f *fakeVMFSCreator) Datastores(context.Context) ([]string, error) {
 
 func (f *fakeVMFSCreator) CandidateDisks(context.Context) ([]VMFSDevice, error) {
 	return f.devices, nil
+}
+
+func (f *fakeVMFSCreator) DatastoreOnDevice(_ context.Context, canonical string) (string, error) {
+	return f.inUse[canonical], nil
 }
 
 func (f *fakeVMFSCreator) CreateVMFS(_ context.Context, name, canonical string) error {
@@ -33,7 +39,8 @@ func (f *fakeVMFSCreator) CreateVMFS(_ context.Context, name, canonical string) 
 func devices() []VMFSDevice {
 	return []VMFSDevice{
 		{CanonicalName: "naa.boot", DeviceCTD: []string{"vmhba0:C0:T0:L0"}, SizeBytes: 32 << 30},
-		{CanonicalName: "t10.data", DeviceCTD: []string{"vmhba0:C0:T2:L0"}, SizeBytes: 1 << 40},
+		{CanonicalName: "t10.data", DeviceCTD: []string{"vmhba0:C0:T2:L0"}, SizeBytes: 512 << 30},
+		{CanonicalName: "naa.huge", DeviceCTD: []string{"vmhba0:C0:T3:L0"}, SizeBytes: 4 << 40},
 	}
 }
 
@@ -128,6 +135,24 @@ func TestEnsureVmfsDatastoreReportsAListFailure(t *testing.T) {
 		Name: "d", DeviceCTD: "vmhba0:C0:T2:L0",
 	}); err == nil {
 		t.Fatal("EnsureVmfsDatastore swallowed a datastore-list failure")
+	}
+}
+
+// A device that already backs a datastore must never be formatted again: on a
+// shared LUN that destroys another environment's storage.
+func TestEnsureVmfsDatastoreRefusesAUsedDevice(t *testing.T) {
+	f := &fakeVMFSCreator{
+		devices: devices(),
+		inUse:   map[string]string{"t10.data": "Datastore-other"},
+	}
+	_, err := EnsureVmfsDatastore(context.Background(), f, VMFSDatastoreSpec{
+		Name: "Datastore-10.0.0.5", DeviceCTD: "vmhba0:C0:T2:L0",
+	})
+	if err == nil {
+		t.Fatal("EnsureVmfsDatastore formatted a device that already backs a datastore")
+	}
+	if len(f.created) != 0 {
+		t.Fatalf("created %v despite the device being in use", f.created)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 
 	"github.com/vmware/govmomi/find"
 	"github.com/vmware/govmomi/object"
+	"github.com/vmware/govmomi/vim25/mo"
 	"github.com/vmware/govmomi/vim25/soap"
 	vimtypes "github.com/vmware/govmomi/vim25/types"
 )
@@ -83,9 +84,18 @@ func EnsureDvs(ctx context.Context, rt soap.RoundTripper, f *find.Finder, spec D
 		return false, fmt.Errorf("ensure: look up dvswitch %q: %w", spec.Name, err)
 	}
 
+	uplinks := make([]string, 0, spec.Uplinks)
+	for i := int32(0); i < spec.Uplinks; i++ {
+		uplinks = append(uplinks, fmt.Sprintf("Uplink %d", i+1))
+	}
 	config := &vimtypes.VMwareDVSConfigSpec{
-		DVSConfigSpec: vimtypes.DVSConfigSpec{Name: spec.Name},
-		MaxMtu:        spec.MTU,
+		DVSConfigSpec: vimtypes.DVSConfigSpec{
+			Name: spec.Name,
+			// DVSConfigSpec has no uplink-count field: the uplinks exist because
+			// the port policy names them.
+			UplinkPortPolicy: &vimtypes.DVSNameArrayUplinkPortPolicy{UplinkPortName: uplinks},
+		},
+		MaxMtu: spec.MTU,
 	}
 	createSpec := vimtypes.DVSCreateSpec{
 		ConfigSpec: config,
@@ -109,6 +119,15 @@ func EnsureDvs(ctx context.Context, rt soap.RoundTripper, f *find.Finder, spec D
 		return false, fmt.Errorf("ensure: wait for dvswitch %q: %w", spec.Name, err)
 	}
 	return true, nil
+}
+
+// portgroupOnSwitch reports whether the portgroup belongs to this switch.
+func portgroupOnSwitch(ctx context.Context, pg *object.DistributedVirtualPortgroup, dvs *object.DistributedVirtualSwitch) bool {
+	var props mo.DistributedVirtualPortgroup
+	if err := pg.Properties(ctx, pg.Reference(), []string{"config.distributedVirtualSwitch"}, &props); err != nil {
+		return false
+	}
+	return props.Config.DistributedVirtualSwitch != nil && *props.Config.DistributedVirtualSwitch == dvs.Reference()
 }
 
 func dvsVersionOrDefault(v string) string {
@@ -146,30 +165,27 @@ func EnsureDvsPortGroup(ctx context.Context, rt soap.RoundTripper, f *find.Finde
 		return false, fmt.Errorf("ensure: %q is not a dvswitch", spec.Switch)
 	}
 
-	// Existing portgroups are compared, not recreated: the switch will happily
-	// accept a second one with the same name in some versions.
+	// Existing portgroups are compared, not recreated, and only if they hang off
+	// *this* switch: a same-named portgroup on another switch or a standard
+	// vSwitch is a collision, not something to adopt.
 	if existing, err := f.Network(ctx, spec.Name); err == nil {
-		if pg, ok := existing.(*object.DistributedVirtualPortgroup); ok {
-			_ = pg
-			return false, nil
+		pg, ok := existing.(*object.DistributedVirtualPortgroup)
+		if !ok {
+			return false, fmt.Errorf("ensure: object %q exists and is not a distributed portgroup", spec.Name)
 		}
-		return false, fmt.Errorf("ensure: object %q exists and is not a distributed portgroup", spec.Name)
+		if !portgroupOnSwitch(ctx, pg, dvs) {
+			return false, fmt.Errorf("ensure: portgroup %q exists on a different switch", spec.Name)
+		}
+		return false, nil
 	} else if !isNotFound(err) {
 		return false, fmt.Errorf("ensure: look up portgroup %q: %w", spec.Name, err)
 	}
 
-	// VLAN 0 means untagged, which is what the Ansible creates for the
-	// deployment network; anything else is a single-VLAN portgroup.
-	var vlan vimtypes.BaseVmwareDistributedVirtualSwitchVlanSpec
-	if spec.VLAN == 0 {
-		vlan = &vimtypes.VmwareDistributedVirtualSwitchTrunkVlanSpec{
-			VlanId: []vimtypes.NumericRange{{Start: 0, End: 0}},
-		}
-	} else {
-		vlan = &vimtypes.VmwareDistributedVirtualSwitchTrunkVlanSpec{
-			VlanId: []vimtypes.NumericRange{{Start: spec.VLAN, End: spec.VLAN}},
-		}
-	}
+	// A VlanIdSpec, not a trunk spec: trunk mode makes the *guest* tag its own
+	// traffic, and a nested ESXi VM sending untagged frames on such a portgroup
+	// has them dropped. VLAN 0 in a VlanIdSpec means untagged, which is what the
+	// Ansible creates for the deployment network.
+	vlan := &vimtypes.VmwareDistributedVirtualSwitchVlanIdSpec{VlanId: spec.VLAN}
 	backing := vimtypes.DVPortgroupConfigSpec{
 		Name:     spec.Name,
 		NumPorts: spec.Ports,
