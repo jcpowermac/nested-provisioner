@@ -22,7 +22,7 @@ import (
 const defaultDeploymentOption = "tiny"
 
 // probeTimeout bounds one API probe.
-const probeTimeout = 10 * time.Second
+const apiProbeTimeout = 60 * time.Second
 
 // VSphereProvisioner deploys the nested vCenter from its OVF and reports when
 // its API answers.
@@ -35,8 +35,8 @@ type VSphereProvisioner struct {
 	Folder string
 	// CACertFetcher is injectable for tests; nil uses vsphere.CACert.
 	CACertFetcher func(ctx context.Context, address string, timeout time.Duration) (string, error)
-	// Dialer is injectable for tests; nil dials tcp/443.
-	Dialer func(ctx context.Context, address string, timeout time.Duration) error
+	// Prober is injectable for tests; nil uses an authenticated API call.
+	Prober func(ctx context.Context, address string, cfg vsphere.Config) error
 }
 
 // NewVSphereProvisioner returns the real provisioner.
@@ -95,9 +95,16 @@ func (p *VSphereProvisioner) EnsureVCenter(ctx context.Context, env *v1alpha1.Ne
 	}
 	appliance.Address = address
 
-	if err := p.probe(ctx, address); err != nil {
+	// An open 443 is not a working API: the VCSA appliance answers the socket
+	// several minutes before vmdir/SSO is up, and the step's installer would fail
+	// later. Ask the API, with credentials, for the same reason the Ansible does
+	// (vcnested.yml:132-141).
+	if err := p.probeAPI(ctx, address, target.Config); err != nil {
 		return appliance, nil
 	}
+	// The certificate is fetched only once the appliance is configured: it
+	// regenerates its self-signed certificate during first boot, so an earlier
+	// read is the wrong certificate.
 	ca, err := p.certificate(ctx, address)
 	if err != nil {
 		return appliance, nil
@@ -182,18 +189,28 @@ func (p *VSphereProvisioner) target(ctx context.Context, env *v1alpha1.NestedEnv
 		env.Spec.CredentialsSecret.Name, env.Namespace)
 }
 
-// probe checks that the appliance answers on 443. The API is not usable until
-// then, and the installer would fail 20 minutes later without this.
-func (p *VSphereProvisioner) probe(ctx context.Context, address string) error {
-	if p.Dialer != nil {
-		return p.Dialer(ctx, address, probeTimeout)
+// probeAPI makes an authenticated call to the appliance. A TCP dial is not
+// enough: the appliance opens 443 minutes before its API works, and treating
+// that as Ready would publish a vCenter the installer cannot use.
+func (p *VSphereProvisioner) probeAPI(ctx context.Context, address string, cfg vsphere.Config) error {
+	if p.Prober != nil {
+		return p.Prober(ctx, address, cfg)
 	}
-	dialer := &net.Dialer{Timeout: probeTimeout}
-	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(address, "443"))
+	probeCtx, cancel := context.WithTimeout(ctx, apiProbeTimeout)
+	defer cancel()
+
+	target := cfg
+	target.URL = "https://" + net.JoinHostPort(address, "443") + "/sdk"
+
+	client, err := vsphere.New(probeCtx, target)
 	if err != nil {
 		return err
 	}
-	return conn.Close()
+	defer client.Logout(context.Background())
+
+	// An authenticated session proves SSO is up and the credentials work, which
+	// is what the Ansible's vmware_about_info proved.
+	return client.Authenticated(probeCtx)
 }
 
 func (p *VSphereProvisioner) certificate(ctx context.Context, address string) (string, error) {

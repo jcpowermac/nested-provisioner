@@ -13,6 +13,10 @@ import (
 	"github.com/jcpowermac/nested-provisioner/internal/platform"
 )
 
+// ConditionProvisioned is sticky: it records that the environment reached Ready
+// at least once, so the convergence timeout cannot re-arm after a blip.
+const ConditionProvisioned = "Provisioned"
+
 // FinalizerName holds an environment in place until its teardown has run.
 const FinalizerName = "nested.openshift.io/finalizer"
 

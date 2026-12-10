@@ -113,30 +113,30 @@ func DeployFromOvf(ctx context.Context, c *vim25.Client, f *find.Finder, spec OV
 		return nil, false, fmt.Errorf("ovf: no import spec produced for %q", spec.Name)
 	}
 
+	// The annotation goes in the import spec, not afterwards: if anything below
+	// fails, the VM still exists, and an unannotated VM is one the owner check
+	// would refuse to adopt (or delete) forever.
+	if spec.Owner != "" {
+		if vmImport, ok := result.ImportSpec.(*vimtypes.VirtualMachineImportSpec); ok {
+			vmImport.ConfigSpec.Annotation = OwnerAnnotation + "=" + spec.Owner
+		}
+	}
+
 	lease, err := pool.ImportVApp(ctx, result.ImportSpec, folder, nil)
 	if err != nil {
 		return nil, false, fmt.Errorf("ovf: import %q: %w", spec.Name, err)
 	}
-	// Wait uploads any virtual disks and returns once the lease is ready. The
-	// file items come from the import spec, which is a BaseImportSpec here.
-	var items []vimtypes.OvfFileItem
-	if vmImport, ok := result.ImportSpec.(*vimtypes.VirtualMachineImportSpec); ok {
-		if vmImport.ConfigSpec.VAppConfig != nil {
-			_ = vmImport // no-op: kept for the type assertion above
-		}
-	}
-	if ovfImport, ok := result.ImportSpec.(*vimtypes.VirtualMachineImportSpec); ok {
-		_ = ovfImport
-	}
-	info, err := lease.Wait(ctx, items)
+	// Wait uploads the appliance's virtual disks. The file items come from the
+	// import spec result; passing none (as this used to) would complete the lease
+	// with no disks on a real vCenter, producing a VM that cannot boot.
+	info, err := lease.Wait(ctx, result.FileItem)
 	if err != nil {
 		_ = lease.Abort(ctx, nil)
 		return nil, false, fmt.Errorf("ovf: upload for %q: %w", spec.Name, err)
 	}
-	if info != nil {
-		_ = info // disk upload is performed by the hypervisor; nothing left to do
-	}
+	_ = info // LeaseInfo carries the uploaded item state; errors surface from Wait.
 	if err := lease.Complete(ctx); err != nil {
+		_ = lease.Abort(ctx, nil)
 		return nil, false, fmt.Errorf("ovf: complete import of %q: %w", spec.Name, err)
 	}
 
@@ -145,9 +145,12 @@ func DeployFromOvf(ctx context.Context, c *vim25.Client, f *find.Finder, spec OV
 		return nil, false, fmt.Errorf("ovf: find %q after import: %w", spec.Name, err)
 	}
 
-	// The import spec does not carry the annotation reliably, and teardown
-	// depends on it, so set it explicitly.
+	// Belt and braces: if the import spec did not carry the annotation through,
+	// repair it here rather than leaving an unowned VM behind.
 	if spec.Owner != "" {
+		if owner, ownerErr := ownerOf(ctx, deployed); ownerErr == nil && owner == spec.Owner {
+			return deployed, true, nil
+		}
 		task, err := deployed.Reconfigure(ctx, vimtypes.VirtualMachineConfigSpec{
 			Annotation: OwnerAnnotation + "=" + spec.Owner,
 		})
@@ -219,6 +222,46 @@ func propertyMappings(props map[string]string) []vimtypes.KeyValue {
 		out = append(out, vimtypes.KeyValue{Key: k, Value: props[k]})
 	}
 	return out
+}
+
+// AttachNetworks converges the VM's adapters onto the given portgroups. The
+// Ansible attaches after deploy for the same reason (esxinested.yml:56-77): an
+// appliance OVF names its network "Network 1", so mapping by name silently
+// leaves the adapter disconnected.
+func AttachNetworks(ctx context.Context, vmObj *object.VirtualMachine, networks []string, f *find.Finder) error {
+	if len(networks) == 0 {
+		return nil
+	}
+	spec := CloneSpec{Networks: networks}
+	if owner, err := ownerOf(ctx, vmObj); err == nil && owner != "" {
+		spec.Owner = owner
+	}
+	changes, err := nicChanges(ctx, f, spec)
+	if err != nil {
+		return err
+	}
+	// Remove adapters the OVF created but did not connect, then add ours, so a
+	// re-run converges instead of stacking adapters.
+	devices, err := vmObj.Device(ctx)
+	if err != nil {
+		return fmt.Errorf("vm: devices of %q: %w", vmObj.Name(), err)
+	}
+	for _, d := range devices.SelectByType((*vimtypes.VirtualEthernetCard)(nil)) {
+		card, ok := d.(vimtypes.BaseVirtualDevice)
+		if !ok {
+			continue
+		}
+		changes = append(changes, &vimtypes.VirtualDeviceConfigSpec{
+			Operation: vimtypes.VirtualDeviceConfigSpecOperationRemove,
+			Device:    card,
+		})
+	}
+	for _, change := range changes {
+		if err := vmObj.EditDevice(ctx, change.GetVirtualDeviceConfigSpec().Device); err != nil {
+			return fmt.Errorf("vm: attach network to %q: %w", vmObj.Name(), err)
+		}
+	}
+	return nil
 }
 
 // networkMappings maps each OVF network name onto the portgroup of that name in

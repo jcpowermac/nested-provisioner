@@ -74,7 +74,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// phase that never finishes must become a visible failure (design §14.4).
 	// It applies while converging only: a Ready environment must not turn into a
 	// Timeout failure merely because time passed.
-	if !meta.IsStatusConditionTrue(env.Status.Conditions, v1alpha1.ConditionReady) {
+	// Sticky: once this environment has been provisioned we never apply the
+	// convergence budget again, even if a later pass reports not-ready (a
+	// transient vCenter blip would otherwise flip Ready false and re-arm the
+	// timeout, which then fires on a healthy environment).
+	// Ready also counts, so an environment provisioned before this condition
+	// existed does not get its budget re-armed.
+	provisioned := meta.IsStatusConditionTrue(env.Status.Conditions, ConditionProvisioned) ||
+		meta.IsStatusConditionTrue(env.Status.Conditions, v1alpha1.ConditionReady)
+	if !provisioned {
 		if now := r.now(); now.After(deadline(&env)) {
 			return r.degrade(ctx, &env, statusBase, v1alpha1.ReasonTimeout,
 				fmt.Sprintf("environment exceeded spec.timeoutSeconds; deadline was %s",
@@ -124,6 +132,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	setCondition(&env, metav1.Condition{Type: v1alpha1.ConditionReady, Status: metav1.ConditionTrue, Reason: v1alpha1.ReasonProvisioned, Message: "environment is ready"})
+	setCondition(&env, metav1.Condition{Type: ConditionProvisioned, Status: metav1.ConditionTrue, Reason: v1alpha1.ReasonProvisioned, Message: "provisioned at least once"})
 	setCondition(&env, metav1.Condition{Type: v1alpha1.ConditionProgressing, Status: metav1.ConditionFalse, Reason: v1alpha1.ReasonProvisioned, Message: "all phases converged"})
 	meta.RemoveStatusCondition(&env.Status.Conditions, v1alpha1.ConditionDegraded)
 	env.Status.Objects = mergeObjects(env.Status.Objects, observed, true)

@@ -104,6 +104,19 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 	return &Client{Client: vimClient, SessionManager: c.SessionManager, REST: restClient, RESTErr: restErr, finder: finder}, nil
 }
 
+// Authenticated reports whether the API accepts our session. It is the cheapest
+// proof that the appliance finished configuring itself, as opposed to merely
+// listening on 443.
+func (c *Client) Authenticated(ctx context.Context) error {
+	if c == nil || c.SessionManager == nil {
+		return fmt.Errorf("vsphere: no session")
+	}
+	if _, err := c.SessionManager.UserSession(ctx); err != nil {
+		return fmt.Errorf("vsphere: session check: %w", err)
+	}
+	return nil
+}
+
 // Logout ends the session and stops keepalive. Safe to call twice.
 func (c *Client) Logout(ctx context.Context) {
 	if c == nil {
