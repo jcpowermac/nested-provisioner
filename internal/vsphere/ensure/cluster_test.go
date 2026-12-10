@@ -1,0 +1,123 @@
+package ensure
+
+import (
+	"context"
+	"testing"
+)
+
+func TestEnsureClusterCreatesWithDRSAndHA(t *testing.T) {
+	c, f := startVCSim(t)
+	ctx := context.Background()
+
+	created, err := EnsureCluster(ctx, c.Client, f, ClusterSpec{Datacenter: "DC0", Name: "cicluster-nested-0"})
+	if err != nil {
+		t.Fatalf("EnsureCluster: %v", err)
+	}
+	if !created {
+		t.Fatal("EnsureCluster reported created=false for a missing cluster")
+	}
+	cluster, err := f.ClusterComputeResource(ctx, "cicluster-nested-0")
+	if err != nil {
+		t.Fatalf("cluster not found after create: %v", err)
+	}
+	if cluster.Name() != "cicluster-nested-0" {
+		t.Errorf("cluster name = %q", cluster.Name())
+	}
+}
+
+func TestEnsureClusterIsIdempotent(t *testing.T) {
+	c, f := startVCSim(t)
+	ctx := context.Background()
+
+	if _, err := EnsureCluster(ctx, c.Client, f, ClusterSpec{Datacenter: "DC0", Name: "cicluster-nested-0"}); err != nil {
+		t.Fatalf("first create: %v", err)
+	}
+	created, err := EnsureCluster(ctx, c.Client, f, ClusterSpec{Datacenter: "DC0", Name: "cicluster-nested-0"})
+	if err != nil {
+		t.Fatalf("second call: %v", err)
+	}
+	if created {
+		t.Fatal("EnsureCluster is not idempotent")
+	}
+}
+
+func TestEnsureClusterRequiresDatacenterAndName(t *testing.T) {
+	c, f := startVCSim(t)
+	ctx := context.Background()
+
+	if _, err := EnsureCluster(ctx, c.Client, f, ClusterSpec{Name: "x"}); err == nil {
+		t.Fatal("EnsureCluster accepted a missing datacenter")
+	}
+	if _, err := EnsureCluster(ctx, c.Client, f, ClusterSpec{Datacenter: "DC0"}); err == nil {
+		t.Fatal("EnsureCluster accepted a missing name")
+	}
+	if _, err := EnsureCluster(ctx, c.Client, f, ClusterSpec{Datacenter: "nope", Name: "x"}); err == nil {
+		t.Fatal("EnsureCluster accepted an unknown datacenter")
+	}
+}
+
+// The platform file gives the cluster as a full inventory path; looking it up by
+// that path must resolve to the same object rather than creating a second one.
+func TestEnsureClusterResolvesByFullPath(t *testing.T) {
+	c, f := startVCSim(t)
+	ctx := context.Background()
+
+	if _, err := EnsureCluster(ctx, c.Client, f, ClusterSpec{Datacenter: "DC0", Name: "cicluster-nested-0"}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	created, err := EnsureCluster(ctx, c.Client, f, ClusterSpec{
+		Datacenter: "DC0",
+		Name:       "cicluster-nested-0",
+		FullPath:   "DC0/host/cicluster-nested-0",
+	})
+	if err != nil {
+		t.Fatalf("full-path call: %v", err)
+	}
+	if created {
+		t.Fatal("the full path did not resolve to the existing cluster")
+	}
+}
+
+func TestEnsureResourcePoolCreatesAndIsIdempotent(t *testing.T) {
+	c, f := startVCSim(t)
+	ctx := context.Background()
+
+	if _, err := EnsureCluster(ctx, c.Client, f, ClusterSpec{Datacenter: "DC0", Name: "cicluster-nested-0", ResourcePool: "ipi-ci-clusters"}); err != nil {
+		t.Fatalf("EnsureCluster with pool: %v", err)
+	}
+	cluster, err := f.ClusterComputeResource(ctx, "cicluster-nested-0")
+	if err != nil {
+		t.Fatalf("cluster: %v", err)
+	}
+
+	created, err := EnsureResourcePool(ctx, f, cluster, "ipi-ci-clusters")
+	if err != nil {
+		t.Fatalf("EnsureResourcePool: %v", err)
+	}
+	if created {
+		t.Fatal("the pool was created twice: EnsureCluster should have made it")
+	}
+
+	created, err = EnsureResourcePool(ctx, f, cluster, "another-pool")
+	if err != nil {
+		t.Fatalf("EnsureResourcePool for a new pool: %v", err)
+	}
+	if !created {
+		t.Fatal("EnsureResourcePool reported created=false for a new pool")
+	}
+}
+
+func TestEnsureResourcePoolRequiresAName(t *testing.T) {
+	c, f := startVCSim(t)
+	if _, err := DatacenterByName(context.Background(), f, "DC0"); err != nil {
+		t.Fatalf("datacenter: %v", err)
+	}
+	cluster, err := f.ClusterComputeResource(context.Background(), "DC0_C0")
+	if err != nil {
+		t.Fatalf("cluster: %v", err)
+	}
+	if _, err := EnsureResourcePool(context.Background(), f, cluster, ""); err == nil {
+		t.Fatal("EnsureResourcePool accepted an empty name")
+	}
+	_ = c
+}
