@@ -18,6 +18,7 @@ package fabric
 
 import (
 	"fmt"
+	"net"
 	"path"
 	"sort"
 	"strings"
@@ -33,6 +34,12 @@ func HostAddresses(env *v1alpha1.NestedEnvironment) map[string]string {
 	out := make(map[string]string, len(env.Status.Objects))
 	for _, o := range env.Status.Objects {
 		if o.Kind != "VirtualMachine" || o.Address == "" {
+			continue
+		}
+		// A link-local address is the guest's own fallback, not something to
+		// register as a host: vSphere answers "host not found" for it, which hides
+		// the real cause (no DHCP lease).
+		if ip := net.ParseIP(o.Address); ip != nil && ip.IsLinkLocalUnicast() {
 			continue
 		}
 		if strings.HasSuffix(o.Name, platform.VCenterVMSuffix) {
@@ -122,6 +129,10 @@ type DatastorePlan struct {
 	// DeviceCTD selects the disk; it is the same path on every nested ESXi,
 	// which is why the Ansible matches on it (create_datastore.yml:16-37).
 	DeviceCTD string
+	// DiskBytes is the size that host's disk was created at, from its own
+	// sizing: it is the fallback that tells the datastore disk from the
+	// appliance's boot disks.
+	DiskBytes int64
 }
 
 // DatastorePlans lists one VMFS datastore per host.
@@ -135,6 +146,7 @@ func DatastorePlans(top *platform.Topology, addresses map[string]string, deviceC
 			Address:    address,
 			Name:       DatastoreName(address),
 			DeviceCTD:  deviceCTD,
+			DiskBytes:  int64(top.SizingFor(host).DiskGiB) * 1024 * 1024 * 1024,
 		})
 	}
 	return out
@@ -187,7 +199,10 @@ type HostGroupPlan struct {
 // HostGroupPlans lists the host groups, one per failure domain. The group name is
 // the failure domain's zone name, which is what zoneAffinity refers to
 // (host_groups.yml:12-40).
-func HostGroupPlans(top *platform.Topology) []HostGroupPlan {
+// HostGroupPlans lists the DRS host groups. The hosts are named by the nested
+// vCenter, which knows them by the address they were added with, so the plan
+// carries addresses; a host without one is left out rather than named wrongly.
+func HostGroupPlans(top *platform.Topology, addresses map[string]string) []HostGroupPlan {
 	byFD := top.HostsByFailureDomain()
 	var out []HostGroupPlan
 	for i, fd := range top.FailureDomains {
@@ -195,11 +210,19 @@ func HostGroupPlans(top *platform.Topology) []HostGroupPlan {
 		if i < len(top.Clusters) {
 			cluster = path.Base(top.Clusters[i])
 		}
+		hosts := make([]string, 0, len(byFD[fd]))
+		for _, host := range byFD[fd] {
+			if address := addresses[host]; address != "" {
+				hosts = append(hosts, address)
+				continue
+			}
+			hosts = append(hosts, host)
+		}
 		out = append(out, HostGroupPlan{
 			Datacenter: top.DatacenterFor(fd),
 			Cluster:    cluster,
 			Name:       fd,
-			Hosts:      append([]string(nil), byFD[fd]...),
+			Hosts:      hosts,
 		})
 	}
 	return out

@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/jcpowermac/nested-provisioner/api/v1alpha1"
+	"github.com/jcpowermac/nested-provisioner/internal/platform"
 )
 
 // The planners are pure functions from topology and status to the specs the
@@ -119,6 +120,29 @@ func TestDatastorePlansOnePerHost(t *testing.T) {
 	}
 }
 
+// A host's datastore disk is that host's own diskGiB: two hosts in one
+// environment may be sized differently, so one shared size would format the
+// wrong device on one of them.
+func TestDatastorePlansUseEachHostDiskSize(t *testing.T) {
+	e, _ := env()
+	e.Spec.Hosts[1].Sizing = &v1alpha1.Sizing{CPUs: 8, MemoryMiB: 16384, DiskGiB: 2048}
+	top, err := platform.Derive(e)
+	if err != nil {
+		t.Fatalf("Derive: %v", err)
+	}
+
+	got := DatastorePlans(top, nil, "vmhba0:C0:T2:L0")
+	if len(got) != 2 {
+		t.Fatalf("DatastorePlans = %d, want one per host", len(got))
+	}
+	const gib = int64(1024 * 1024 * 1024)
+	for i, want := range []int64{1024 * gib, 2048 * gib} {
+		if got[i].DiskBytes != want {
+			t.Errorf("host %q DiskBytes = %d, want %d", got[i].Host, got[i].DiskBytes, want)
+		}
+	}
+}
+
 func TestDvsPlansOnePerDatacenter(t *testing.T) {
 	_, top := env()
 	got := DvsPlans(top)
@@ -143,7 +167,7 @@ func TestPortGroupPlansCrossSwitchAndNetwork(t *testing.T) {
 
 func TestHostGroupPlansMatchFailureDomains(t *testing.T) {
 	_, top := env()
-	got := HostGroupPlans(top)
+	got := HostGroupPlans(top, nil)
 
 	if len(got) != len(top.FailureDomains) {
 		t.Fatalf("HostGroupPlans = %d, want one per failure domain", len(got))
@@ -154,6 +178,13 @@ func TestHostGroupPlansMatchFailureDomains(t *testing.T) {
 	}
 	if len(got[0].Hosts) != 1 || got[0].Hosts[0] != top.Hosts[0] {
 		t.Errorf("group hosts = %v, want that failure domain's hosts", got[0].Hosts)
+	}
+
+	// The nested vCenter knows the host by the address it was added with, so a
+	// group that names the VM instead makes vSphere answer "host not found".
+	got = HostGroupPlans(top, map[string]string{top.Hosts[0]: "10.0.0.5"})
+	if got[0].Hosts[0] != "10.0.0.5" {
+		t.Errorf("group hosts = %v, want the host's address", got[0].Hosts)
 	}
 }
 

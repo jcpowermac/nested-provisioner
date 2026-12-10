@@ -103,6 +103,10 @@ func (f *VSphereFabric) EnsureHosts(ctx context.Context, env *v1alpha1.NestedEnv
 	if err != nil {
 		return nil, err
 	}
+	password, err := f.hostPassword(ctx, env)
+	if err != nil {
+		return nil, err
+	}
 	var objects []v1alpha1.ObservedObject
 	for _, plan := range HostPlans(top, HostAddresses(env)) {
 		if plan.Address == "" {
@@ -113,7 +117,7 @@ func (f *VSphereFabric) EnsureHosts(ctx context.Context, env *v1alpha1.NestedEnv
 			Cluster:    plan.Cluster,
 			Address:    plan.Address,
 			Username:   f.hostUsername(),
-			Password:   f.hostPassword(),
+			Password:   password,
 			Name:       plan.Address,
 		}); err != nil {
 			return objects, err
@@ -142,8 +146,12 @@ func (f *VSphereFabric) EnsureDatastores(ctx context.Context, env *v1alpha1.Nest
 			return objects, err
 		}
 		if _, err := ensure.EnsureVmfsDatastore(ctx, creator, ensure.VMFSDatastoreSpec{
-			Name:      plan.Name,
+			Name: plan.Name,
+			// A preference, not a requirement: see SelectDevice.
 			DeviceCTD: plan.DeviceCTD,
+			// That host's data disk. Anything smaller is an appliance boot disk
+			// and must never be formatted.
+			MinimumSizeBytes: plan.DiskBytes,
 		}); err != nil {
 			return objects, err
 		}
@@ -276,7 +284,7 @@ func (f *VSphereFabric) EnsureHostGroups(ctx context.Context, env *v1alpha1.Nest
 		return nil, err
 	}
 	var objects []v1alpha1.ObservedObject
-	for _, plan := range HostGroupPlans(top) {
+	for _, plan := range HostGroupPlans(top, HostAddresses(env)) {
 		if _, err := ensure.EnsureHostGroup(ctx, c.Client, c.Finder(), ensure.HostGroupSpec{
 			Datacenter: plan.Datacenter,
 			Cluster:    plan.Cluster,
@@ -303,7 +311,7 @@ func (f *VSphereFabric) DeleteStep(ctx context.Context, env *v1alpha1.NestedEnvi
 
 	switch step {
 	case "host groups":
-		for _, plan := range HostGroupPlans(topOf(scope)) {
+		for _, plan := range HostGroupPlans(topOf(scope), nil) {
 			if err := ensure.DeleteHostGroup(ctx, c.Client, c.Finder(), plan.Datacenter, plan.Cluster, plan.Name); err != nil {
 				return err
 			}
@@ -388,7 +396,25 @@ func (f *VSphereFabric) hostUsername() string {
 	return "root"
 }
 
-func (f *VSphereFabric) hostPassword() string { return f.HostPassword }
+// hostPassword is the nested ESXi root password. The hosts are deployed with the
+// credential the environment's Secret holds (vms.OVFSpecFor sets
+// guestinfo.password from it), so that is what they answer to; an explicit
+// password, if one is configured, wins.
+func (f *VSphereFabric) hostPassword(ctx context.Context, env *v1alpha1.NestedEnvironment) (string, error) {
+	if f.HostPassword != "" {
+		return f.HostPassword, nil
+	}
+	leaseNamespace := env.Spec.Lease.Namespace
+	if leaseNamespace == "" {
+		leaseNamespace = env.Namespace
+	}
+	target, err := vsphere.Resolve(ctx, f.Client, env.Spec.Lease.Name, leaseNamespace,
+		env.Spec.CredentialsSecret.Name, env.Namespace)
+	if err != nil {
+		return "", err
+	}
+	return target.Config.Password, nil
+}
 
 func (f *VSphereFabric) deviceCTD() string {
 	if f.DeviceCTD != "" {

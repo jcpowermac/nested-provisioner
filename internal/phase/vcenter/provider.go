@@ -155,7 +155,13 @@ func (p *VSphereProvisioner) DeleteVCenter(ctx context.Context, env *v1alpha1.Ne
 		return err
 	}
 	name := env.Name + platform.VCenterVMSuffix
-	existing, err := c.Finder().VirtualMachine(ctx, name)
+	// Same reason as the host delete: the shared finder needs a datacenter before
+	// it can resolve a name.
+	finder, err := c.FinderAt(ctx, target.Datacenter)
+	if err != nil {
+		return err
+	}
+	existing, err := finder.VirtualMachine(ctx, name)
 	if err != nil {
 		if strings.Contains(err.Error(), "not found") {
 			return nil
@@ -166,14 +172,13 @@ func (p *VSphereProvisioner) DeleteVCenter(ctx context.Context, env *v1alpha1.Ne
 	if err != nil {
 		return err
 	}
-	if owner != "" && owner != env.Name {
-		return fmt.Errorf("vcenter: refusing to delete %q: owned by %q", name, owner)
+	if err := vm.RequireOwner(name, owner, env.Name); err != nil {
+		return fmt.Errorf("vcenter: %w", err)
 	}
-	task, err := existing.Destroy(ctx)
-	if err != nil {
-		return fmt.Errorf("vcenter: destroy %q: %w", name, err)
+	if err := vm.Destroy(ctx, existing); err != nil {
+		return fmt.Errorf("vcenter: %w", err)
 	}
-	return task.Wait(ctx)
+	return nil
 }
 
 // VAppProperties is the appliance's OVF property set, from vcnested.yml:61-100.
@@ -247,20 +252,6 @@ func (p *VSphereProvisioner) certificate(ctx context.Context, address string) (s
 		return p.CACertFetcher(ctx, address, vsphere.CACertTimeout)
 	}
 	return vsphere.CACert(ctx, address, vsphere.CACertTimeout)
-}
-
-func firstDatacenter(top *platform.Topology) string {
-	if top == nil || len(top.Datacenters) == 0 {
-		return ""
-	}
-	return top.Datacenters[0]
-}
-
-func firstCluster(top *platform.Topology) string {
-	if top == nil || len(top.Clusters) == 0 {
-		return ""
-	}
-	return top.Clusters[0]
 }
 
 // deploymentNetwork is the first portgroup: both ESXi adapters and the appliance
