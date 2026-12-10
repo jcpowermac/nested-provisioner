@@ -28,15 +28,16 @@ The tests need no cluster and no vCenter:
 | `api/v1alpha1` | JSON tag round-trip, deepcopy independence, generated-CRD marker assertions |
 | `internal/platform` | pure derivation and validation |
 | `internal/controller` | controller-runtime fake client, with stub phases |
+| `internal/platform` | pure derivation and validation |
 | `internal/deploy` | parses `deploy.yaml`: pinned image, namespaced Role, no ClusterRole |
+| `internal/phase/*` | the phase contracts: ordering, short-circuit, conditions, status hand-off |
+| `internal/vsphere/ensure` | vcsim where it can model the object, fake-backed tests where it cannot (VMFS, vAPI tags) |
 | `internal/vsphere` | govmomi `simulator` (vcsim) in-process |
-| `internal/vsphere/ensure` | vcsim: create, idempotency, collision-by-name, folder placement |
-
 ### What vcsim does not cover
 
-`docs/design.md` §9 has the verified matrix. In short: VMFS datastore creation and
-DVS creation are **not** simulated, and guest Tools/IP are simulated rather than
-real. Anything touching those needs the leased run below.
+`docs/design.md` §9 has the verified matrix. In short: the distributed switch, clusters, host add and
+host groups **are** simulated; VMFS datastore creation and vAPI tags are **not**, and guest Tools/IP
+are simulated rather than real. Anything touching those needs the leased run below.
 
 ## Run against a leased vCenter
 
@@ -98,11 +99,11 @@ status, events) is the step's responsibility: the step dumps `oc describe` and
 events into `$ARTIFACT_DIR` when its wait fails, because the Prow log only sees
 the wait.
 
-## Notes for the next milestone
+## Notes
 
-- No phase opens a vCenter connection yet. The first one must also add the
-  per-vCenter client cache with TTL and `Logout` on error (`shortcut:` in
-  `internal/vsphere/session.go`).
+- One cached connection per vCenter, TTL-bounded, invalidated on an auth failure. Do not open a
+  connection per reconcile: it leaks a session and a keepalive goroutine.
 - `spec` is immutable. To change a running environment, delete and recreate it.
+- Anything still converging is a condition plus a requeue. A phase must never sleep or block a worker.
 - The CR lives in `vsphere-infra-helpers`, never in a `ci-op-*` namespace: those
   are TTL-reaped, and teardown would go with them.

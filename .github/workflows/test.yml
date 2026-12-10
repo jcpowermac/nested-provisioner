@@ -4,9 +4,12 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
-    name: Run on Ubuntu
+    name: Build and test
     runs-on: ubuntu-latest
     steps:
       - name: Clone the code
@@ -17,7 +20,32 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Running Tests
+      # A dirty tree after generation means the committed CRD, RBAC and deepcopy
+      # do not match the API types, which is the failure this gate exists for.
+      - name: Generated code is up to date
         run: |
-          go mod tidy
-          make test
+          make manifests generate
+          if ! git diff --exit-code -- config/ api/; then
+            echo "::error::generated CRD/RBAC/deepcopy are stale; run 'make manifests generate' and commit"
+            exit 1
+          fi
+
+      - name: Formatting
+        run: |
+          unformatted=$(gofmt -l cmd internal api)
+          if [ -n "$unformatted" ]; then
+            echo "::error::not gofmt-clean:"; echo "$unformatted"; exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Build
+        run: go build ./...
+
+      # The suite needs no cluster and no vCenter: vcsim runs in-process.
+      - name: Test
+        run: go test ./... -count=1 -race -coverprofile cover.out
+
+      - name: Coverage summary
+        run: go tool cover -func=cover.out | tail -1

@@ -3,7 +3,6 @@
 | | |
 |---|---|
 | **Status** | Draft — for review. §13 adds the operator variant; §2 corrected |
-| **Replaces** | [`openshift-eng/nested-ova-ansible`](https://github.com/openshift-eng/nested-ova-ansible) (1,277 lines, 9 playbooks) |
 | **Runs from** | OpenShift CI (Prow / `ci-operator`), step `ipi-conf-vsphere-nested` |
 | **Language** | Go |
 | **State** | No state file. Desired state is the CR (§13) or the computed names (§5.3); neither records ownership |
@@ -13,54 +12,29 @@
 
 ## 1. Problem
 
-### 1.1 What exists today
+CI's vSphere jobs need a vCenter and a set of ESXi hosts to test against, and there is no physical
+lab to give them one. The environment has to be *built*: appliance VMs deployed from OVA, a vCenter
+configured, hosts added to clusters, datastores formatted, a distributed switch and its portgroups
+created, tags and DRS host groups put in place, and then the whole thing torn down again when the job
+ends.
 
-`nested-ova-ansible` builds a nested vSphere environment — nested ESXi appliance VMs plus one
-vCenter appliance — on an already-leased hosting vCenter, then configures that nested vCenter
-(datacenters, clusters, DRS/HA, hosts, datastores, a distributed switch, tags, host groups) so
-that a downstream installer step can deploy OpenShift into it.
+What makes that hard is not any single step. It is that the work is long (20-40 minutes), it happens
+against infrastructure shared with every other job, it fails in ways that only show up one step later,
+and it has to be repeatable thousands of times without leaking a VM, a datastore or a session.
 
-Size and shape:
+The requirements that follow from that:
 
-| File | Lines | Role |
-|---|---|---|
-| `main.yml` | 199 | orchestration: media resolution, topology derivation, phase ordering |
-| `addhosts_vcenter.yml` | 218 | DC/cluster/DRS/HA, add hosts, HBA/disk discovery, datastores, vMotion, resource pool |
-| `vcnested.yml` | 148 | VCSA OVA deploy + vApp properties + readiness waits |
-| `esxinested.yml` | 139 | nested ESXi clone + hardware + NICs + disk resize + readiness waits |
-| `tagging.yml` | 104 | zone/region tag categories, tags, attachment |
-| `dvs_hosts_vcenter.yml` | 70 | dvSwitch, host uplinks, portgroup |
-| `create_datastore.yml` | 58 | VMFS datastore per host, NFS mounts |
-| `host_groups.yml` | 42 | DRS host groups |
-| `getcerts.yml` | 40 | vCenter certificate download + install |
-| `group_vars/all.yml`, `platform.example.yaml`, `hosts`, `Containerfile`, `*.sh` | ~259 | inputs, image, entrypoints |
+- **Ownership must be derivable.** A job that dies mid-provision must not leave an environment nobody
+  can find, and teardown must work without having witnessed the create.
+- **Progress must be observable.** "It is still going" and "it is stuck on this host" are different
+  facts, and CI has to be able to tell them apart from a single object.
+- **Failure must not be fatal.** A vCenter that is briefly unreachable, an appliance that boots slowly
+  and a host that takes minutes to connect are all normal. None of them should fail a job outright.
+- **Concurrency is the point.** Hosts are independent; a four-host environment should not cost four
+  times the wall clock, and one environment must never touch another's objects.
 
-Appendix A enumerates the 18 discrete tasks these playbooks perform. That list is the acceptance
-criteria for this project.
-
-### 1.2 Why it should be replaced
-
-1. **Untyped control flow.** Topology is parsed into `platform_spec`, spread across
-   `host_indexed_failure_domains`, re-joined through `hostvars[groups['esxi'][my_idx]]`, and indexed
-   with `index_var` in six different loops (`main.yml:44-80`, `addhosts_vcenter.yml:83-113`). A
-   mistake is a Jinja `undefined` at runtime, not a compile error.
-2. **Serial where it should be parallel.** `main.yml:155` sets `serial: 1` and the DVS step inserts
-   `pause: seconds: 10` twice (`dvs_hosts_vcenter.yml:32,56`). Deploying a nested ESXi VM is
-   dominated by OVA copy + guest boot (~8–12 min); with 4 hosts the job pays that four times.
-3. **Not reproducible.** `Containerfile:12` runs
-   `pip install --upgrade git+https://github.com/vmware/vsphere-automation-sdk-python.git`, and
-   `pip install ansible` is unpinned. The vSphere SDK that actually talks to vCenter changes
-   whenever the image is rebuilt.
-4. **Implicit knowledge in comments.** `esxinested.yml:57` — "vmware_guest fails to enable nics
-   correctly so change the networks via vmware_guest_network". `esxinested.yml:134-139` — wait for
-   TCP/443 because ESXi is still installing after Tools comes up. This is real domain knowledge with
-   no test behind it.
-5. **Retry loops as error handling.** `esxinested.yml:105-113` polls guest info 120×5s;
-   `vcnested.yml:128-140` polls the vCenter API 30×60s; `addhosts_vcenter.yml:98-113` retries host
-   add 3×30s. Four different retry styles, no shared timeout budget, no cancellation.
-
-None of this is a reason to distrust the Ansible's *behaviour* — it is a reason to stop maintaining
-the behaviour in YAML.
+The design answers all four with one decision: **the environment is a Kubernetes object, and a
+controller reconciles it.**
 
 ---
 
@@ -76,7 +50,7 @@ way it does.
 | `ARTIFACT_DIR` is uploaded to GCS **after** the step and is not shared | same README, artifact upload section | Good for logs, useless as a state or inter-step channel |
 | A step pod gets **in-cluster SA credentials to the build farm** and administers **its own namespace**; it cannot install cluster-scoped objects | `…/ipi/install/rbac/ipi-install-rbac-commands.sh:7-15` (unsets `$KUBECONFIG`, then creates RoleBindings in `${NAMESPACE}`); CRD install from a step is written to tolerate failure: `…/openshift-tests-extension/admission-crd-install/…-commands.sh:20-28` | A step **can** create namespaced CRs — the supported way to drive a persistent controller (§13) |
 | A **persistent controller** on the build farm is installed by GitOps manifests in `openshift/release`, applied by per-cluster applyconfig periodics — not by a step | `clusters/build-clusters/build-shared/ci-ns-ttl-controller/`, `build-shared/multiarch-tuning-operator/admin_01-operator.yaml:23-35`; `core-services/README.md:33-37` describes the same automation for core-services | An operator is possible, but installing it is a release-repo change owned by the build-farm owners (§13.2, §13.8) |
-| Credentials arrive as a **vault mount** | `nested-ova-ansible` step: `collection: vsphere`, `group: ibmcloud/ci`, `mount_path: /var/run/vault/vsphere-ibmcloud-ci` | Secrets are files, not env vars |
+| Credentials arrive as a **vault mount** | the CI step's `credentials:` stanza: `collection: vsphere`, `group: ibmcloud/ci`, `mount_path: /var/run/vault/vsphere-ibmcloud-ci` | Secrets are files, not env vars |
 | The vCenter slice is **leased**, and the lease is the real lifecycle | `CLUSTER_PROFILE_NAME=vsphere-elastic`, `$SHARED_DIR/LEASE_single.json` → `GOVC_URL/CLUSTER/DATACENTER/DATASTORE/NETWORK`, `vcpus`, `memory` | The job creates and destroys inside a leased scope. Lease expiry is the **outer** bound on a leak, measured in hours; §5.7's sweep exists because that bound is too slow to be a teardown strategy |
 
 Two in-repo precedents were examined as possible patterns to copy, and both were rejected:
@@ -98,7 +72,6 @@ Two in-repo precedents were examined as possible patterns to copy, and both were
 | Option | Runs in a Prow step | No controller | Reproducible | Teardown | Verdict |
 |---|---|---|---|---|---|
 | **Go CLI over govmomi, ensure-by-name** | yes | yes | pinned Go modules, single binary | delete by name; nothing to leak | **Selected** — the core package |
-| Keep Ansible, restructure | yes | yes | fixable (pin collections) | as today | Rejected: keeps the YAML control flow, which is the actual problem |
 | Terraform / OpenTofu | yes (precedent) | yes | yes | state tarball in `$SHARED_DIR` | Rejected: DSL, state plumbing, 1 MiB budget; buys nothing |
 | Pulumi (+ `pulumi-command`) | yes (precedent) | yes | yes | remote backend or tarball | Rejected: state without state's benefits; program-level side effects are preview-unsafe |
 | `NestedEnvironment` operator on the build farm | yes — writes a CR, waits on status | no (controller) | pinned image, mirrored | finalizer + GC | **Selected** as the CI front end (§13); the operator runs the same core package |
@@ -121,11 +94,11 @@ mounted from `openshift/release` (`run_as_script: true`) and runs nothing but `o
 Three properties make this a strict improvement:
 
 1. **Ownership by name replaces state.** Every object the provisioner creates has a name derived
-   from `CLUSTER_NAME` (§5.3) — the same convention the Ansible already uses for `state: absent`.
+   from `CLUSTER_NAME` (§5.3), so a later run can find them without having witnessed the create.
    `up` is therefore idempotent and re-runnable after a partial failure; `down` needs no state file
    and works even if `up` never finished.
 2. **Concurrency is free.** Hosts are independent; `errgroup` with a bounded limit turns N×T into
-   ~T. This is the largest wall-clock win available and it does not exist in the Ansible.
+   ~T. This is the largest wall-clock win available, and only reachable because phases are Go code.
 3. **The implicit knowledge becomes testable.** Waits become typed polls with budgets; the NIC
    workaround becomes a function with a comment and a test; vcsim gives a local fixture.
 
@@ -293,7 +266,7 @@ always longer than (§14.4).
 
 In-guest work (certificate installation, currently `getcerts.yml` with `get_url` + SSH) uses
 `guest.StartProgramInGuest` via the Tools channel that is already up. No SSH keys, no
-`ansible_ssh_extra_args`, no separate credential path.
+a separate credential path, and no SSH.
 
 ### 5.7 Failure semantics
 
@@ -397,7 +370,7 @@ the part of the job that is genuinely ours:
 | datacenter, cluster, standalone-host add, DVS, portgroup, VMFS datastore creation | `grep CreateDatacenter\|AddStandaloneHost\|CreateDVS\|CreateDatastore` returns **zero** hits in both repos |
 | OVF import **with OVF property injection** (`esxiova`, `vcenterova`, `httpova`) | vm-operator only does content-library and Fast Deploy OVF (`vmprovider.go:303-311`); CAPV has none |
 | nested-HV enablement | one extraConfig flag; vm-operator exposes it in its API (`virtualmachine_compute_types.go:166-170`) but the code is trivial |
-| host-side ordering: HBA rescan, maintenance-mode exit, host add, datastore on host | the Ansible is the only reference (`nested-ova-ansible/addhosts_vcenter.yml:98-204`) |
+| host-side ordering: HBA rescan, maintenance-mode exit, host add, datastore on host | there is no upstream to copy from; the vSphere API sequence is the reference |
 
 The honest split, after checking each file: **one** thing is cleanly copyable (`pkg/util/vsphere/client`,
 which imports govmomi and `pkg/log` only). Everything else in `vm-operator`'s vSphere packages is coupled
@@ -413,10 +386,9 @@ The step contract does not change, so no consumer needs editing.
 
 **Image.** Nothing new is needed on the step side. Today `ci/nested-environment-builder` is a **mirror**
 of `quay.io/ocp-splat/nested-environment-builder:latest` (`core-services/image-mirroring/_config.yaml:364-365`),
-published from `openshift-eng/nested-ova-ansible` by `.github/workflows/build.yml` + `Containerfile`,
+published from its own repository's build workflow,
 and pinned by consumers via `base_images`. After the change the step runs `oc` and `jq` and nothing else, so it can move to
-`from: upi-installer` — the image the vcm lease step already uses — and the Ansible repo can go away
-without building anything.
+`from: upi-installer` — the image the lease step already uses — so no image has to be built for it.
 
 The controller's image is separate and is not a CI image (§13.2): built and pushed to quay by
 `.github/workflows/ci.yml`, pulled by the Deployment on `vsphere02` with `imagePullPolicy: Always`.
@@ -425,9 +397,9 @@ The controller's image is separate and is not a CI image (§13.2): built and pus
 
 | Ref | Today | After |
 |---|---|---|
-| `ipi-conf-vsphere-nested` | `run_as_script: true`, `commands: …-commands.py` → `ansible_runner` → `ansible-playbook main.yml` | `commands: …-commands.sh` with `from: upi-installer` — heredoc → `oc create -f -` into `vsphere-infra-helpers`, `oc wait --for=condition=Ready`, then write `install-config.yaml`/`nested-inventory.json` from `.status` (§13.5) |
-| `ipi-conf-vsphere-nested-zones` | python shim writing `nested-ansible-platform.yaml` | **unchanged** |
-| `ipi-conf-vsphere-nested-host-groups` | python shim writing `nested-ansible-platform.yaml` | **unchanged** |
+| `ipi-conf-vsphere-nested` | `run_as_script: true` with a `commands:` script running the legacy provisioner | `commands: …-commands.sh` with `from: upi-installer` — heredoc → `oc create -f -` into `vsphere-infra-helpers`, `oc wait --for=condition=Ready`, then write `install-config.yaml`/`nested-inventory.json` from `.status` (§13.5) |
+| `ipi-conf-vsphere-nested-zones` | shim writing the platform file | **unchanged** |
+| `ipi-conf-vsphere-nested-host-groups` | shim writing the platform file | **unchanged** |
 
 **Chains and workflows** — also unchanged: `ipi-conf-vsphere-nested-{zones,host-groups}-chain`,
 `cucushift-installer-rehearse-vsphere-ipi-nested-{zones,host-groups}-provision`,
@@ -437,7 +409,7 @@ The controller's image is separate and is not a CI image (§13.2): built and pus
 
 | Input | Source |
 |---|---|
-| `SHARED_DIR/nested-ansible-platform.yaml` | written by the zones/host-groups shim |
+| `SHARED_DIR/<platform file>` | written by the zones/host-groups shim |
 | `SHARED_DIR/LEASE_single.json` | lease step (`status.server`, `status.topology.*`, `spec.vcpus`, `spec.memory`) |
 | `GOVC_URL/USERNAME/PASSWORD/DATACENTER/DATASTORE/CLUSTER/NETWORK` | lease-derived env, as today |
 | `CLUSTER_NAME`, `NAMESPACE`, `NESTED_PASSWORD`, `HOSTS_PER_FAILURE_DOMAIN`, `VCPUS`, `MEMORY`, `DISKGB` | step env |
@@ -530,10 +502,10 @@ cannot wedge a `ci-op-*` namespace (§14.5).
 | M0 | Operator skeleton: `api/v1alpha1` types, CRD, manager, reconciler with one no-op phase and the finalizer | `kubectl apply` a `NestedEnvironment` on `vsphere02`; it reaches `Ready` without touching vSphere; `oc delete` returns it to gone; envtest test covers both |
 | M1 | Media + ESXi VMs (parallel phases) | N ESXi VMs deployed from the OVA, nested-HV, 2 NICs, data disk resized; guest IP and 443 observed as conditions |
 | M2 | VCSA OVA + vApp properties | vCenter API reachable from inside the reconcile; `DeploymentOption.value` and `guestinfo.cis.*` set |
-| M3 | Fabric: DC, cluster, DRS/HA, hosts, datastores, DVS, tags, host groups, RP | `Ready` only when the nested vCenter matches the Ansible's output object-for-object (Appendix A) |
+| M3 | Fabric: DC, cluster, DRS/HA, hosts, datastores, DVS, tags, host groups, RP | `Ready` only when the nested vCenter matches the behaviour checklist object-for-object (Appendix A) |
 | M4 | Certs via guest ops | certs installed without SSH; CA PEM in `.status.vcenter.caCert` |
 | M5 | Teardown + GC sweep | `oc delete` removes everything in reverse order; the sweep finds a deliberately abandoned env |
-| M6 | CI cutover | rehearsal jobs green with the patched step ref; Ansible repo archived |
+| M6 | CI cutover | rehearsal jobs green with the patched step ref; the legacy provisioner retired |
 
 M1 is the first milestone worth reviewing in code: it forces the session, the wait primitives, the
 OVF path and the NIC quirk into their final shape, and it is where `RequeueAfter` either works or the
@@ -562,7 +534,7 @@ reconciler blocks.
    can be dropped, M4 disappears.
 3. **`vips.txt` and `nested-inventory.json` consumers** — enumerate them before changing shape.
    They are the least-documented part of the output contract.
-4. **`USING_NESTED_SHARED_DATASTORE`** semantics are currently a flag passed into the Ansible with
+4. **`USING_NESTED_SHARED_DATASTORE`** semantics are currently a flag passed into the legacy provisioner with
    no visible branch in the playbooks read for this design; confirm intent before encoding it.
 5. **Do we keep a `govc` escape hatch in the image?** (Recommendation: yes, for debugging only,
    never in the code path.)
@@ -570,17 +542,17 @@ reconciler blocks.
    vSphere CI job depends on: if it is down, nothing provisions; if it is buggy, it can delete
    another job's VMs. "Owns" therefore means *on call for it* — someone who answers when the nested
    provisioning breaks at 02:00 and decides whether to roll the image back. That should be the team
-   that owns the leases and the existing Ansible (splat/vSphere CI), not the platform team that owns
+   that owns the leases and the nested environments (splat/vSphere CI), not the platform team that owns
    the build cluster, because they are the ones who can tell a controller bug from a vCenter bug.
 
-7. **Does the API need an override escape hatch?** The Ansible included `/tmp/override-vars.yaml`
+7. **Does the API need an override escape hatch?** The legacy provisioner accepted an override file
    (`main.yml:14-21`), which let a job redefine any variable. Nothing in §13.3 replaces it. It only
-   worked because the Ansible read files inside the pod; if it is still wanted it must be a `spec`
+   worked because it read files inside the pod; if it is still wanted it must be a `spec`
    field, and that is an API freeze — decide before M1.
 8. **`vc_skip_tagging` is dropped silently.** Tagging is unconditional in Appendix A row 20, but the
-   Ansible gated it (`vc_skip_tagging != "true"`). Either carry the gate as `taggingPolicy:
+   legacy provisioner gated it. Either carry the gate as `taggingPolicy:
    Always|Never` or state that it is gone and why.
-9. **What does `nested-inventory.json` actually contain for its consumers?** The Ansible dumped full
+9. **What does `nested-inventory.json` actually contain for its consumers?** The legacy provisioner dumped full
     `hostvars` (`main.yml:195-199`), including the vCenter password. We refuse to reproduce that, so
     enumerating the fields consumers read decides whether `status.objects[]` is sufficient or the step
     must write a richer artifact (overlaps §12.3).
@@ -600,7 +572,7 @@ cluster-side Secret is a copy the owner updates when the password rotates, and t
 ### 13.1 The shape being proposed
 
 ```
-today:  job → step pod → ansible-playbook main.yml (from an image) → vs
+today:  job → step pod → legacy provisioner (from an image) → vs
 
 §13:    job → step pod → oc apply NestedEnvironment → controller reconciles → oc wait → vs
 ```
@@ -708,16 +680,16 @@ spec:                                # +kubebuilder:validation:XValidation:rule=
     namespace: <lease ns>            # +optional: empty means "the CR's own namespace" (read-time, not defaulted); immutable
   credentialsSecret: nested-vcenter  # LocalObjectReference, same namespace; keys username, password
   media:                             # which vSphere build to deploy — resolved by the step, recorded here
-    esxi:                            # the Ansible's esxiova
+    esxi:                            # the ESXi appliance OVF
       ovfURL: "http://<ova-host>/Nested_ESXi7.0u3q_Appliance_Template_v1.ova"
       version: "7.0u3q"              # +optional: for the ESXi<=vCenter check and for humans
-    vcenter:                         # the Ansible's vcenterova
+    vcenter:                         # the vCenter appliance OVF
       ovfURL: "http://<ova-host>/VMware-vCenter-Server-Appliance-8.0.2.00100-22617221_OVF10.ova"
       version: "8.0u2c"
-  hostsPerFailureDomain: 4           # *int32, Minimum=1, kubebuilder default 1  (Ansible's HOSTS)
+  hostsPerFailureDomain: 4           # *int32, Minimum=1, kubebuilder default 1
   datastoreSharing: Shared           # Enum Shared|Dedicated; §12.4 semantics still open
   timeoutSeconds: 5400               # *int32, Minimum=60: the whole-environment deadline (§14.4)
-  vcenter:                           # nested appliance options; defaults match the Ansible
+  vcenter:                           # nested appliance options
     domain: vsphere.local            # the `domain` vApp property
     deploymentOption: tiny           # Enum tiny|small|medium|large|infrastructure
   failureDomains:                    # +listType=map +listMapKey=name
@@ -767,7 +739,7 @@ What changed from the sketch, and why — each of these is frozen once a `v1` sh
 | no immutability | spec-root `XValidation: self == oldSelf` — editing `hostsPerFailureDomain` mid-flight would silently redefine teardown |
 | `datacenters`, `clustersPerDatacenter` in spec | deleted: one datacenter and cluster per failure domain is derivable (§5.3); the counts are reported in `status.topology` |
 | index-coupled `failureDomains: [names]` + `networks: [list]` | `failureDomains[]` objects keyed by `name`, each with its own networks |
-| failure domains implicitly mapped one datacenter/cluster per index | **`failureDomain.datacenter` and `.cluster` are explicit**, because production specs point several failure domains at one datacenter and cluster (the host-groups shim writes both zones at `cidatacenter-nested-0`/`cicluster-nested-0`). Derivation would have invented `cidatacenter-nested-1`, an object the Ansible never creates |
+| failure domains implicitly mapped one datacenter/cluster per index | **`failureDomain.datacenter` and `.cluster` are explicit**, because production specs point several failure domains at one datacenter and cluster (the host-groups shim writes both zones at `cidatacenter-nested-0`/`cicluster-nested-0`). Deriving one per index would invent `cidatacenter-nested-1`, an object nothing else expects |
 | `leaseRef` / `credentialsSecretRef` | `lease` / `credentialsSecret` — the convention drops the `Ref` suffix — both resource-specific types |
 | bare `int`, unvalidated version string | `*int32` + defaults |
 | `vcenterVersion: "7"\|"8"` enum — a closed set, and one string indexes *both* OVAs | `spec.media` with explicit `esxi`/`vcenter` OVF references. A new vSphere build needs no controller change and no frozen enum; mixed pairs (ESXi ≤ vCenter) are expressible; the version→URL mapping stays in the release step, where `VCENTER_VERSION` already lives. The CR records exactly which OVA ran, which a ConfigMap reference would not |
@@ -803,7 +775,7 @@ Rules the API carries:
   **`status.vcenter.caCert` replaces `$SHARED_DIR/additional_ca_cert.pem`** — the one output the
   controller cannot write directly, because it has no `$SHARED_DIR`. The step materialises both. The
   rest of the old inventory (per-host IPs, host group map) is a §12 question, not a status field: the
-  Ansible's dump also carried the vCenter password, which must never be reproduced.
+  legacy inventory also carried the vCenter password, which must never be reproduced.
 - **No `vips` in the CR.** `vips.txt` is written by an earlier step
   (`…/upi/conf/vsphere/vsphere-integration/upi-conf-vsphere-commands.sh:99-100`) and only read here;
   procurement does not own it.
@@ -841,7 +813,7 @@ cat <<EOF | oc create -f -          # same shape as the Lease request: heredoc, 
 apiVersion: nested.openshift.io/v1alpha1
 kind: NestedEnvironment
 metadata:
-  name: ${CLUSTER_NAME}            # host names derive from it, and the Ansible used CLUSTER_NAME too
+  name: ${CLUSTER_NAME}            # host names derive from it
   namespace: ${NS}
   labels:
     boskos-lease-group: "${LEASED_RESOURCE}"
@@ -890,7 +862,7 @@ is a risk the CLI does not have (a CLI can only break its own job):
    that one namespace; no `list` wildcard, no access to the controller's Secret.
 7. **One owner key.** §5.3/§8 write `nested.openshift.io/owner` as a label on vSphere objects;
    §13 needs it as a label to select on. Standardise on the **label**, and have the controller also
-   accept the annotation so an environment half-provisioned by the Ansible or an old CLI run is still
+   accept the annotation so an environment half-provisioned by an older run is still
    recognised.
 
 ### 13.7 Migration
@@ -975,44 +947,46 @@ a single-environment test and expensive to find in CI.
 ## Appendix A — Parity checklist (the definition of done)
 
 Each row must be observable in a rehearsal run, and most of them are **not** observable through
-`.status`. `Ready` means "the environment the installer needs exists", not "it matches the Ansible".
-Rows 4, 6, 9, 13, 15–17, 19, 20 and 23 (shares, hw version, disk unit, vApp properties, HA advanced
-settings, power policy, HBA rescan, DRS/MTU, tag targets, inventory content) are manifest-or-nothing:
-the rehearsal inspects the vSphere objects directly and compares them with a recording from the
-Ansible run. Treat that comparison, not the condition, as the definition of done.
+`.status`. `Ready` means "the environment the installer needs exists", not "it matches the checklist".
+The rows below are manifest-or-nothing: the rehearsal inspects the vSphere objects directly and
+compares them with a recording of a reference environment. Treat that comparison, not the condition, as
+the definition of done.
 
-| # | Task | Ansible anchor | Go |
+Status legend: **done** = implemented and unit-tested; **partial** = the mechanism exists, some inputs
+of this row do not; **open** = not implemented.
+
+| # | Behaviour | Implementation | Status |
 |---|---|---|---|
-| 1 | Resolve OVA media by version | `main.yml:24-36`, `group_vars/all.yml:vc_assets` | `phase/media` |
-| 2 | Derive topology from platform spec | `main.yml:37-92` | `platform` |
-| 3 | Sync OVA → template / Content Library | (CI-side today), `vcnested.yml:43-54` | `phase/media`, `vm.DeployFromOvf` |
-| 4 | Deploy nested ESXi from template: mem/cpu/cores, shares high, **nested-HV**, hw v21 | `esxinested.yml:36-54` | `vm.CloneFromTemplate` |
-| 5 | Attach + connect 2× vmxnet3 on the deployment portgroup | `esxinested.yml:56-77` | `vm.AddNics` |
-| 6 | Resize **disk unit 2** to `DISKGB` thin | `esxinested.yml:79-92` | `vm.ResizeDisk` |
-| 7 | Power on, wait IP, wait Tools, wait 443 | `esxinested.yml:94-138` | `vm.WaitReady` |
-| 8 | Deploy VCSA from library OVF | `vcnested.yml:43-54` | `vm.DeployFromOvf` |
-| 9 | vApp props: `DeploymentOption.value`, `guestinfo.cis.*` (dhcp, passwords, domain, autoconfig, ssh, shell) | `vcnested.yml:61-100` | `vm.SetVAppProps` |
-| 10 | Attach + connect 1 NIC | `vcnested.yml:55-60` | `vm.AddNics` |
-| 11 | Power on, wait IP (20 min), wait vCenter API, wait 443 | `vcnested.yml:104-148` | `vm.WaitReady` |
-| 12 | Create datacenters | `addhosts_vcenter.yml:37-42` | `ensure.EnsureDatacenter` |
-| 13 | Create clusters; DRS fullyAutomated; HA on with `das.ignoreInsufficientHbDatastore`, `das.ignoreRedundantNetWarning` | `addhosts_vcenter.yml:43-70` | `ensure.EnsureCluster` |
-| 14 | Add ESXi hosts to vCenter | `addhosts_vcenter.yml:98-113` | `ensure.EnsureHost` |
-| 15 | Host power policy high-performance, host auto-start, HBA rescan | `addhosts_vcenter.yml:115-174` | `ensure.EnsureHost` (sub-calls) |
-| 16 | VMFS datastore per host + NFS mounts | `addhosts_vcenter.yml:169-175`, `create_datastore.yml` | `ensure.EnsureVmfsDatastore`, `EnsureNfsDatastore` |
-| 17 | vMotion on vmk0, exit maintenance mode | `addhosts_vcenter.yml:176-204` | `ensure.EnsureHost` |
-| 18 | Resource pool `ipi-ci-clusters` | `addhosts_vcenter.yml:205-212` | `ensure.EnsureResourcePool` |
-| 19 | DVSwitch (6.6.0, MTU 9000, 1 uplink), add hosts on vmnic1, portgroup (VLAN 0, 120 ports, static) | `dvs_hosts_vcenter.yml` | `ensure.EnsureDvs`, `EnsurePortGroup` |
-| 20 | Zone/region tag categories + tags + attach to DC/cluster/host | `tagging.yml` | `ensure.EnsureTag` |
-| 21 | DRS host groups per zone | `host_groups.yml` | `ensure.EnsureHostGroup` |
-| 22 | vCenter certs | `getcerts.yml` | `phase/certs` (guest ops) — see §12 Q2 |
-| 23 | Inventory dump | `main.yml:195-199` | `inventory` |
-| 24 | Teardown | `vsphere_remove.yml` | `phase/teardown` |
+| 1 | Resolve the OVA sources and prove they are reachable | `phase/media` | done |
+| 2 | Derive topology from the spec (datacenters, clusters, hosts, networks) | `internal/platform` | done |
+| 3 | Import an OVF into a template, or deploy from it directly | `vm.DeployFromOvf` | done |
+| 4 | Deploy a nested ESXi host: memory, CPUs, cores-per-socket, high shares, nested virtualisation, hardware v21 | `vm.CloneFromTemplate`, `vm/configSpec` | done |
+| 5 | Attach and connect two vmxnet3 adapters on the deployment portgroup | `vm.CloneFromTemplate` (device changes), `vm.AttachNetworks` | done |
+| 6 | Grow the data disk thinly to the configured size, adding it when the template has none | `vm.EnsureDisk`, `vm.ResizeDisk` | done |
+| 7 | Power on, wait for guest addresses, wait for tools | `vm.PowerOn`, `vm.GuestAddress` | done |
+| 8 | Deploy the vCenter appliance from its OVF | `vm.DeployFromOvf` | done |
+| 9 | vApp properties: `DeploymentOption.value`, `guestinfo.cis.*` (address family, DHCP, passwords, domain, autoconfig, shell, ssh) | `vcenter.VAppProperties` | done |
+| 10 | Attach and connect the appliance's adapter | `vm.AttachNetworks` | done |
+| 11 | Power on, wait for the API to answer, then read its CA certificate | `vcenter/provider.go` (authenticated probe, `vsphere.CACert`) | done |
+| 12 | Create the nested datacenters | `ensure.EnsureDatacenter` | done |
+| 13 | Create clusters with DRS and HA enabled | `ensure.EnsureCluster` | partial — DRS/HA enabled, not tuned (`fullyAutomated`, HA advanced settings) |
+| 14 | Add the ESXi hosts to their clusters | `ensure.EnsureHost` | done |
+| 15 | Host power policy, host auto-start, HBA rescan | — | open |
+| 16 | A VMFS datastore per host (and optional NFS mounts) | `ensure.EnsureVmfsDatastore` + `HostVMFSCreator` | partial — VMFS implemented, NFS mounts open |
+| 17 | vMotion on vmk0, exit maintenance mode | — | open |
+| 18 | Resource pool `ipi-ci-clusters` | `ensure.EnsureResourcePool` | done |
+| 19 | Distributed switch (6.6.0, MTU 9000, one uplink), host uplink, untagged portgroup (120 static ports) | `ensure.EnsureDvs`, `ensure.EnsureDvsPortGroup` | partial — host uplink join (`vmnic1`) open |
+| 20 | Zone/region tag categories, tags, attach to datacenter and cluster | `ensure.EnsureTagCategory`, `EnsureTag`, `AttachTag`, `VAPITags` | done |
+| 21 | DRS host group per failure domain, membership exact | `ensure.EnsureHostGroup` | done |
+| 22 | Install the appliance's certificates | — | open (guest operations) |
+| 23 | Report the inventory the installer needs (vCenter address, CA, per-host addresses) | `status.vcenter`, `status.objects` | partial — the installer's inputs are done, the wider inventory is §12.9 |
+| 24 | Teardown in reverse order, with a bounded grace period | `phase/fabric` `DeleteStep` order + finalizer | done |
 
 ## Appendix B — Evidence index
 
 | Claim | Where |
 |---|---|
-| Step runs the Ansible via `ansible_runner` | `release/ci-operator/step-registry/ipi/conf/vsphere/nested/ipi-conf-vsphere-nested-commands.py:84-86` |
+| The step's script is mounted from the release repo | `release/ci-operator/step-registry/ipi/conf/vsphere/nested/ipi-conf-vsphere-nested-ref.yaml` (`run_as_script: true`) |
 | Step image and env contract | `…/ipi-conf-vsphere-nested-ref.yaml` |
 | Zones/host-groups shims write the platform file | `…/zones/…-commands.py`, `…/host-groups/…-commands.py` |
 | Consumers of the chain | `…/cucushift/installer/rehearse/vsphere/ipi/nested/*/`, `…/openshift/e2e/vsphere/nested/openshift-e2e-vsphere-nested-workflow.yaml` |
@@ -1026,5 +1000,5 @@ Ansible run. Treat that comparison, not the condition, as the definition of done
 | Job namespaces are reaped by TTL, not by the job | `clusters/build-clusters/build-shared/ci-ns-ttl-controller/ci-ns-ttl-controller_deployment.yaml`, `admin_ci-ns-ttl-controller_rbac.yaml` |
 | Controllers on build farms are installed by GitOps manifests | `clusters/build-clusters/build-shared/multiarch-tuning-operator/admin_01-operator.yaml:23-35` |
 | Controller deployed to the build farm by direct `oc apply`, image from quay | `vsphere-capacity-manager-vcenter-ctrl/deploy.yaml:31`, `README.md:32-36`, `.github/workflows/ci.yml` |
-| `ci/nested-environment-builder` is a mirror of a quay image | `core-services/image-mirroring/_config.yaml:364-365`; builder in `openshift-eng/nested-ova-ansible` `.github/workflows/build.yml` |
+| `ci/nested-environment-builder` is a mirror of a quay image | `core-services/image-mirroring/_config.yaml:364-365` |
 | Step script is mounted from the release repo, not the image | `…/ipi-conf-vsphere-nested-ref.yaml:1-8` (`run_as_script: true`, `commands: …-commands.py`) |
