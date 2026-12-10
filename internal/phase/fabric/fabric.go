@@ -21,13 +21,16 @@ package fabric
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/jcpowermac/nested-provisioner/api/v1alpha1"
 	"github.com/jcpowermac/nested-provisioner/internal/controller"
 	"github.com/jcpowermac/nested-provisioner/internal/platform"
+	"github.com/jcpowermac/nested-provisioner/internal/vsphere/ensure"
 )
 
 // Fabric is the vSphere surface this phase needs, one call per ordered step. It
@@ -88,6 +91,9 @@ func (p *Phase) steps() []step {
 	}
 }
 
+// retryInterval is how long a step in progress waits before being tried again.
+const retryInterval = 30 * time.Second
+
 // Reconcile converges every fabric step once. The steps are synchronous vSphere
 // operations, so the phase completes in one pass; anything that needs to wait
 // (a host connecting) is a condition on the object, not a requeue here.
@@ -101,6 +107,13 @@ func (p *Phase) Reconcile(ctx context.Context, env *v1alpha1.NestedEnvironment, 
 		observed, err := s.fn(ctx, env, top)
 		objects = append(objects, observed...)
 		if err != nil {
+			// A host that exists but is not usable yet — still connecting, or no
+			// DHCP lease — is a wait, not a failure. Degrading on it is what makes a
+			// nested ESXi that is simply still booting look like a broken
+			// environment (the sentinel exists for exactly this).
+			if errors.Is(err, ensure.ErrNotReady) {
+				return controller.Result{Objects: objects, RequeueAfter: retryInterval}, nil
+			}
 			// Report what exists before failing: a partially configured nested
 			// vCenter must still explain itself (design §5.7).
 			return controller.Result{Objects: objects}, fmt.Errorf("fabric: %s: %w", s.label, err)

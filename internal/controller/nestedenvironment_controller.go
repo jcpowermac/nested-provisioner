@@ -104,6 +104,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 				fmt.Sprintf("environment exceeded spec.timeoutSeconds; deadline was %s",
 					deadline(&env).UTC().Format(time.RFC3339)), false)
 		}
+		// The budget bounds the pass, not just its start: an appliance download can
+		// run for as long as the fetch allows, and a pass that outlives the deadline
+		// would keep holding the lease after the environment has already failed.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline(&env))
+		defer cancel()
 	}
 
 	env.Status.Topology = v1alpha1.ObservedTopology{
@@ -118,10 +124,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		res, err := phase.Reconcile(ctx, &env, top)
 		if err != nil {
 			log.Error(err, "phase failed", "phase", phase.Name())
-			// Keep what the phase did observe: a failed phase that already
-			// created hosts must still report them, or status stops explaining
-			// what exists (and teardown loses its fallback list).
-			env.Status.Objects = mergeObjects(env.Status.Objects, res.Objects, false)
+			// Keep everything this pass observed, not only the phase that failed: a
+			// failed phase that already created hosts must still report them (status
+			// stops explaining what exists, and teardown loses its fallback list),
+			// and a stale object from an earlier pass is how a host keeps an address
+			// it no longer has and blocks the phases behind it.
+			env.Status.Objects = mergeObjects(env.Status.Objects, append(observed, res.Objects...), false)
 			if res.VCenter != nil {
 				env.Status.VCenter = res.VCenter
 			}

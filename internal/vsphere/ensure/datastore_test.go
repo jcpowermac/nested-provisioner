@@ -30,6 +30,8 @@ type fakeVMFSCreator struct {
 	createErr  error
 	// inUse maps a canonical device name to the datastore already using it.
 	inUse map[string]string
+	// inUseErr is a failed read of a datastore's properties.
+	inUseErr error
 }
 
 func (f *fakeVMFSCreator) Datastores(context.Context) ([]string, error) {
@@ -41,6 +43,9 @@ func (f *fakeVMFSCreator) CandidateDisks(context.Context) ([]VMFSDevice, error) 
 }
 
 func (f *fakeVMFSCreator) DatastoreOnDevice(_ context.Context, canonical string) (string, error) {
+	if f.inUseErr != nil {
+		return "", f.inUseErr
+	}
 	return f.inUse[canonical], nil
 }
 
@@ -172,11 +177,46 @@ func TestEnsureVmfsDatastoreRefusesAUsedDevice(t *testing.T) {
 	}
 }
 
+// The in-use check reads each datastore on the host. A read that fails must stop
+// the run: a disk it could not inspect is not known to be free, and formatting
+// it destroys whatever is there.
+func TestEnsureVmfsDatastoreRefusesWhenTheDeviceCheckFails(t *testing.T) {
+	f := &fakeVMFSCreator{devices: devices(), inUseErr: errors.New("permission denied")}
+	_, err := EnsureVmfsDatastore(context.Background(), f, VMFSDatastoreSpec{
+		Name: "Datastore-10.0.0.5", DeviceCTD: "vmhba0:C0:T2:L0",
+	})
+	if err == nil {
+		t.Fatal("EnsureVmfsDatastore formatted a device it could not check for an existing datastore")
+	}
+	if len(f.created) != 0 {
+		t.Fatalf("created %v despite the device check failing", f.created)
+	}
+}
+
 func TestEnsureVmfsDatastoreReportsACreateFailure(t *testing.T) {
 	f := &fakeVMFSCreator{devices: devices(), createErr: errors.New("vmfs version unsupported")}
 	if _, err := EnsureVmfsDatastore(context.Background(), f, VMFSDatastoreSpec{
 		Name: "d", DeviceCTD: "vmhba0:C0:T2:L0",
 	}); err == nil {
 		t.Fatal("EnsureVmfsDatastore swallowed a create failure")
+	}
+}
+
+// The datastore system takes the device node ("/vmfs/devices/disks/naa..."), not
+// the canonical name: with the bare name vSphere answers "object could not be
+// found", which reads like a stale inventory rather than a wrong argument.
+func TestEnsureVmfsDatastoreUsesTheDevicePath(t *testing.T) {
+	f := &fakeVMFSCreator{devices: []VMFSDevice{
+		{CanonicalName: "naa.data", DevicePath: "/vmfs/devices/disks/naa.data", SizeBytes: 1 << 40},
+	}}
+	if _, err := EnsureVmfsDatastore(context.Background(), f, VMFSDatastoreSpec{
+		Name:             "Datastore-10.0.0.1",
+		DeviceCTD:        "vmhba0:C0:T2:L0",
+		MinimumSizeBytes: 1 << 40,
+	}); err != nil {
+		t.Fatalf("EnsureVmfsDatastore: %v", err)
+	}
+	if len(f.created) != 1 || f.created[0] != "Datastore-10.0.0.1@/vmfs/devices/disks/naa.data" {
+		t.Errorf("created = %v, want the device path", f.created)
 	}
 }

@@ -18,6 +18,11 @@ package ensure
 
 import (
 	"context"
+	"crypto/sha1"
+	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -84,5 +89,32 @@ func TestEnsureHostIsIdempotentForAnExistingHost(t *testing.T) {
 	}
 	if created {
 		t.Fatal("EnsureHost reported created=true for a host that already exists")
+	}
+}
+
+// vCenter wants the host's SHA-1 fingerprint in upper-case hex with no
+// separators; anything else is rejected as an unverified certificate.
+func TestTLSThumbprintFormat(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+
+	hostPort := strings.TrimPrefix(srv.URL, "https://")
+	got, err := tlsThumbprint(context.Background(), hostPort)
+	if err != nil {
+		t.Fatalf("tlsThumbprint: %v", err)
+	}
+	sum := sha1.Sum(srv.Certificate().Raw)
+	pairs := make([]string, 0, len(sum))
+	for _, b := range sum {
+		pairs = append(pairs, strings.ToUpper(hex.EncodeToString([]byte{b})))
+	}
+	want := strings.Join(pairs, ":")
+	if got != want {
+		t.Errorf("thumbprint = %q, want %q", got, want)
+	}
+	// vCenter rejects the compact 40-character form, so the separators are part of
+	// the contract, not cosmetics.
+	if len(got) != 59 || strings.Count(got, ":") != 19 {
+		t.Errorf("thumbprint %q is not 20 colon-separated pairs", got)
 	}
 }

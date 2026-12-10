@@ -23,6 +23,7 @@ import (
 
 	"github.com/vmware/govmomi/find"
 	"github.com/vmware/govmomi/object"
+	"github.com/vmware/govmomi/property"
 	"github.com/vmware/govmomi/vim25/mo"
 	"github.com/vmware/govmomi/vim25/soap"
 	vimtypes "github.com/vmware/govmomi/vim25/types"
@@ -71,6 +72,11 @@ func EnsureCluster(ctx context.Context, rt soap.RoundTripper, f *find.Finder, sp
 		lookup = spec.FullPath
 	}
 	if existing, err := f.ClusterComputeResource(ctx, lookup); err == nil {
+		// Converge, do not just find: a cluster created before this ran, or created
+		// by a failed pass, still has to end up with DRS and HA configured.
+		if err := configureCluster(ctx, existing); err != nil {
+			return false, err
+		}
 		if spec.ResourcePool != "" {
 			if _, err := EnsureResourcePool(ctx, f, existing, spec.ResourcePool); err != nil {
 				return false, err
@@ -85,14 +91,10 @@ func EnsureCluster(ctx context.Context, rt soap.RoundTripper, f *find.Finder, sp
 		return false, fmt.Errorf("ensure: folders of %q: %w", spec.Datacenter, err)
 	}
 
-	cluster, err := hostFolder.HostFolder.CreateCluster(ctx, spec.Name, vimtypes.ClusterConfigSpecEx{
-		DasConfig: &vimtypes.ClusterDasConfigInfo{
-			Enabled: vimtypes.NewBool(true),
-		},
-		DrsConfig: &vimtypes.ClusterDrsConfigInfo{
-			Enabled: vimtypes.NewBool(true),
-		},
-	})
+	// Created plain, then configured: vCenter rejects enabling HA in the create
+	// spec ("A specified parameter was not correct: spec.dasConfig"). The Ansible
+	// splits it the same way (addhosts_vcenter.yml:43-70).
+	cluster, err := hostFolder.HostFolder.CreateCluster(ctx, spec.Name, vimtypes.ClusterConfigSpecEx{})
 	if err != nil {
 		if isAlreadyExists(err) {
 			return false, nil
@@ -100,12 +102,70 @@ func EnsureCluster(ctx context.Context, rt soap.RoundTripper, f *find.Finder, sp
 		return false, fmt.Errorf("ensure: create cluster %q: %w", spec.Name, err)
 	}
 
+	if err := configureCluster(ctx, cluster); err != nil {
+		return false, err
+	}
 	if spec.ResourcePool != "" {
 		if _, err := EnsureResourcePool(ctx, f, cluster, spec.ResourcePool); err != nil {
 			return false, err
 		}
 	}
 	return true, nil
+}
+
+// resourcePoolNamed reports whether the cluster's root pool, or one of its
+// children, already has that name.
+//
+// Names are read as properties and not from object.Name(): a pool built from a
+// reference carries no inventory path, so Name() answers "resgroup-12", the check
+// misses every time, and the create fails with "already exists" on every pass.
+func resourcePoolNamed(ctx context.Context, root *object.ResourcePool, name string) (bool, error) {
+	var props mo.ResourcePool
+	if err := root.Properties(ctx, root.Reference(), []string{"resourcePool"}, &props); err != nil {
+		return false, fmt.Errorf("ensure: child pools: %w", err)
+	}
+	pc := property.DefaultCollector(root.Client())
+	refs := append([]vimtypes.ManagedObjectReference{root.Reference()}, props.ResourcePool...)
+	for _, ref := range refs {
+		var pool mo.ResourcePool
+		if err := pc.RetrieveOne(ctx, ref, []string{"name"}, &pool); err != nil {
+			return false, fmt.Errorf("ensure: name of resource pool %s: %w", ref.Value, err)
+		}
+		if pool.Name == name {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// configureCluster turns on DRS (fully automated) and HA without admission
+// control, with the two advanced settings that stop HA warning on a nested
+// cluster that has no redundant storage or network: the Ansible sets exactly these
+// (addhosts_vcenter.yml:50-70).
+func configureCluster(ctx context.Context, cluster *object.ClusterComputeResource) error {
+	spec := vimtypes.ClusterConfigSpecEx{
+		DrsConfig: &vimtypes.ClusterDrsConfigInfo{
+			Enabled:           vimtypes.NewBool(true),
+			DefaultVmBehavior: vimtypes.DrsBehaviorFullyAutomated,
+		},
+		DasConfig: &vimtypes.ClusterDasConfigInfo{
+			Enabled:                 vimtypes.NewBool(true),
+			HostMonitoring:          string(vimtypes.ClusterDasConfigInfoServiceStateEnabled),
+			AdmissionControlEnabled: vimtypes.NewBool(false),
+			Option: []vimtypes.BaseOptionValue{
+				&vimtypes.OptionValue{Key: "das.ignoreInsufficientHbDatastore", Value: "True"},
+				&vimtypes.OptionValue{Key: "das.ignoreRedundantNetWarning", Value: "True"},
+			},
+		},
+	}
+	task, err := cluster.Reconfigure(ctx, &spec, false)
+	if err != nil {
+		return fmt.Errorf("ensure: configure cluster %q: %w", cluster.Name(), err)
+	}
+	if err := task.Wait(ctx); err != nil {
+		return fmt.Errorf("ensure: wait for cluster %q configuration: %w", cluster.Name(), err)
+	}
+	return nil
 }
 
 // EnsureResourcePool converges a resource pool inside a cluster.
@@ -118,21 +178,12 @@ func EnsureResourcePool(ctx context.Context, f *find.Finder, cluster *object.Clu
 		return false, fmt.Errorf("ensure: root resource pool of cluster %q: %w", cluster.Name(), err)
 	}
 
-	// A pool named like its own root pool cannot exist twice: that is the pool.
-	if root.Name() == name {
-		return false, nil
+	exists, err := resourcePoolNamed(ctx, root, name)
+	if err != nil {
+		return false, err
 	}
-
-	// Child pools are read from the root pool's own property: v0.56 exposes no
-	// Children() on ResourcePool.
-	var props mo.ResourcePool
-	if err := root.Properties(ctx, root.Reference(), []string{"resourcePool"}, &props); err == nil {
-		for _, ref := range props.ResourcePool {
-			pool := object.NewResourcePool(root.Client(), ref)
-			if pool.Name() == name {
-				return false, nil
-			}
-		}
+	if exists {
+		return false, nil
 	}
 
 	// vSphere rejects a partially-populated allocation, and so does vcsim:

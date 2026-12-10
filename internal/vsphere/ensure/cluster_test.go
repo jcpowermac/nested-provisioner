@@ -137,3 +137,57 @@ func TestEnsureResourcePoolRequiresAName(t *testing.T) {
 	}
 	_ = c
 }
+
+// object.Name() on a ref-built resource pool answers the MOR value, so a check
+// that uses it never finds the pool and the create fails with "already exists" on
+// every pass. The second call must be a no-op.
+func TestEnsureResourcePoolIsIdempotent(t *testing.T) {
+	_, f := startVCSim(t)
+	ctx := context.Background()
+	dc, err := f.Datacenter(ctx, "DC0")
+	if err != nil {
+		t.Fatalf("datacenter: %v", err)
+	}
+	f.SetDatacenter(dc)
+	cluster, err := f.ClusterComputeResource(ctx, "DC0_C0")
+	if err != nil {
+		t.Fatalf("cluster: %v", err)
+	}
+
+	created, err := EnsureResourcePool(ctx, f, cluster, "ipi-ci-clusters")
+	if err != nil {
+		t.Fatalf("first EnsureResourcePool: %v", err)
+	}
+	if !created {
+		t.Error("first call did not report creating the pool")
+	}
+	created, err = EnsureResourcePool(ctx, f, cluster, "ipi-ci-clusters")
+	if err != nil {
+		t.Fatalf("second EnsureResourcePool: %v", err)
+	}
+	if created {
+		t.Error("second call created the pool again")
+	}
+
+	// The lookup itself must find the pool: vcsim answers "already exists" to a
+	// duplicate create, which the ensure swallows, so only this asserts the name
+	// comparison works at all.
+	root, err := cluster.ResourcePool(ctx)
+	if err != nil {
+		t.Fatalf("root pool: %v", err)
+	}
+	exists, err := resourcePoolNamed(ctx, root, "ipi-ci-clusters")
+	if err != nil {
+		t.Fatalf("resourcePoolNamed: %v", err)
+	}
+	if !exists {
+		t.Error("resourcePoolNamed did not find the pool it just created")
+	}
+	exists, err = resourcePoolNamed(ctx, root, "not-a-pool")
+	if err != nil {
+		t.Fatalf("resourcePoolNamed: %v", err)
+	}
+	if exists {
+		t.Error("resourcePoolNamed found a pool that does not exist")
+	}
+}

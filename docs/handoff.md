@@ -124,6 +124,25 @@ Expect the first success to take 10-20 minutes: the ESXi OVA is 864 MB, download
   this setup.
 - **The image**: builds fine on-cluster (the build reached "Successfully tagged"), but cannot be pushed:
   the registry is disabled. A real deployment needs quay, or a registry with storage.
+- **Logging is not usable for debugging** (asked for after the 2026-12-10 session; do this before the
+  next on-call rotation). What is wrong, observed first-hand:
+  - every ordinary phase failure prints a full controller-runtime stack trace, so the actual message is
+    buried; you end up filtering `^github|^sigs|^k8s` out of `oc logs` by hand.
+  - there is no progress signal at all for the long steps: a 9GB VCSA download and import logs nothing
+    for ~35 minutes, so "is it stuck?" is unanswerable from the pod.
+  - two log formats are mixed: govmomi paths go through stdlib `log` (`2026/12/10 10:42:30 ovf: ...`)
+    while the manager uses zap (`2026-12-10T…Z INFO`), so nothing can be level-filtered.
+  - the OVF importer's upload progress logs every ~100ms (`Uploading … (62%, 4.9MiB/s)`), which for the
+    VCSA is tens of thousands of lines that bury the one error that matters.
+  - no structured fields, so you cannot filter per host or per datacenter; no step start/finish with
+    duration; vCenter task references are never logged, so correlating with the vCenter task list is
+    guesswork.
+  - verbosity is not wired: `--zap-log-level`/`-v` do nothing, so there is no way to ask for detail
+    without a rebuild.
+  Fix sketch: logr everywhere (drop stdlib `log` in `internal/vsphere/vm/ovf.go`), throttled progress
+  (every 30s or 5%, not per chunk), one INFO line per phase step with `phase`, `step`, `host`/`object`
+  and `duration`, expected failures logged with the message and no stack, and a real `--zap-log-level`
+  flag. Keep `.status` the primary surface; logs are for "why is it not converging".
 
 ## Traps worth remembering
 

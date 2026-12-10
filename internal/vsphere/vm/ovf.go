@@ -31,14 +31,16 @@ import (
 
 	"github.com/vmware/govmomi/find"
 	"github.com/vmware/govmomi/object"
+	"github.com/vmware/govmomi/ovf"
 	"github.com/vmware/govmomi/ovf/importer"
 	"github.com/vmware/govmomi/vim25"
 	vimtypes "github.com/vmware/govmomi/vim25/types"
 )
 
-// descriptorTimeout bounds fetching the OVF descriptor. The descriptor is small;
-// the disks are downloaded by the hypervisor, not by us.
-const descriptorTimeout = 60 * time.Second
+// fetchTimeout bounds downloading the appliance. It is generous on purpose: the
+// vCenter OVA is 8.4GB, which is around half an hour at the build farm's ~5MB/s,
+// and a short timeout here fails a deploy that was going to work.
+const fetchTimeout = 2 * time.Hour
 
 // OVFSpec is everything needed to deploy one appliance from an OVF.
 type OVFSpec struct {
@@ -89,6 +91,20 @@ func DeployFromOvf(ctx context.Context, c *vim25.Client, f *find.Finder, spec OV
 		}
 		if spec.Owner != "" && owner != spec.Owner {
 			return nil, false, fmt.Errorf("ovf: %q exists and is owned by %q, not %q", spec.Name, owner, spec.Owner)
+		}
+		// A deploy that finished the import but died before its properties were
+		// applied leaves an appliance that boots unconfigured, so a retry has to
+		// finish the job rather than report the VM as done. Re-applying is
+		// idempotent, and only done while it is off: vSphere can reject vApp edits
+		// on a running VM.
+		state, err := existing.PowerState(ctx)
+		if err != nil {
+			return nil, false, fmt.Errorf("ovf: power state of existing %q: %w", spec.Name, err)
+		}
+		if state == vimtypes.VirtualMachinePowerStatePoweredOff {
+			if err := SetVAppProperties(ctx, existing, spec.Properties); err != nil {
+				return nil, false, err
+			}
 		}
 		return existing, false, nil
 	} else if !isNotFound(err) {
@@ -144,13 +160,13 @@ func DeployFromOvf(ctx context.Context, c *vim25.Client, f *find.Finder, spec OV
 	}
 
 	name := spec.Name
+	var vappProps map[string]string
 	opts := importer.Options{
 		Name:             &name,
 		DiskProvisioning: "thin",
 		Deployment:       spec.DeploymentOption,
 		Annotation:       OwnerAnnotation + "=" + spec.Owner,
 		PowerOn:          false,
-		PropertyMapping:  ovfPropertyMapping(spec.Properties),
 		InjectOvfEnv:     false,
 		MarkAsTemplate:   false,
 	}
@@ -162,11 +178,27 @@ func DeployFromOvf(ctx context.Context, c *vim25.Client, f *find.Finder, spec OV
 	if err != nil {
 		return nil, false, err
 	}
+	envelope, err := ovfEnvelope(entry, imp.Archive)
+	if err != nil {
+		return nil, false, err
+	}
+
+	// Only properties the appliance declares as user configurable may travel as
+	// OVF properties; the rest are rejected at import time with "Property X is not
+	// user configurable" (the VCSA marks almost all of its guestinfo.* that way).
+	// Everything else is set on the deployed VM instead, which is also what the
+	// Ansible does (nested-ova-ansible/vcnested.yml:72-98). Assigned
+	// unconditionally: an appliance whose properties are all non-configurable must
+	// send none of them here, not all of them.
+	opts.PropertyMapping, vappProps, err = ovfProperties(envelope, spec.Properties)
+	if err != nil {
+		return nil, false, err
+	}
 
 	// Map by the OVF's own network names. Guessing one ("Network 1") leaves the
 	// appliance's real network unmapped, and vSphere then fails with "Host did not
 	// have any virtual network defined".
-	if mapping, err := ovfNetworkMappings(entry, imp.Archive, spec.Networks); err != nil {
+	if mapping, err := ovfNetworkMappings(envelope, spec.Networks); err != nil {
 		return nil, false, err
 	} else if len(mapping) > 0 {
 		opts.NetworkMapping = mapping
@@ -180,6 +212,11 @@ func DeployFromOvf(ctx context.Context, c *vim25.Client, f *find.Finder, spec OV
 	deployed, err := f.VirtualMachine(ctx, spec.Name)
 	if err != nil {
 		return nil, false, fmt.Errorf("ovf: find %q after import (ref %s): %w", spec.Name, ref.Value, err)
+	}
+
+	// Before power-on, which is when the appliance reads them.
+	if err := SetVAppProperties(ctx, deployed, vappProps); err != nil {
+		return nil, false, err
 	}
 
 	// The import carries the annotation through, but teardown depends on it, so
@@ -211,9 +248,9 @@ func fetchArchive(ctx context.Context, spec OVFSpec) (string, func(), error) {
 
 	client := spec.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Minute}
+		client = &http.Client{Timeout: fetchTimeout}
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+	reqCtx, cancel := context.WithTimeout(ctx, fetchTimeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, spec.OVFURL, nil)
@@ -287,31 +324,8 @@ func archiveFor(ovfURL string, c *vim25.Client) importer.Archive {
 	return &importer.TapeArchive{Path: ovfURL, Opener: opener}
 }
 
-// ovfPropertyMapping turns vApp property values into the importer's form, in a
-// stable order.
-func ovfPropertyMapping(props map[string]string) []importer.Property {
-	if len(props) == 0 {
-		return nil
-	}
-	keys := make([]string, 0, len(props))
-	for k := range props {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	out := make([]importer.Property, 0, len(keys))
-	for _, k := range keys {
-		out = append(out, importer.Property{Key: k, Value: props[k]})
-	}
-	return out
-}
-
-// ovfNetworkMappings reads the network names out of the appliance's descriptor and
-// maps them onto the portgroups the caller asked for, one portgroup per OVF
-// network (repeating if the caller gave fewer).
-func ovfNetworkMappings(entry string, archive importer.Archive, networks []string) ([]importer.Network, error) {
-	if len(networks) == 0 {
-		return nil, nil
-	}
+// ovfEnvelope reads and parses the appliance's descriptor.
+func ovfEnvelope(entry string, archive importer.Archive) (*ovf.Envelope, error) {
 	descriptor, err := importer.ReadOvf(entry, archive)
 	if err != nil {
 		return nil, fmt.Errorf("ovf: read descriptor %q: %w", entry, err)
@@ -320,9 +334,55 @@ func ovfNetworkMappings(entry string, archive importer.Archive, networks []strin
 	if err != nil {
 		return nil, fmt.Errorf("ovf: parse descriptor %q: %w", entry, err)
 	}
+	return envelope, nil
+}
 
+// ovfProperties splits what the caller wants to set into the values the OVF
+// property mapping may carry and the values that have to be written to the VM's
+// vApp config afterwards. A property the appliance does not declare cannot go in
+// the mapping either, so it is left to the vApp edit, which skips what the VM does
+// not have: an appliance version that dropped a property must not fail the deploy.
+func ovfProperties(envelope *ovf.Envelope, props map[string]string) ([]importer.Property, map[string]string, error) {
+	if len(props) == 0 {
+		return nil, nil, nil
+	}
+	declared := make(map[string]*bool)
+	if envelope.VirtualSystem != nil {
+		for _, product := range envelope.VirtualSystem.Product {
+			for _, property := range product.Property {
+				declared[property.Key] = property.UserConfigurable
+			}
+		}
+	}
+
+	keys := make([]string, 0, len(props))
+	for k := range props {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var ovfProps []importer.Property
+	vappProps := make(map[string]string)
+	for _, k := range keys {
+		userConfigurable, ok := declared[k]
+		if ok && userConfigurable != nil && *userConfigurable {
+			ovfProps = append(ovfProps, importer.Property{Key: k, Value: props[k]})
+			continue
+		}
+		vappProps[k] = props[k]
+	}
+	return ovfProps, vappProps, nil
+}
+
+// ovfNetworkMappings reads the network names out of the appliance's descriptor and
+// maps them onto the portgroups the caller asked for, one portgroup per OVF
+// network (repeating if the caller gave fewer).
+func ovfNetworkMappings(envelope *ovf.Envelope, networks []string) ([]importer.Network, error) {
+	if len(networks) == 0 {
+		return nil, nil
+	}
 	if envelope.Network == nil {
-		return nil, fmt.Errorf("ovf: descriptor %q declares no network, so a portgroup cannot be attached", entry)
+		return nil, fmt.Errorf("ovf: the descriptor declares no network, so a portgroup cannot be attached")
 	}
 	out := make([]importer.Network, 0, len(envelope.Network.Networks))
 	for i, n := range envelope.Network.Networks {
@@ -332,36 +392,9 @@ func ovfNetworkMappings(entry string, archive importer.Archive, networks []strin
 		})
 	}
 	if len(out) == 0 {
-		return nil, fmt.Errorf("ovf: descriptor %q declares no network, so a portgroup cannot be attached", entry)
+		return nil, fmt.Errorf("ovf: the descriptor declares no network, so a portgroup cannot be attached")
 	}
 	return out, nil
-}
-
-func fetchDescriptor(ctx context.Context, spec OVFSpec) (string, error) {
-	client := spec.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: descriptorTimeout}
-	}
-	reqCtx, cancel := context.WithTimeout(ctx, descriptorTimeout)
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, spec.OVFURL, nil)
-	if err != nil {
-		return "", fmt.Errorf("ovf: %q: %w", spec.OVFURL, err)
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("ovf: fetch descriptor %q: %w", spec.OVFURL, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("ovf: fetch descriptor %q: status %d", spec.OVFURL, resp.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return "", fmt.Errorf("ovf: read descriptor %q: %w", spec.OVFURL, err)
-	}
-	return string(body), nil
 }
 
 func datastoreFor(ctx context.Context, f *find.Finder, spec OVFSpec) (*object.Datastore, error) {
@@ -377,93 +410,4 @@ func datastoreFor(ctx context.Context, f *find.Finder, spec OVFSpec) (*object.Da
 		return nil, fmt.Errorf("ovf: default datastore: %w", err)
 	}
 	return ds, nil
-}
-
-// propertyMappings turns vApp property values into OVF property mappings, in a
-// stable order so the generated spec does not churn between reconciles.
-func propertyMappings(props map[string]string) []vimtypes.KeyValue {
-	if len(props) == 0 {
-		return nil
-	}
-	keys := make([]string, 0, len(props))
-	for k := range props {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	out := make([]vimtypes.KeyValue, 0, len(keys))
-	for _, k := range keys {
-		out = append(out, vimtypes.KeyValue{Key: k, Value: props[k]})
-	}
-	return out
-}
-
-// AttachNetworks converges the VM's adapters onto the given portgroups. The
-// Ansible attaches after deploy for the same reason (esxinested.yml:56-77): an
-// appliance OVF names its network "Network 1", so mapping by name silently
-// leaves the adapter disconnected.
-func AttachNetworks(ctx context.Context, vmObj *object.VirtualMachine, networks []string, f *find.Finder) error {
-	if len(networks) == 0 {
-		return nil
-	}
-	spec := CloneSpec{Networks: networks}
-	if owner, err := ownerOf(ctx, vmObj); err == nil && owner != "" {
-		spec.Owner = owner
-	}
-	changes, err := nicChanges(ctx, f, spec)
-	if err != nil {
-		return err
-	}
-	// Remove adapters the OVF created but did not connect, then add ours, so a
-	// re-run converges instead of stacking adapters.
-	devices, err := vmObj.Device(ctx)
-	if err != nil {
-		return fmt.Errorf("vm: devices of %q: %w", vmObj.Name(), err)
-	}
-	for _, d := range devices.SelectByType((*vimtypes.VirtualEthernetCard)(nil)) {
-		card, ok := d.(vimtypes.BaseVirtualDevice)
-		if !ok {
-			continue
-		}
-		changes = append(changes, &vimtypes.VirtualDeviceConfigSpec{
-			Operation: vimtypes.VirtualDeviceConfigSpecOperationRemove,
-			Device:    card,
-		})
-	}
-	for _, change := range changes {
-		if err := vmObj.EditDevice(ctx, change.GetVirtualDeviceConfigSpec().Device); err != nil {
-			return fmt.Errorf("vm: attach network to %q: %w", vmObj.Name(), err)
-		}
-	}
-	return nil
-}
-
-// networkMappings maps each OVF network name onto the portgroup of that name in
-// the inventory. The Ansible attached every adapter to the deployment network,
-// so the mapping is by name; a name that does not resolve is an error rather
-// than a VM with an unconnected adapter.
-func networkMappings(ctx context.Context, f *find.Finder, networks []string) ([]vimtypes.OvfNetworkMapping, error) {
-	if len(networks) == 0 {
-		return nil, nil
-	}
-	out := make([]vimtypes.OvfNetworkMapping, 0, len(networks))
-	for _, n := range networks {
-		network, err := f.Network(ctx, n)
-		if err != nil {
-			return nil, fmt.Errorf("ovf: network %q: %w", n, err)
-		}
-		out = append(out, vimtypes.OvfNetworkMapping{Name: n, Network: network.Reference()})
-	}
-	return out, nil
-}
-
-func describeOVFErrors(errs []vimtypes.LocalizedMethodFault) string {
-	msgs := make([]string, 0, len(errs))
-	for _, e := range errs {
-		if e.LocalizedMessage != "" {
-			msgs = append(msgs, e.LocalizedMessage)
-			continue
-		}
-		msgs = append(msgs, fmt.Sprintf("%T", e.Fault))
-	}
-	return strings.Join(msgs, "; ")
 }

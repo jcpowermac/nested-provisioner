@@ -67,8 +67,25 @@ type Client struct {
 }
 
 // Finder is the cached inventory finder for this connection.
+//
+// It is shared and its datacenter is whatever the last caller set, so anything
+// that looks an object up by name must go through FinderAt instead: without a
+// datacenter, a name lookup fails with "please specify a datacenter".
 func (c *Client) Finder() *find.Finder {
 	return c.finder
+}
+
+// FinderAt returns the shared finder pinned to one datacenter.
+func (c *Client) FinderAt(ctx context.Context, datacenter string) (*find.Finder, error) {
+	if strings.TrimSpace(datacenter) == "" {
+		return nil, fmt.Errorf("vsphere: a datacenter is required to look objects up by name")
+	}
+	dc, err := c.finder.Datacenter(ctx, datacenter)
+	if err != nil {
+		return nil, fmt.Errorf("vsphere: datacenter %q: %w", datacenter, err)
+	}
+	c.finder.SetDatacenter(dc)
+	return c.finder, nil
 }
 
 // New connects and logs in. The caller must Logout.

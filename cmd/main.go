@@ -27,11 +27,14 @@ import (
 	// to ensure that exec-entrypoint and run can make use of them.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -92,6 +95,11 @@ func main() {
 			"or new environments queue behind a 20-40 minute OVF deploy (design §14.1).")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
+	// The environment and its Lease live in the controller's own namespace, and the
+	// deployed RBAC is a Role, not a ClusterRole (design §13.6), so the watch has to
+	// be namespaced too. Empty keeps the cluster-wide watch the laptop uses.
+	watchNamespace := flag.String("namespace", os.Getenv("WATCH_NAMESPACE"),
+		"Namespace to watch; empty watches every namespace.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -195,6 +203,15 @@ func main() {
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       "c40859b8.openshift.io",
+		Cache:                  cacheOptions(*watchNamespace),
+		Client: client.Options{
+			Cache: &client.CacheOptions{
+				// The credentials Secret is read by name and never watched: caching it
+				// would need list/watch on every Secret in the namespace, and the
+				// deployed Role grants get only (design §13.6).
+				DisableFor: []client.Object{&corev1.Secret{}},
+			},
+		},
 		// LeaderElectionReleaseOnCancel defines if the leader should step down voluntarily
 		// when the Manager ends. This requires the binary to immediately end when the
 		// Manager is stopped, otherwise, this setting is unsafe. Setting this significantly
@@ -279,4 +296,12 @@ func main() {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)
 	}
+}
+
+// cacheOptions scopes the manager's watches, and nothing else, to one namespace.
+func cacheOptions(namespace string) cache.Options {
+	if namespace == "" {
+		return cache.Options{}
+	}
+	return cache.Options{DefaultNamespaces: map[string]cache.Config{namespace: {}}}
 }

@@ -99,6 +99,7 @@ func (c *HostVMFSCreator) CandidateDisks(ctx context.Context) ([]VMFSDevice, err
 		candidates := []string{disk.CanonicalName, disk.DisplayName, disk.DevicePath}
 		out = append(out, VMFSDevice{
 			CanonicalName: disk.CanonicalName,
+			DevicePath:    disk.DevicePath,
 			DeviceCTD:     compact(candidates),
 			SizeBytes:     int64(disk.Capacity.BlockSize) * int64(disk.Capacity.Block),
 		})
@@ -116,14 +117,18 @@ func (c *HostVMFSCreator) DatastoreOnDevice(ctx context.Context, canonicalName s
 	for _, ds := range datastores {
 		var props mo.Datastore
 		if err := ds.Properties(ctx, ds.Reference(), []string{"info"}, &props); err != nil {
-			continue
+			// A datastore whose properties cannot be read might be the one using
+			// this device: reporting it as free would format it.
+			return "", fmt.Errorf("ensure: properties of a datastore on %q: %w", c.host.Name(), err)
 		}
 		vmfs, ok := props.Info.(*vimtypes.VmfsDatastoreInfo)
 		if !ok || vmfs.Vmfs == nil {
 			continue
 		}
 		for _, extent := range vmfs.Vmfs.Extent {
-			if extent.DiskName == canonicalName {
+			// ESXi reports the extent as a device path on newer builds and as the
+			// canonical name on older ones; either is this device.
+			if extent.DiskName == canonicalName || strings.HasSuffix(extent.DiskName, canonicalName) {
 				name, err := ds.ObjectName(ctx)
 				if err != nil {
 					return "", fmt.Errorf("ensure: name of datastore on device %q: %w", canonicalName, err)
@@ -135,15 +140,16 @@ func (c *HostVMFSCreator) DatastoreOnDevice(ctx context.Context, canonicalName s
 	return "", nil
 }
 
-// CreateVMFS formats the device as VMFS and creates the datastore.
-func (c *HostVMFSCreator) CreateVMFS(ctx context.Context, name, canonicalName string) error {
+// CreateVMFS formats the device as VMFS and creates the datastore. The device is
+// the "/vmfs/devices/disks/..." path, which is the form the datastore system takes.
+func (c *HostVMFSCreator) CreateVMFS(ctx context.Context, name, devicePath string) error {
 	// vSphere needs a partition spec, which it derives from the device.
-	options, err := c.datastore.QueryVmfsDatastoreCreateOptions(ctx, canonicalName)
+	options, err := c.datastore.QueryVmfsDatastoreCreateOptions(ctx, devicePath)
 	if err != nil {
-		return fmt.Errorf("ensure: vmfs options for %q on %q: %w", canonicalName, c.host.Name(), err)
+		return fmt.Errorf("ensure: vmfs options for %q on %q: %w", devicePath, c.host.Name(), err)
 	}
 	if len(options) == 0 {
-		return fmt.Errorf("ensure: %q offers no VMFS create option on %q", canonicalName, c.host.Name())
+		return fmt.Errorf("ensure: %q offers no VMFS create option on %q", devicePath, c.host.Name())
 	}
 	spec := options[0].Spec
 
@@ -151,7 +157,7 @@ func (c *HostVMFSCreator) CreateVMFS(ctx context.Context, name, canonicalName st
 	// one, which is what vSphere always returns here.
 	createPtr, ok := spec.(*vimtypes.VmfsDatastoreCreateSpec)
 	if !ok {
-		return fmt.Errorf("ensure: %q returned a %T VMFS option, want VmfsDatastoreCreateSpec", canonicalName, spec)
+		return fmt.Errorf("ensure: %q returned a %T VMFS option, want VmfsDatastoreCreateSpec", devicePath, spec)
 	}
 	create := *createPtr
 	create.Vmfs.VolumeName = name
@@ -163,7 +169,7 @@ func (c *HostVMFSCreator) CreateVMFS(ctx context.Context, name, canonicalName st
 
 	ds, err := c.datastore.CreateVmfsDatastore(ctx, create)
 	if err != nil {
-		return fmt.Errorf("ensure: create vmfs datastore %q on %q: %w", name, canonicalName, err)
+		return fmt.Errorf("ensure: create vmfs datastore %q on %q: %w", name, devicePath, err)
 	}
 	_ = ds
 	return nil

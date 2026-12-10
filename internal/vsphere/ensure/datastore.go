@@ -29,8 +29,13 @@ const VMFSVersion = "6"
 
 // VMFSDevice is one candidate disk on a nested host.
 type VMFSDevice struct {
-	// CanonicalName is the device path vSphere reports, e.g. "t10.ATA_____...".
+	// CanonicalName is the disk's canonical name, e.g. "naa.6000...".
 	CanonicalName string
+	// DevicePath is the same disk as a device node, e.g.
+	// "/vmfs/devices/disks/naa.6000...". Creating a VMFS datastore needs this
+	// form: QueryVmfsDatastoreCreateOptions answers "object could not be found"
+	// for the bare canonical name.
+	DevicePath string
 	// DeviceCTD is the controller:target:device list, e.g. ["vmhba0:C0:T2:L0"].
 	DeviceCTD []string
 	// SizeBytes is the device size.
@@ -50,8 +55,8 @@ type VMFSCreator interface {
 	// when the device is free. It exists so a shared or reused LUN is never
 	// formatted a second time.
 	DatastoreOnDevice(ctx context.Context, canonicalName string) (string, error)
-	// CreateVMFS creates a VMFS datastore with this name on this device.
-	CreateVMFS(ctx context.Context, name, canonicalName string) error
+	// CreateVMFS creates a VMFS datastore with this name on this device path.
+	CreateVMFS(ctx context.Context, name, devicePath string) error
 }
 
 // VMFSDatastoreSpec is one nested datastore to converge.
@@ -113,14 +118,25 @@ func EnsureVmfsDatastore(ctx context.Context, creator VMFSCreator, spec VMFSData
 			device.CanonicalName, using, spec.Name)
 	}
 
-	if err := creator.CreateVMFS(ctx, spec.Name, device.CanonicalName); err != nil {
-		return false, fmt.Errorf("ensure: create datastore %q on %q: %w", spec.Name, device.CanonicalName, err)
+	devicePath := device.DevicePath
+	if devicePath == "" {
+		devicePath = device.CanonicalName
+	}
+	if err := creator.CreateVMFS(ctx, spec.Name, devicePath); err != nil {
+		return false, fmt.Errorf("ensure: create datastore %q on %q: %w", spec.Name, devicePath, err)
 	}
 	return true, nil
 }
 
-// SelectDevice picks the single device whose CTD matches. Zero matches and
-// ambiguous matches are both errors: guessing would format the wrong disk.
+// SelectDevice picks the disk to format: the one whose CTD matches, and failing
+// that the one disk large enough to be the data disk this operator created.
+//
+// The CTD is the Ansible's rule (create_datastore.yml:16-37), but it is tied to
+// the appliance's controller layout: ESXi 8.0u3g puts the same disks on vmhba1
+// instead of vmhba0, so a CTD-only rule stops matching after an appliance bump.
+// Size is the property that survives that: the data disk is the one sized to
+// spec, and the boot disks are two orders of magnitude smaller. Zero matches and
+// ambiguous matches are still errors: guessing would format the wrong disk.
 func SelectDevice(devices []VMFSDevice, ctd string, minimumSizeBytes int64) (VMFSDevice, error) {
 	var matches []VMFSDevice
 	for _, d := range devices {
@@ -129,6 +145,22 @@ func SelectDevice(devices []VMFSDevice, ctd string, minimumSizeBytes int64) (VMF
 				matches = append(matches, d)
 				break
 			}
+		}
+	}
+	if len(matches) == 0 && minimumSizeBytes > 0 {
+		for _, d := range devices {
+			if d.SizeBytes >= minimumSizeBytes {
+				matches = append(matches, d)
+			}
+		}
+		if len(matches) > 1 {
+			names := make([]string, 0, len(matches))
+			for _, d := range matches {
+				names = append(names, fmt.Sprintf("%s (%d bytes)", d.CanonicalName, d.SizeBytes))
+			}
+			sort.Strings(names)
+			return VMFSDevice{}, fmt.Errorf("no disk matches device %q and %d disks are at least %d bytes, so the data disk is ambiguous: %s",
+				ctd, len(matches), minimumSizeBytes, strings.Join(names, ", "))
 		}
 	}
 

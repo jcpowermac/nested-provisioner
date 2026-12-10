@@ -58,9 +58,6 @@ type Target struct {
 	// Datastore is the lease's datastore basename, empty when the lease does not
 	// name one (the clone then uses the template's).
 	Datastore string
-	// VCPUs and MemoryGiB are the lease's total capacity, for dividing per host.
-	VCPUs     int
-	MemoryGiB int
 }
 
 // Resolve reads the environment's Lease and credential Secret and returns the
@@ -105,9 +102,6 @@ func Resolve(ctx context.Context, c client.Client, leaseName, leaseNamespace, se
 		return Target{}, fmt.Errorf("%w: lease %q has server %q", ErrLeasePending, leaseName, server)
 	}
 
-	vcpus, _, _ := unstructured.NestedInt64(lease.Object, "spec", "vcpus")
-	memory, _, _ := unstructured.NestedInt64(lease.Object, "spec", "memory")
-
 	var secret corev1.Secret
 	if err := c.Get(ctx, types.NamespacedName{Name: secretName, Namespace: secretNamespace}, &secret); err != nil {
 		return Target{}, fmt.Errorf("vsphere: get secret %q: %w", secretName, err)
@@ -124,8 +118,6 @@ func Resolve(ctx context.Context, c client.Client, leaseName, leaseNamespace, se
 		Cluster:    baseName(cluster),
 		Networks:   networks,
 		Datastore:  baseName(datastore),
-		VCPUs:      int(vcpus),
-		MemoryGiB:  int(memory),
 	}, nil
 }
 

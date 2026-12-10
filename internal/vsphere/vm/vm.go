@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sort"
 	"strings"
 
 	"github.com/vmware/govmomi/find"
@@ -305,6 +306,16 @@ func OwnerOf(ctx context.Context, vmObj *object.VirtualMachine) (string, error) 
 	return ownerOf(ctx, vmObj)
 }
 
+// RequireOwner refuses a VM whose owner annotation is not this environment.
+// Teardown needs it because the VM name is caller-supplied: a name match is not
+// proof we created the VM, and an unannotated one may belong to another job.
+func RequireOwner(name, owner, environment string) error {
+	if owner != environment {
+		return fmt.Errorf("refusing to delete %q: owned by %q, not %q", name, owner, environment)
+	}
+	return nil
+}
+
 // nicChanges attaches one connected vmxnet3 per network, which is what the
 // Ansible does after cloning because vmware_guest cannot enable them
 // (esxinested.yml:56-77).
@@ -352,6 +363,11 @@ func EnsureDisk(ctx context.Context, vmObj *object.VirtualMachine, unit int32, s
 	}
 	if err := ResizeDisk(ctx, vmObj, unit, sizeBytes); err == nil {
 		return nil
+	} else if !errors.Is(err, errNoDiskAtUnit) {
+		// Only a missing disk means "add one". Any other resize failure would
+		// otherwise be retried as an add at an occupied unit, and the real error
+		// would be replaced by a misleading one on every reconcile.
+		return err
 	}
 
 	// The disk goes on the VM's own datastore, read from its property rather than
@@ -388,7 +404,7 @@ func EnsureDisk(ctx context.Context, vmObj *object.VirtualMachine, unit int32, s
 			Operation: vimtypes.VirtualDeviceConfigSpecOperationAdd,
 			Device:    scsi,
 		}
-		if err := vmObj.EditDevice(ctx, addController.Device); err != nil {
+		if err := vmObj.AddDevice(ctx, addController.Device); err != nil {
 			return fmt.Errorf("vm: add scsi controller to %q: %w", vmObj.Name(), err)
 		}
 		devices, err = vmObj.Device(ctx)
@@ -409,10 +425,34 @@ func EnsureDisk(ctx context.Context, vmObj *object.VirtualMachine, unit int32, s
 		backing.ThinProvisioned = vimtypes.NewBool(true)
 		disk.Backing = backing
 	}
-	if err := vmObj.EditDevice(ctx, disk); err != nil {
+	if err := vmObj.AddDevice(ctx, disk); err != nil {
 		return fmt.Errorf("vm: add disk %d to %q: %w", unit, vmObj.Name(), err)
 	}
 	return nil
+}
+
+// editDevice edits one existing device. It does not use govmomi's EditDevice,
+// which also sends FileOperationReplace: vSphere rejects a capacity change paired
+// with a file replacement ("Invalid operation for device '0'"), so growing a disk
+// has to carry the operation alone.
+func editDevice(ctx context.Context, vmObj *object.VirtualMachine, device vimtypes.BaseVirtualDevice) error {
+	task, err := vmObj.Reconfigure(ctx, editSpec(device))
+	if err != nil {
+		return err
+	}
+	return task.Wait(ctx)
+}
+
+// editSpec is the reconfigure body for an edit: the operation and nothing else.
+func editSpec(device vimtypes.BaseVirtualDevice) vimtypes.VirtualMachineConfigSpec {
+	return vimtypes.VirtualMachineConfigSpec{
+		DeviceChange: []vimtypes.BaseVirtualDeviceConfigSpec{
+			&vimtypes.VirtualDeviceConfigSpec{
+				Operation: vimtypes.VirtualDeviceConfigSpecOperationEdit,
+				Device:    device,
+			},
+		},
+	}
 }
 
 // ApplyHardware converges the hardware the Ansible pinned: CPU count, cores per
@@ -463,20 +503,26 @@ func ResizeDisk(ctx context.Context, vm *object.VirtualMachine, unit int32, size
 		if !ok || disk.UnitNumber == nil || *disk.UnitNumber != unit {
 			continue
 		}
+		if disk.CapacityInBytes >= sizeBytes {
+			return nil // vSphere cannot shrink; leave the bigger disk alone
+		}
 		disk.CapacityInBytes = sizeBytes
 		disk.CapacityInKB = sizeBytes / 1024
 		if b, ok := disk.Backing.(*vimtypes.VirtualDiskFlatVer2BackingInfo); ok {
 			b.ThinProvisioned = vimtypes.NewBool(true)
 			disk.Backing = b
 		}
-		// EditDevice is synchronous in govmomi v0.56: it waits for the task.
-		if err := vm.EditDevice(ctx, disk); err != nil {
+		if err := editDevice(ctx, vm, disk); err != nil {
 			return fmt.Errorf("vm: resize disk %d of %q: %w", unit, vm.Name(), err)
 		}
 		return nil
 	}
-	return fmt.Errorf("vm: %q has no disk at unit %d", vm.Name(), unit)
+	return fmt.Errorf("vm: %q has no disk at unit %d: %w", vm.Name(), unit, errNoDiskAtUnit)
 }
+
+// errNoDiskAtUnit means the VM simply has no disk at that unit, which is the one
+// resize outcome that asks for a disk to be added instead.
+var errNoDiskAtUnit = errors.New("no disk at unit")
 
 // GuestAddress returns the VM's IPv4 address, and requires guest tools to be
 // running: an address without tools means the guest is not yet usable by the
@@ -493,8 +539,15 @@ func GuestAddress(ctx context.Context, vmObj *object.VirtualMachine) (string, er
 	if props.Guest.ToolsRunningStatus != string(vimtypes.VirtualMachineToolsRunningStatusGuestToolsRunning) {
 		return "", fmt.Errorf("vm: %q guest tools are %q", vmObj.Name(), props.Guest.ToolsRunningStatus)
 	}
-	if net.ParseIP(props.Guest.IpAddress).To4() == nil {
+	ip := net.ParseIP(props.Guest.IpAddress)
+	if ip.To4() == nil {
 		return "", fmt.Errorf("vm: %q has a non-IPv4 address %q", vmObj.Name(), props.Guest.IpAddress)
+	}
+	// A 169.254.x.x address is the guest's own link-local fallback, which is what
+	// an ESXi appliance shows when DHCP gave it nothing. Reporting it as the host's
+	// address turns "no lease" into "host not found" two phases later.
+	if ip.IsLinkLocalUnicast() {
+		return "", fmt.Errorf("vm: %q only has the link-local address %q, so it has no DHCP lease", vmObj.Name(), props.Guest.IpAddress)
 	}
 	return props.Guest.IpAddress, nil
 }
@@ -542,4 +595,98 @@ func isNotFound(err error) bool {
 	var notFound *find.NotFoundError
 	var defNotFound *find.DefaultNotFoundError
 	return errors.As(err, &notFound) || errors.As(err, &defNotFound)
+}
+
+// SetVAppProperties sets vApp property values by their Id.
+//
+// This is the route for values an appliance marks as not user configurable: the
+// OVF property mapping cannot carry them (vSphere rejects the import with
+// "Property X is not user configurable"), but the API can edit them on the
+// deployed VM, and the appliance reads them at first boot. nested-ova-ansible sets
+// them the same way (vcnested.yml:72-98).
+func SetVAppProperties(ctx context.Context, vmObj *object.VirtualMachine, props map[string]string) error {
+	if len(props) == 0 {
+		return nil
+	}
+	var vmProps mo.VirtualMachine
+	if err := vmObj.Properties(ctx, vmObj.Reference(), []string{"config.vAppConfig"}, &vmProps); err != nil {
+		return fmt.Errorf("vm: vApp config of %q: %w", vmObj.Name(), err)
+	}
+	if vmProps.Config == nil || vmProps.Config.VAppConfig == nil {
+		return fmt.Errorf("vm: %q has no vApp config, so its properties cannot be set", vmObj.Name())
+	}
+	info := vmProps.Config.VAppConfig.GetVmConfigInfo()
+	if info == nil {
+		return fmt.Errorf("vm: %q has no vApp config, so its properties cannot be set", vmObj.Name())
+	}
+	byID := make(map[string]vimtypes.VAppPropertyInfo, len(info.Property))
+	for _, p := range info.Property {
+		byID[p.Id] = p
+	}
+
+	keys := make([]string, 0, len(props))
+	for k := range props {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	updates := make([]vimtypes.VAppPropertySpec, 0, len(keys))
+	for _, id := range keys {
+		current, ok := byID[id]
+		if !ok {
+			// An appliance version that dropped one property must not fail the
+			// deploy, but a name the appliance knows none of means the caller is
+			// wrong, and carrying on would leave a silently unconfigured appliance.
+			continue
+		}
+		current.Value = props[id]
+		// The reference Ansible sets this on exactly the properties the appliance
+		// declares as not user configurable (vcnested.yml:79-90), which is the
+		// payload known to be accepted for them.
+		current.UserConfigurable = vimtypes.NewBool(true)
+		updates = append(updates, vimtypes.VAppPropertySpec{
+			ArrayUpdateSpec: vimtypes.ArrayUpdateSpec{Operation: vimtypes.ArrayUpdateOperationEdit},
+			Info:            &current,
+		})
+	}
+
+	if len(updates) == 0 {
+		return fmt.Errorf("vm: %q declares none of the requested vApp properties (%s)", vmObj.Name(), strings.Join(keys, ", "))
+	}
+	task, err := vmObj.Reconfigure(ctx, vimtypes.VirtualMachineConfigSpec{
+		VAppConfig: &vimtypes.VmConfigSpec{Property: updates},
+	})
+	if err != nil {
+		return fmt.Errorf("vm: set vApp properties on %q: %w", vmObj.Name(), err)
+	}
+	if err := task.Wait(ctx); err != nil {
+		return fmt.Errorf("vm: wait for vApp properties on %q: %w", vmObj.Name(), err)
+	}
+	return nil
+}
+
+// Destroy powers the VM off when it is on, then destroys it.
+//
+// vCenter refuses to destroy a powered-on VM ("the attempted operation cannot be
+// performed in the current state"), which is how a teardown blocks and leaves the
+// environment's VMs behind for the next run to adopt.
+func Destroy(ctx context.Context, vmObj *object.VirtualMachine) error {
+	state, err := State(ctx, vmObj)
+	if err != nil {
+		return err
+	}
+	if state != vimtypes.VirtualMachinePowerStatePoweredOff {
+		task, err := vmObj.PowerOff(ctx)
+		if err != nil {
+			return fmt.Errorf("vm: power off %q: %w", vmObj.Name(), err)
+		}
+		if err := task.Wait(ctx); err != nil {
+			return fmt.Errorf("vm: wait for power off of %q: %w", vmObj.Name(), err)
+		}
+	}
+	task, err := vmObj.Destroy(ctx)
+	if err != nil {
+		return fmt.Errorf("vm: destroy %q: %w", vmObj.Name(), err)
+	}
+	return task.Wait(ctx)
 }

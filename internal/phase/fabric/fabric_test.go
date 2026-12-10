@@ -19,6 +19,7 @@ package fabric
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -28,9 +29,8 @@ import (
 	"github.com/jcpowermac/nested-provisioner/api/v1alpha1"
 	"github.com/jcpowermac/nested-provisioner/internal/controller"
 	"github.com/jcpowermac/nested-provisioner/internal/platform"
+	"github.com/jcpowermac/nested-provisioner/internal/vsphere/ensure"
 )
-
-func i32(v int32) *int32 { return &v }
 
 func env() (*v1alpha1.NestedEnvironment, *platform.Topology) {
 	e := &v1alpha1.NestedEnvironment{
@@ -42,10 +42,14 @@ func env() (*v1alpha1.NestedEnvironment, *platform.Topology) {
 				ESXi:    v1alpha1.OVFSource{OVFURL: "http://ova/esxi.ova"},
 				VCenter: v1alpha1.OVFSource{OVFURL: "http://ova/vcsa.ova"},
 			},
-			HostsPerFailureDomain: i32(1),
+			Sizing: v1alpha1.Sizing{CPUs: 8, MemoryMiB: 16384, DiskGiB: 1024},
 			FailureDomains: []v1alpha1.FailureDomain{
 				{Name: "zone-1", Datacenter: "cidatacenter-nested-0", Cluster: "cicluster-nested-0", Networks: []string{"VM Network"}},
 				{Name: "zone-2", Datacenter: "cidatacenter-nested-0", Cluster: "cicluster-nested-0", Networks: []string{"VM Network"}},
+			},
+			Hosts: []v1alpha1.Host{
+				{Name: "ci-op-abc-1-1", FailureDomain: "zone-1"},
+				{Name: "ci-op-abc-1-2", FailureDomain: "zone-2"},
 			},
 		},
 	}
@@ -58,16 +62,22 @@ func env() (*v1alpha1.NestedEnvironment, *platform.Topology) {
 
 // recordingFabric records the order of calls and can fail at a chosen step.
 type recordingFabric struct {
-	calls   []string
-	failAt  string
-	objects int
-	deletes []string
-	delErr  error
+	calls  []string
+	failAt string
+	// notReady makes the failing step report ensure.ErrNotReady instead.
+	notReady bool
+	objects  int
+	deletes  []string
+	delErr   error
 }
 
 func (f *recordingFabric) record(label string) ([]v1alpha1.ObservedObject, error) {
 	f.calls = append(f.calls, label)
 	if f.failAt == label {
+		if f.notReady {
+			return []v1alpha1.ObservedObject{Object("Datacenter", "cidatacenter-nested-0")},
+				fmt.Errorf("%w: host has no address yet", ensure.ErrNotReady)
+		}
 		return []v1alpha1.ObservedObject{Object("Datacenter", "cidatacenter-nested-0")},
 			errors.New("vSphere said no")
 	}
@@ -209,5 +219,28 @@ func TestDeleteWithoutAnImplementationIsANoOp(t *testing.T) {
 	e, _ := env()
 	if err := New(nil).Delete(context.Background(), e, &controller.DeleteScope{Environment: e.Name}); err != nil {
 		t.Fatalf("Delete: %v", err)
+	}
+}
+
+// A host that exists but is not usable yet (booting, waiting for DHCP) must make
+// the phase requeue, not degrade the environment: CI reads Degraded as a hard
+// failure, and a nested ESXi takes minutes to become reachable.
+func TestReconcileRequeuesWhenAnObjectIsNotReadyYet(t *testing.T) {
+	e, top := env()
+	f := &recordingFabric{failAt: "hosts", notReady: true}
+	p := New(f)
+
+	res, err := p.Reconcile(context.Background(), e, top)
+	if err != nil {
+		t.Fatalf("Reconcile failed on a not-ready host: %v", err)
+	}
+	if res.Done {
+		t.Error("Reconcile reported Done while a host is not ready")
+	}
+	if res.RequeueAfter != retryInterval {
+		t.Errorf("RequeueAfter = %v, want %v", res.RequeueAfter, retryInterval)
+	}
+	if len(res.Objects) == 0 {
+		t.Error("Reconcile dropped what it had already observed")
 	}
 }

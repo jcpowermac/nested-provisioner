@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/vmware/govmomi/find"
+	"github.com/vmware/govmomi/ovf"
 	"github.com/vmware/govmomi/simulator"
 	vimtypes "github.com/vmware/govmomi/vim25/types"
 
@@ -194,3 +195,53 @@ func TestDeployFromOvfReportsADescriptorFailure(t *testing.T) {
 }
 
 var _ = vimtypes.VirtualMachineConfigSpec{}
+
+// The VCSA marks almost every guestinfo.* as userConfigurable=false, and vSphere
+// rejects those in the OVF property mapping; they have to be written to the vApp
+// config instead. The ESXi appliance declares all of its own, so they stay in the
+// mapping.
+func TestOVFPropertiesSplitsByUserConfigurable(t *testing.T) {
+	yes, no := true, false
+	envelope := &ovf.Envelope{
+		VirtualSystem: &ovf.VirtualSystem{
+			Product: []ovf.ProductSection{{
+				Property: []ovf.Property{
+					{Key: "guestinfo.password", UserConfigurable: &yes},
+					{Key: "guestinfo.cis.appliance.root.shell", UserConfigurable: &no},
+					{Key: "guestinfo.cis.appliance.ssh.enabled", UserConfigurable: &no},
+				},
+			}},
+		},
+	}
+	mapping, vapp, err := ovfProperties(envelope, map[string]string{
+		"guestinfo.password":                  "secret",
+		"guestinfo.cis.appliance.root.shell":  "True",
+		"guestinfo.cis.appliance.ssh.enabled": "True",
+	})
+	if err != nil {
+		t.Fatalf("ovfProperties: %v", err)
+	}
+	if len(mapping) != 1 || mapping[0].Key != "guestinfo.password" || mapping[0].Value != "secret" {
+		t.Errorf("mapping = %+v, want only guestinfo.password", mapping)
+	}
+	if len(vapp) != 2 {
+		t.Errorf("vApp properties = %v, want the two not-user-configurable ones", vapp)
+	}
+	if vapp["guestinfo.cis.appliance.root.shell"] != "True" {
+		t.Errorf("vApp properties lost the shell value: %v", vapp)
+	}
+
+	// A property the appliance does not declare cannot go in the OVF mapping either
+	// (the import rejects it); it is left to the vApp edit, which skips what the VM
+	// does not have. Failing here would break a deploy over one vendor property.
+	undeclared, vappUndeclared, err := ovfProperties(envelope, map[string]string{"guestinfo.typo": "x"})
+	if err != nil {
+		t.Fatalf("ovfProperties: %v", err)
+	}
+	if len(undeclared) != 0 {
+		t.Errorf("mapping = %+v, want none for an undeclared property", undeclared)
+	}
+	if vappUndeclared["guestinfo.typo"] != "x" {
+		t.Errorf("undeclared property did not reach the vApp edit: %v", vappUndeclared)
+	}
+}

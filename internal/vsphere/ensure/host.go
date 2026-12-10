@@ -18,9 +18,14 @@ package ensure
 
 import (
 	"context"
+	"crypto/sha1"
+	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
+	"time"
 
 	"github.com/vmware/govmomi/find"
 	"github.com/vmware/govmomi/object"
@@ -93,11 +98,20 @@ func EnsureHost(ctx context.Context, rt soap.RoundTripper, f *find.Finder, spec 
 		return false, fmt.Errorf("ensure: look up host %q: %w", spec.Address, err)
 	}
 
+	// vCenter refuses to add a host whose certificate it cannot verify
+	// ("Authenticity of the host's SSL certificate is not verified"), so the
+	// thumbprint has to be pinned. It is read from the host rather than trusted
+	// blindly: that is what makes the pin meaningful.
+	thumbprint, err := hostThumbprint(ctx, spec.Address)
+	if err != nil {
+		return false, fmt.Errorf("ensure: read the SSL thumbprint of host %q: %w", spec.Address, err)
+	}
 	connection := vimtypes.HostConnectSpec{
-		HostName: spec.Address,
-		UserName: spec.Username,
-		Password: spec.Password,
-		Force:    true,
+		HostName:      spec.Address,
+		UserName:      spec.Username,
+		Password:      spec.Password,
+		SslThumbprint: thumbprint,
+		Force:         true,
 	}
 
 	if spec.Cluster != "" {
@@ -156,4 +170,43 @@ func HostSystemOf(ctx context.Context, f *find.Finder, address string) (*object.
 		return nil, fmt.Errorf("ensure: host %q: %w", address, err)
 	}
 	return host, nil
+}
+
+// hostThumbprint is the SHA-1 fingerprint of the host's certificate, in the form
+// vCenter's HostConnectSpec takes.
+func hostThumbprint(ctx context.Context, address string) (string, error) {
+	host := address
+	if h, _, err := net.SplitHostPort(address); err == nil {
+		host = h
+	}
+	return tlsThumbprint(ctx, net.JoinHostPort(host, "443"))
+}
+
+// tlsThumbprint connects and fingerprints whatever certificate the peer presents.
+// Skipping verification is the point: the fingerprint is the pin vCenter will
+// check, so no trust exists until it is passed on.
+func tlsThumbprint(ctx context.Context, hostPort string) (string, error) {
+	dialer := &net.Dialer{Timeout: 15 * time.Second}
+	//nolint:gosec // the peer is not trusted yet; this call establishes the pin.
+	conn, err := tls.DialWithDialer(dialer, "tcp", hostPort, &tls.Config{
+		InsecureSkipVerify: true,
+		MinVersion:         tls.VersionTLS12,
+	})
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+
+	certs := conn.ConnectionState().PeerCertificates
+	if len(certs) == 0 {
+		return "", fmt.Errorf("no peer certificate from %s", hostPort)
+	}
+	// vCenter rejects the compact form ("spec.sslThumbprint" is not correct) and
+	// takes the colon-separated one it also displays in its UI.
+	sum := sha1.Sum(certs[0].Raw)
+	pairs := make([]string, 0, len(sum))
+	for _, b := range sum {
+		pairs = append(pairs, strings.ToUpper(hex.EncodeToString([]byte{b})))
+	}
+	return strings.Join(pairs, ":"), nil
 }

@@ -18,6 +18,7 @@ package vm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -218,6 +219,11 @@ func TestResizeDiskRejectsMissingUnit(t *testing.T) {
 	if !strings.Contains(err.Error(), "7") {
 		t.Errorf("error %q does not name the disk unit", err)
 	}
+	// EnsureDisk treats "no disk here" as the one resize outcome that asks for a
+	// disk to be added; every other resize error must surface unchanged.
+	if !errors.Is(err, errNoDiskAtUnit) {
+		t.Errorf("missing-unit error %v is not errNoDiskAtUnit", err)
+	}
 }
 
 func TestPowerOnAndState(t *testing.T) {
@@ -329,5 +335,130 @@ func TestApplyHardwareReconfigures(t *testing.T) {
 	}
 	if extra["vvtd.enabled"] != "TRUE" {
 		t.Error("nested virtualisation was lost by the reconfigure")
+	}
+}
+
+// EditDevice in govmomi also sends FileOperationReplace, and vSphere rejects a
+// capacity change that carries one ("Invalid operation for device '0'"). vcsim
+// does not model that rejection, so the spec itself is what gets asserted.
+func TestEditSpecCarriesNoFileOperation(t *testing.T) {
+	disk := &vimtypes.VirtualDisk{
+		VirtualDevice: vimtypes.VirtualDevice{Key: -1, ControllerKey: 1000},
+	}
+	spec := editSpec(disk)
+	if len(spec.DeviceChange) != 1 {
+		t.Fatalf("editSpec produced %d changes, want 1", len(spec.DeviceChange))
+	}
+	change := spec.DeviceChange[0].GetVirtualDeviceConfigSpec()
+	if change.Operation != vimtypes.VirtualDeviceConfigSpecOperationEdit {
+		t.Errorf("operation = %q, want edit", change.Operation)
+	}
+	if change.FileOperation != "" {
+		t.Errorf("file operation = %q, want none: vSphere rejects it with a capacity change", change.FileOperation)
+	}
+}
+
+func TestEnsureDiskAddsADiskAtTheUnit(t *testing.T) {
+	_, f, templates := startVCSim(t)
+	ctx := context.Background()
+	vm, _, err := CloneFromTemplate(ctx, f, specFor(templates[0].Name()))
+	if err != nil {
+		t.Fatalf("clone: %v", err)
+	}
+
+	const unit = int32(2)
+	const want = int64(1024 * 1024 * 1024 * 1024)
+	if err := EnsureDisk(ctx, vm, unit, want); err != nil {
+		t.Fatalf("EnsureDisk: %v", err)
+	}
+	disks, err := Disks(ctx, vm)
+	if err != nil {
+		t.Fatalf("Disks: %v", err)
+	}
+	found := 0
+	for _, d := range disks {
+		if d.UnitNumber == unit {
+			found++
+			if d.CapacityBytes != want {
+				t.Errorf("disk %d capacity = %d, want %d", unit, d.CapacityBytes, want)
+			}
+		}
+	}
+	if found != 1 {
+		t.Fatalf("%d disks at unit %d, want 1", found, unit)
+	}
+
+	// Idempotent: the second call resizes nothing and adds nothing.
+	if err := EnsureDisk(ctx, vm, unit, want); err != nil {
+		t.Fatalf("second EnsureDisk: %v", err)
+	}
+	disks, err = Disks(ctx, vm)
+	if err != nil {
+		t.Fatalf("Disks after second call: %v", err)
+	}
+	found = 0
+	for _, d := range disks {
+		if d.UnitNumber == unit {
+			found++
+		}
+	}
+	if found != 1 {
+		t.Errorf("%d disks at unit %d after a second call, want 1", found, unit)
+	}
+}
+
+// A powered-on VM cannot be destroyed: vCenter refuses, the teardown blocks, and
+// the environment's VMs are left behind for the next run to adopt.
+func TestDestroyPowersOffFirst(t *testing.T) {
+	_, f, templates := startVCSim(t)
+	ctx := context.Background()
+	spec := specFor(templates[0].Name())
+	vmObj, _, err := CloneFromTemplate(ctx, f, spec)
+	if err != nil {
+		t.Fatalf("clone: %v", err)
+	}
+	if err := PowerOn(ctx, vmObj); err != nil {
+		t.Fatalf("PowerOn: %v", err)
+	}
+	if err := Destroy(ctx, vmObj); err != nil {
+		t.Fatalf("Destroy of a powered-on VM: %v", err)
+	}
+	if _, err := f.VirtualMachine(ctx, spec.Name); err == nil {
+		t.Errorf("%q still exists after Destroy", spec.Name)
+	}
+}
+
+// Teardown destroys only VMs it can prove it created. Host names are
+// caller-supplied, so a name match says nothing: vcsim's own VM here stands in
+// for a VM some other job made, and it must be refused rather than adopted.
+func TestRequireOwnerGatesDestruction(t *testing.T) {
+	_, f, templates := startVCSim(t)
+	ctx := context.Background()
+
+	owner, err := OwnerOf(ctx, templates[0])
+	if err != nil {
+		t.Fatalf("OwnerOf: %v", err)
+	}
+	if err := RequireOwner(templates[0].Name(), owner, "ci-op-abc-12345"); err == nil {
+		t.Fatal("RequireOwner accepted a VM with no owner annotation")
+	}
+
+	spec := specFor(templates[0].Name())
+	vmObj, _, err := CloneFromTemplate(ctx, f, spec)
+	if err != nil {
+		t.Fatalf("clone: %v", err)
+	}
+	owner, err = OwnerOf(ctx, vmObj)
+	if err != nil {
+		t.Fatalf("OwnerOf: %v", err)
+	}
+	if err := RequireOwner(spec.Name, owner, spec.Owner); err != nil {
+		t.Fatalf("RequireOwner refused this environment's own VM: %v", err)
+	}
+	if err := Destroy(ctx, vmObj); err != nil {
+		t.Fatalf("Destroy: %v", err)
+	}
+	if _, err := f.VirtualMachine(ctx, spec.Name); err == nil {
+		t.Errorf("%q still exists after Destroy", spec.Name)
 	}
 }

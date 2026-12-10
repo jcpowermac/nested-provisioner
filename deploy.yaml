@@ -68,6 +68,11 @@ metadata:
     app: nested-provisioner
 spec:
   replicas: 1
+  # One reconciler only: there is no leader election (the Role has no coordination
+  # leases), so a surge during a rollout would run two of them against the same
+  # environments and the same vCenter.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: nested-provisioner
@@ -86,16 +91,51 @@ spec:
           image: quay.io/jcpowermac/nested-provisioner:v0.0.1-m0
           imagePullPolicy: Always
           args:
-            - --leader-elect
             - --max-concurrent-reconciles=8
+          # The deployed RBAC is a Role in this namespace, so the watches are
+          # scoped to it too (design §13.6).
+          env:
+            - name: WATCH_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+          # Deploying a host from an OVF downloads the appliance (~900MB) to
+          # os.TempDir before importing it, so the rootfs cannot be the only
+          # writable path.
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          # The manager binds :8081 for /healthz and /readyz. Both are liveness of
+          # the process, not of a vSphere session: they catch a dead pod, and a
+          # reconcile that fails is reported on the environment instead.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 10
           resources:
             requests:
               cpu: 100m
               memory: 128Mi
             limits:
               memory: 512Mi
+      volumes:
+        - name: tmp
+          emptyDir:
+            # Per reconcile the download is one appliance: 905MB for a host,
+            # 8.4GB for the vCenter. With max-concurrent-reconciles=8 the absolute
+            # worst case is 8 vCenter imports at once (~67GiB); this cap keeps the
+            # node alive and makes an unusually wide burst fail visibly instead.
+            sizeLimit: 30Gi
