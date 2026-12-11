@@ -31,6 +31,11 @@ hosts, failure domains and sizing all feed the names and the teardown plan, so r
 silently redefine what teardown means (design §13.3). `status` is separately writable through the
 status subresource, so an `oc apply` of the spec never races the controller's status writes.
 
+The rule cannot see a *create*, so the controller covers the one case it misses: the target it built
+against is recorded in `status.deploymentTarget`, and a recreated CR that names a different inventory
+is refused with `Degraded/InvalidSpec` naming both. Converging it would clone a second set of hosts in
+the new inventory and leave the first running, where no teardown path would look for it.
+
 Metadata-side, the controller adds a `nested.openshift.io/owner: <metadata.name>` label to every
 vSphere object it creates, and a finalizer; neither is part of the spec, and both are what teardown
 uses. The step also sets the `nested.openshift.io/job-namespace` label; the controller copies it onto
@@ -217,7 +222,7 @@ capacity, cpu, memory or storage is read from anywhere: hardware is `spec.sizing
 
 ## `status`
 
-Seven top-level fields. Written only through the status subresource; only the controller writes them.
+Eight top-level fields. Written only through the status subresource; only the controller writes them.
 
 | Field | Type | Set by | Meaning |
 |---|---|---|---|
@@ -228,6 +233,7 @@ Seven top-level fields. Written only through the status subresource; only the co
 | `objects` | `[]ObservedObject` | each pass, merged | an observation log of the vSphere objects this environment owns. Not an ownership record — that is the owner label plus the finalizer |
 | `vcenter` | `*ObservedVCenter` | the vcenter phase | the nested vCenter the installer talks to |
 | `leaseRef` | `*LeaseReference` | any pass where `spec.lease.name` is set | the Lease this environment was handed, recorded as provenance. Nothing reads it back |
+| `deploymentTarget` | `*DeploymentTarget` | the first pass | the target this environment was built against. A recreated CR naming a different inventory is refused with `Degraded/InvalidSpec`; an in-place edit never reaches the controller, because the API server rejects it |
 
 ### `conditions`
 
@@ -259,7 +265,7 @@ environment.
 | `preflight/NetworkMissing` | Degraded | a `spec.deploymentTarget.networks` entry does not exist |
 | `vms` / `vcenter` / `fabric` | Progressing | that phase is converging and did not name a more specific check |
 | `PhaseFailed` | Degraded | a phase failed without naming its check |
-| `InvalidSpec` | Degraded | `platform.Validate` rejected the spec; the message names the field |
+| `InvalidSpec` | Degraded | `platform.Validate` rejected the spec; the message names the field. Also covers a recreated CR whose `spec.deploymentTarget` differs from `status.deploymentTarget` |
 | `Timeout` | Degraded | `spec.timeoutSeconds` elapsed since `metadata.creationTimestamp` |
 | `DeletingBlocked` | Degraded, and also on `Ready`/`Progressing` during teardown | teardown cannot reach vSphere; retried for 30 minutes, then the finalizer is released and the label sweep takes over |
 

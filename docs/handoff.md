@@ -3,6 +3,40 @@
 Written 2026-12-11, at the end of a session that decoupled the operator from the Lease, fixed the
 teardown path, and documented the API. Read this before touching anything.
 
+## Update — same day, a later session
+
+`main` is at `526d42c`, pushed; build, vet, `go test ./... -count=1`, gofmt and
+`api_lint_types api/v1alpha1` clean. Everything below still holds except where this section says so.
+
+**The sweep was dead in production, and now is not.** Two bugs, both found by actually running it
+(`docs/plans/m5-sweep-live-test.md`): the second gate read a cluster-scoped `Namespace` through the
+namespace-scoped manager cache and blocked forever in `WaitForCacheSync`, so no pass after the first
+ever ran; and the deployed RBAC had no `get` on namespaces, which `deploy.yaml` already declared. Both
+fixed. The lease-free inventory, the gates and the fail-closed abort are now verified live.
+
+**A Ready environment no longer reconciles itself every 10 seconds.** Every pass wrote
+`status.lastSyncTime`, and an ungated watch turned that write into a new reconcile, so the 5-minute
+`RequeueAfter` never fired. The watch is now `GenerationChangedPredicate`-gated and the pass cadence is
+5m (measured). Drift correction still happens by that requeue.
+
+**Hardware version.** The hosts were deployed at `vmx-14` and asked to become `vmx-21` — the constant
+from the Ansible — on every pass, forever. Three findings: `Reconfigure` does not carry
+`config.version` (vCenter accepts it and leaves the version; `UpgradeVM` is the API for it), the
+cluster's own default on `wldn-130-cl01` is `vmx-22`, and nested virtualisation is
+`config.nestedHVEnabled`, not the Ansible's `vhv.enable` extraConfig, which the hypervisor folds into
+the flag and drops. A fresh deploy now comes up at the cluster's version; a running host keeps 14
+until it is powered off, because an upgrade needs the VM off.
+
+**Confirmed, and it changes the API story.** `NestedEnvironmentSpec` already carries a CEL rule making
+the whole spec immutable, so no in-place edit of sizing, hosts or networks reaches the controller, and
+`status` records the target it built (`status.deploymentTarget`) to refuse a recreated CR that names a
+different inventory. A prune step for hosts removed from `spec.hosts` was written, then reverted: it
+guards a state the API refuses to create (`a15eb54` is the code if that ever changes).
+
+Two things this session saw but did not fix: a host's hardware version is never upgraded while it is
+powered on (by design, above), and deleting a CR mid-provisioning waits for the in-flight OVF transfer
+to finish (~10 minutes) before teardown starts.
+
 ## Where the code is
 
 `main` at `5aceae3`, pushed. Build, `go vet`, `go test ./... -count=1`, `gofmt` and

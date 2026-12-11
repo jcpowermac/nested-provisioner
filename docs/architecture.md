@@ -44,7 +44,7 @@ because what it looks for has no object to watch.
 
 ```mermaid
 flowchart TD
-    A[NestedEnvironment event, or a requeue] --> B[Get the CR]
+    A["NestedEnvironment spec change (metadata.generation), or a requeue"] --> B[Get the CR]
     B -->|not found| Z[Return, nothing to do]
     B --> C[Capture statusBase: the patch diffs against it]
     C --> D[platform.Derive spec into a Topology]
@@ -80,6 +80,12 @@ only returned error is a failed status patch.
 
 Status is written once per pass, by `requeueAfter`, as a `MergeFrom` patch against `statusBase`:
 nothing retries inside a reconcile and a concurrent spec write cannot conflict with it.
+
+The watch is gated on `metadata.generation` (`predicate.GenerationChangedPredicate`), not because the
+controller ignores metadata — it does not — but because that status patch is an update to the watched
+object. Ungated, every pass wakes the controller, which writes status, which wakes it again: a
+converged environment re-ran the whole pipeline every ~10s instead of the `RequeueAfter 5m` on the last
+edge of the diagram, and the requeue never fired at all. Drift is still corrected, by that requeue.
 
 **What this does not do:** no next-poll time is persisted — `status.objects[].deadline` is never
 written (design §14.3, §5.6). A restarted controller re-reads every CR from the informer, but the
