@@ -65,11 +65,10 @@ type NestedEnvironmentSpec struct {
 
 	// deploymentTarget is where the appliances and hosts are deployed. It is the
 	// whole truth about placement and every field in it is required (design
-	// §13.3). It is immutable once set: a changed target names a different
-	// inventory, and nothing here can move an environment that has already been
-	// built — converging would clone a second set of VMs and leak the first.
+	// §13.3). Immutability comes from the rule on NestedEnvironmentSpec: the spec
+	// is replaced, never edited, so a changed target can only arrive in a CR that
+	// was created fresh, which Reconcile refuses against status.deploymentTarget.
 	// +required
-	// +kubebuilder:validation:XValidation:rule="!has(oldSelf) || self == oldSelf",message="spec.deploymentTarget is immutable: delete and recreate the environment to build somewhere else"
 	DeploymentTarget DeploymentTarget `json:"deploymentTarget"`
 
 	// media selects the vSphere builds to deploy. The version -> URL mapping is
@@ -331,9 +330,9 @@ type NestedEnvironmentStatus struct {
 
 	// deploymentTarget is the target this environment was first built against.
 	// Recorded so a spec that later disagrees is refused instead of building a
-	// second environment beside the first. The API server rejects such an update
-	// too (a CEL rule on spec.deploymentTarget); this covers a CR recreated from a
-	// stale manifest, and a CRD applied before that rule existed.
+	// second environment beside the first. The spec rule already makes an update
+	// impossible; this catches the one path it cannot — a CR deleted and recreated
+	// against a different inventory, which is a create with no oldSelf to compare.
 	// +optional
 	DeploymentTarget *DeploymentTarget `json:"deploymentTarget,omitempty"`
 }
