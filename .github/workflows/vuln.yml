@@ -33,6 +33,10 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: "1.27.x"
+          # Without this, setup-go reuses a 1.27 patch already in the runner's
+          # tool cache (it picked 1.27.4 while 1.27.5 was released), which is
+          # exactly the stale toolchain this job exists to avoid.
+          check-latest: true
           cache: true
 
       # Run govulncheck directly rather than through golang/govulncheck-action@v1:
