@@ -230,7 +230,9 @@ NIC backing and connected state.
 
 The one owned field that cannot be corrected on a running VM is its hardware version: vSphere accepts
 the reconfigure task and leaves the version where it was, so a pass that kept asking would reconfigure
-forever. It is pinned at deploy time (OVF or template) and compared only while the VM is powered off.
+forever. The version is not pinned to a constant either — the target cluster is asked what version it
+would use by default, which is the highest its hosting ESXi hosts and vCenter support — and it is
+compared only while the VM is powered off.
 
 Before the first mutation, the reconciler logs the plan it is about to apply — the same listing a
 `--dry-run` would have printed. There is no separate dry-run path: the plan is the first reconcile's

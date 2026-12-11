@@ -133,6 +133,16 @@ func (p *VSphereProvisioner) EnsureHost(ctx context.Context, env *v1alpha1.Neste
 		return Host{}, err
 	}
 
+	// The cluster is the only thing that knows which hardware versions its ESXi
+	// hosts support, so ask it instead of pinning a constant.
+	version, err := ensure.ClusterHardwareVersion(ctx, c.Finder(), target.Cluster)
+	if err != nil {
+		return Host{}, err
+	}
+	spec.Version = version
+	logf.FromContext(ctx).V(1).Info("resolved the cluster's hardware version",
+		"cluster", target.Cluster, "version", version)
+
 	cloned, _, err := p.deployHost(ctx, c.Client, c.Finder(), env, target, spec)
 	if err != nil {
 		return Host{}, p.maybeAuth(ctx, cfg, err)

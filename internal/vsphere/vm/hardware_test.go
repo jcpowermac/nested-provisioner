@@ -103,6 +103,21 @@ func TestHardwareMatchesIgnoresNestedHVWhenNotAskedFor(t *testing.T) {
 	}
 }
 
+// The version comes from the target cluster, not from a constant: the fallback
+// only applies when the caller resolved nothing.
+func TestHardwareMatchesUsesTheResolvedVersion(t *testing.T) {
+	props, spec := converged()
+	spec.Version = "vmx-22"
+	props.Config.Version = "vmx-22"
+	if !hardwareMatches(props, spec, true) {
+		t.Error("a powered-off VM already at the resolved version counts as drift")
+	}
+	props.Config.Version = "vmx-21"
+	if hardwareMatches(props, spec, true) {
+		t.Error("a powered-off VM at the old pinned version does not count as drift")
+	}
+}
+
 // A hardware version is a power-cycle operation: vSphere accepts the task on a
 // running VM and leaves the version alone. Comparing it there would ask for a
 // reconfigure on every pass forever, which is exactly what this diff exists to

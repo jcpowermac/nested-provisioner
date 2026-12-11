@@ -33,9 +33,20 @@ import (
 	vimtypes "github.com/vmware/govmomi/vim25/types"
 )
 
-// HardwareVersion21 is what the Ansible pins (`version: 21` in esxinested.yml);
-// nested ESXi will not run on an older virtual hardware version.
+// HardwareVersion21 is what the Ansible pins (`version: 21` in esxinested.yml).
+// It is only a fallback: the clone asks the target cluster what version it would
+// use by default, which is the highest its ESXi hosts support (see
+// ensure.ClusterHardwareVersion).
 const HardwareVersion21 = "vmx-21"
+
+// hardwareVersion is the version to converge to: what the caller resolved, or
+// the pinned fallback.
+func hardwareVersion(spec CloneSpec) string {
+	if strings.TrimSpace(spec.Version) != "" {
+		return spec.Version
+	}
+	return HardwareVersion21
+}
 
 // CloneSpec is everything needed to converge one nested VM.
 type CloneSpec struct {
@@ -56,6 +67,10 @@ type CloneSpec struct {
 	CoresPerSocket int32
 	// MemoryMiB is the guest memory.
 	MemoryMiB int64
+	// Version is the hardware version to converge to, e.g. "vmx-21". Empty means
+	// HardwareVersion21. The provider resolves it from the target cluster, which
+	// is the only place that knows what the hosting ESXi hosts support.
+	Version string
 	// NestedHV enables nested virtualisation (vvtd).
 	NestedHV bool
 	// Networks are the portgroups for the vmxnet3 adapters.
@@ -273,7 +288,7 @@ func configSpec(spec CloneSpec) *vimtypes.VirtualMachineConfigSpec {
 		NumCPUs:           spec.CPUs,
 		NumCoresPerSocket: &cores,
 		MemoryMB:          spec.MemoryMiB,
-		Version:           HardwareVersion21,
+		Version:           hardwareVersion(spec),
 		CpuAllocation:     &vimtypes.ResourceAllocationInfo{Shares: &high},
 		MemoryAllocation:  &vimtypes.ResourceAllocationInfo{Shares: &high},
 	}
@@ -574,7 +589,7 @@ func hardwareMatches(props mo.VirtualMachine, spec CloneSpec, poweredOff bool) b
 	if hw.NumCoresPerSocket == nil || *hw.NumCoresPerSocket != spec.CoresPerSocket {
 		return false
 	}
-	if poweredOff && props.Config.Version != HardwareVersion21 {
+	if poweredOff && props.Config.Version != hardwareVersion(spec) {
 		return false
 	}
 	if props.Config.CpuAllocation == nil || props.Config.CpuAllocation.Shares == nil ||
