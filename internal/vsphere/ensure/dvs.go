@@ -126,23 +126,17 @@ func EnsureDvs(ctx context.Context, rt soap.RoundTripper, f *find.Finder, spec D
 		},
 		MaxMtu: spec.MTU,
 	}
-	// The switch's product version decides which ESXi builds may join it, so a
-	// hard-coded one is a trap: "6.6.0" advertises an embeddedEsx 6.6 compatibility
-	// envelope, and an ESXi 8 host is then refused with the unhelpful
-	// "A specified parameter was not correct: spec.vmwareSetting". The default the
-	// vCenter offers is the one that supports its own hosts.
-	version := spec.Version
-	if strings.TrimSpace(version) == "" {
-		version = defaultDvsVersion(ctx, rt)
-	}
-	createSpec := vimtypes.DVSCreateSpec{
-		ConfigSpec: config,
-		ProductInfo: &vimtypes.DistributedVirtualSwitchProductSpec{
-			Name:            "DVS",
-			Vendor:          "VMware, Inc.",
-			Version:         version,
-			ForwardingClass: "Ethernet",
-		},
+	// ProductInfo is deliberately NOT hand-built. govc's dvs.create — the reference
+	// implementation — sets at most Version and normally leaves even that empty,
+	// because the API says: "If you do not specify this property, the Server will
+	// use the latest version". A partially populated product spec (Name/Vendor/
+	// Version but no Build or BundleId) produces a switch that reports the right
+	// version and refuses host membership with "A specified parameter was not
+	// correct: spec.vmwareSetting" — govmomi #2119 is the same wall. Send it only
+	// when the caller asked for a specific version.
+	createSpec := vimtypes.DVSCreateSpec{ConfigSpec: config}
+	if version := strings.TrimSpace(spec.Version); version != "" {
+		createSpec.ProductInfo = &vimtypes.DistributedVirtualSwitchProductSpec{Version: version}
 	}
 
 	task, err := folders.NetworkFolder.CreateDVS(ctx, createSpec)
