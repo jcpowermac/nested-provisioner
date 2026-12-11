@@ -48,7 +48,7 @@ func converged() (mo.VirtualMachine, CloneSpec) {
 
 func TestHardwareMatches(t *testing.T) {
 	props, spec := converged()
-	if !hardwareMatches(props, spec) {
+	if !hardwareMatches(props, spec, true) {
 		t.Fatal("a converged host does not match: every pass would reconfigure it")
 	}
 
@@ -87,7 +87,7 @@ func TestHardwareMatches(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			props, spec := converged()
 			tc.spoil(&props, &spec)
-			if hardwareMatches(props, spec) {
+			if hardwareMatches(props, spec, true) {
 				t.Error("hardwareMatches = true, want a reconfigure")
 			}
 		})
@@ -98,7 +98,22 @@ func TestHardwareMatchesIgnoresNestedHVWhenNotAskedFor(t *testing.T) {
 	props, spec := converged()
 	spec.NestedHV = false
 	props.Config.ExtraConfig = nil
-	if !hardwareMatches(props, spec) {
+	if !hardwareMatches(props, spec, false) {
 		t.Error("hardwareMatches = false for a spec that does not ask for nested HV")
+	}
+}
+
+// A hardware version is a power-cycle operation: vSphere accepts the task on a
+// running VM and leaves the version alone. Comparing it there would ask for a
+// reconfigure on every pass forever, which is exactly what this diff exists to
+// stop.
+func TestHardwareMatchesIgnoresTheVersionOfARunningVM(t *testing.T) {
+	props, spec := converged()
+	props.Config.Version = "vmx-14"
+	if !hardwareMatches(props, spec, false) {
+		t.Error("a powered-on VM with an older hardware version counts as drift, want no reconfigure")
+	}
+	if hardwareMatches(props, spec, true) {
+		t.Error("a powered-off VM with an older hardware version does not count as drift, want an upgrade")
 	}
 }

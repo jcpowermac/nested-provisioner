@@ -522,10 +522,20 @@ func ApplyHardware(ctx context.Context, vmObj *object.VirtualMachine, spec Clone
 	if err := vmObj.Properties(ctx, vmObj.Reference(), hardwareProps, &props); err != nil {
 		return fmt.Errorf("vm: read hardware of %q: %w", vmObj.Name(), err)
 	}
-	if hardwareMatches(props, spec) {
+	// A hardware version is a power-cycle operation: vSphere accepts the task on a
+	// powered-on VM and leaves the version where it was, so asking for it here
+	// leaks a difference that no pass can ever close — the reconfigure would run
+	// forever. The version is pinned at deploy time (the OVF or the template),
+	// and upgraded only when the VM is already off.
+	poweredOff := props.Runtime.PowerState == vimtypes.VirtualMachinePowerStatePoweredOff
+	if hardwareMatches(props, spec, poweredOff) {
 		return nil
 	}
-	task, err := vmObj.Reconfigure(ctx, *configSpec(spec))
+	config := configSpec(spec)
+	if !poweredOff {
+		config.Version = ""
+	}
+	task, err := vmObj.Reconfigure(ctx, *config)
 	if err != nil {
 		return fmt.Errorf("vm: reconfigure %q: %w", vmObj.Name(), err)
 	}
@@ -536,7 +546,8 @@ func ApplyHardware(ctx context.Context, vmObj *object.VirtualMachine, spec Clone
 }
 
 // hardwareProps is exactly what configSpec writes, so the read costs no more than
-// the decision needs.
+// the decision needs, plus the power state that decides whether the version is
+// even askable.
 var hardwareProps = []string{
 	"config.hardware.numCPU",
 	"config.hardware.numCoresPerSocket",
@@ -545,12 +556,14 @@ var hardwareProps = []string{
 	"config.cpuAllocation",
 	"config.memoryAllocation",
 	"config.extraConfig",
+	"runtime.powerState",
 }
 
 // hardwareMatches reports whether the VM already carries everything configSpec
 // would set. A field that cannot be read counts as a difference: reconfiguring a
-// converged VM is cheap, skipping a needed change is not.
-func hardwareMatches(props mo.VirtualMachine, spec CloneSpec) bool {
+// converged VM is cheap, skipping a needed change is not. The version is compared
+// only when the VM is off, for the reason in ApplyHardware.
+func hardwareMatches(props mo.VirtualMachine, spec CloneSpec, poweredOff bool) bool {
 	if props.Config == nil {
 		return false
 	}
@@ -561,7 +574,7 @@ func hardwareMatches(props mo.VirtualMachine, spec CloneSpec) bool {
 	if hw.NumCoresPerSocket == nil || *hw.NumCoresPerSocket != spec.CoresPerSocket {
 		return false
 	}
-	if props.Config.Version != HardwareVersion21 {
+	if poweredOff && props.Config.Version != HardwareVersion21 {
 		return false
 	}
 	if props.Config.CpuAllocation == nil || props.Config.CpuAllocation.Shares == nil ||
