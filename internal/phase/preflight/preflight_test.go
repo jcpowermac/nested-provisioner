@@ -20,6 +20,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	neturl "net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -204,7 +205,7 @@ func TestProbeFallsBackToOneByteGet(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	_, vcenterURL := startVCSim(t)
-	kube, cache := fakeHosting(t, lease(vcenterURL, "DC0", "DC0_C0", "", nil), creds())
+	kube, cache := fakeHosting(t, lease(vcenterURL, "DC0", "DC0_C0", "", nil), creds(hostOf(t, vcenterURL)))
 	p := New(srv.Client(), kube, cache)
 	e := env(srv.URL+"/esxi.ova", srv.URL+"/vcsa.ova")
 
@@ -415,17 +416,23 @@ func hostingPhase(t *testing.T, objs ...client.Object) (*Phase, *v1alpha1.Nested
 	return New(srv.Client(), kube, cache), e
 }
 
-func creds() *corev1.Secret {
+// creds builds the cloud-provider-shaped secret: one pair per vCenter, keyed by
+// the name the lease reports, which is what Resolve now requires.
+func creds(server string) *corev1.Secret {
+	key := vsphere.CredentialKey(server)
 	return &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "nested-vcenter", Namespace: "vsphere-infra-helpers"},
-		Data:       map[string][]byte{"username": []byte("user"), "password": []byte("pass")},
+		Data: map[string][]byte{
+			key + ".username": []byte("user"),
+			key + ".password": []byte("pass"),
+		},
 	}
 }
 
 // The vCenter answers, authenticates, and has everything the Lease names.
 func TestReconcilePassesWhenTheLeasePlacementExists(t *testing.T) {
 	_, url := startVCSim(t)
-	p, e := hostingPhase(t, lease(url, "DC0", "DC0_C0", "LocalDS_0", []string{"DC0_DVPG0"}), creds())
+	p, e := hostingPhase(t, lease(url, "DC0", "DC0_C0", "LocalDS_0", []string{"DC0_DVPG0"}), creds(hostOf(t, url)))
 
 	res, err := p.Reconcile(context.Background(), e, &platform.Topology{Environment: e.Name})
 	if err != nil || !res.Done {
@@ -438,7 +445,7 @@ func TestReconcilePassesWhenTheLeasePlacementExists(t *testing.T) {
 // dropped so the next pass reconnects with the current Secret (design §14.8).
 func TestReconcileReportsAFailedAuthentication(t *testing.T) {
 	_, url := startVCSim(t)
-	kube, cache := fakeHosting(t, lease(url, "DC0", "DC0_C0", "", nil), creds())
+	kube, cache := fakeHosting(t, lease(url, "DC0", "DC0_C0", "", nil), creds(hostOf(t, url)))
 	cfg := vsphere.Config{URL: url, Username: "user", Password: "pass", Insecure: true}
 	c, err := cache.Get(context.Background(), cfg)
 	if err != nil {
@@ -466,7 +473,7 @@ func TestReconcileReportsAFailedAuthentication(t *testing.T) {
 // The leasing vCenter not answering is the failure design §14.5 is about: it must
 // be named, in seconds, not left at Ready=False.
 func TestReconcileReportsAnUnreachableVCenter(t *testing.T) {
-	p, e := hostingPhase(t, lease("https://127.0.0.1:1/sdk", "DC0", "DC0_C0", "", nil), creds())
+	p, e := hostingPhase(t, lease("https://127.0.0.1:1/sdk", "DC0", "DC0_C0", "", nil), creds(hostOf(t, "https://127.0.0.1:1/sdk")))
 
 	res, err := p.Reconcile(context.Background(), e, &platform.Topology{Environment: e.Name})
 	if err == nil {
@@ -482,7 +489,7 @@ func TestReconcileReportsAnUnreachableVCenter(t *testing.T) {
 
 func TestReconcileReportsAMissingDatacenter(t *testing.T) {
 	_, url := startVCSim(t)
-	p, e := hostingPhase(t, lease(url, "nested-does-not-exist", "DC0_C0", "", nil), creds())
+	p, e := hostingPhase(t, lease(url, "nested-does-not-exist", "DC0_C0", "", nil), creds(hostOf(t, url)))
 
 	res, err := p.Reconcile(context.Background(), e, &platform.Topology{Environment: e.Name})
 	if err == nil {
@@ -498,7 +505,7 @@ func TestReconcileReportsAMissingDatacenter(t *testing.T) {
 
 func TestReconcileReportsAMissingCluster(t *testing.T) {
 	_, url := startVCSim(t)
-	p, e := hostingPhase(t, lease(url, "DC0", "nested-cluster-0", "", nil), creds())
+	p, e := hostingPhase(t, lease(url, "DC0", "nested-cluster-0", "", nil), creds(hostOf(t, url)))
 
 	res, err := p.Reconcile(context.Background(), e, &platform.Topology{Environment: e.Name})
 	if err == nil {
@@ -514,7 +521,7 @@ func TestReconcileReportsAMissingCluster(t *testing.T) {
 
 func TestReconcileReportsAMissingDatastore(t *testing.T) {
 	_, url := startVCSim(t)
-	p, e := hostingPhase(t, lease(url, "DC0", "DC0_C0", "nested-ds-0", nil), creds())
+	p, e := hostingPhase(t, lease(url, "DC0", "DC0_C0", "nested-ds-0", nil), creds(hostOf(t, url)))
 
 	res, err := p.Reconcile(context.Background(), e, &platform.Topology{Environment: e.Name})
 	if err == nil {
@@ -530,7 +537,7 @@ func TestReconcileReportsAMissingDatastore(t *testing.T) {
 
 func TestReconcileReportsAMissingNetwork(t *testing.T) {
 	_, url := startVCSim(t)
-	p, e := hostingPhase(t, lease(url, "DC0", "DC0_C0", "", []string{"ci-vlan-981"}), creds())
+	p, e := hostingPhase(t, lease(url, "DC0", "DC0_C0", "", []string{"ci-vlan-981"}), creds(hostOf(t, url)))
 
 	res, err := p.Reconcile(context.Background(), e, &platform.Topology{Environment: e.Name})
 	if err == nil {
@@ -546,7 +553,7 @@ func TestReconcileReportsAMissingNetwork(t *testing.T) {
 
 // An unfulfilled Lease is not a broken environment: it is a named, retried wait.
 func TestReconcileWaitsForAnUnfulfilledLease(t *testing.T) {
-	p, e := hostingPhase(t, lease("pending", "DC0", "DC0_C0", "", nil), creds())
+	p, e := hostingPhase(t, lease("pending", "DC0", "DC0_C0", "", nil), creds(hostOf(t, "pending")))
 
 	res, err := p.Reconcile(context.Background(), e, &platform.Topology{Environment: e.Name})
 	if err != nil {
@@ -561,7 +568,7 @@ func TestReconcileWaitsForAnUnfulfilledLease(t *testing.T) {
 }
 
 func TestReconcileReportsAMissingLease(t *testing.T) {
-	p, e := hostingPhase(t, creds())
+	p, e := hostingPhase(t, creds(hostOf(t, "pending")))
 
 	res, err := p.Reconcile(context.Background(), e, &platform.Topology{Environment: e.Name})
 	if err != nil {
@@ -627,4 +634,14 @@ func TestReconcilerReportsTheCheckThatFailed(t *testing.T) {
 	if !strings.Contains(ready.Message, "http://127.0.0.1:1/esxi.ova") {
 		t.Errorf("Ready message = %q, does not name the URL", ready.Message)
 	}
+}
+
+// hostOf is the credential key for a vcsim URL: the host:port the secret is keyed by.
+func hostOf(t *testing.T, rawURL string) string {
+	t.Helper()
+	u, err := neturl.Parse(rawURL)
+	if err != nil {
+		t.Fatalf("parse %q: %v", rawURL, err)
+	}
+	return u.Host
 }

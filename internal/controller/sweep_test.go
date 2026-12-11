@@ -131,10 +131,14 @@ func leaseFor(name, server string) *unstructured.Unstructured {
 	return l
 }
 
-func sweepSecret() *corev1.Secret {
+func sweepSecret(server string) *corev1.Secret {
+	key := vsphere.CredentialKey(server)
 	return &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "nested-vcenter", Namespace: sweepNamespace},
-		Data:       map[string][]byte{"username": []byte("user"), "password": []byte("pass")},
+		Data: map[string][]byte{
+			key + ".username": []byte("user"),
+			key + ".password": []byte("pass"),
+		},
 	}
 }
 
@@ -170,7 +174,7 @@ func TestSweepDestroysTheVMsOfALeaseThatIsGone(t *testing.T) {
 	server, f := startSweepVCSim(t)
 	cloneNested(t, f, "ci-op-abc-1-1", "ci-op-abc", "released-lease")
 
-	sweeper, _ := newSweeper(t, leaseFor("some-other-lease", server), sweepSecret())
+	sweeper, _ := newSweeper(t, leaseFor("some-other-lease", server), sweepSecret(server))
 	swept, err := sweeper.sweepOnce(context.Background())
 	if err != nil {
 		t.Fatalf("sweepOnce: %v", err)
@@ -193,7 +197,7 @@ func TestSweepLeavesAVMThatNamesNoLease(t *testing.T) {
 	server, f := startSweepVCSim(t)
 	cloneNested(t, f, "ci-op-abc-1-1", "ci-op-abc", "")
 
-	sweeper, _ := newSweeper(t, leaseFor("some-other-lease", server), sweepSecret())
+	sweeper, _ := newSweeper(t, leaseFor("some-other-lease", server), sweepSecret(server))
 	swept, err := sweeper.sweepOnce(context.Background())
 	if err != nil {
 		t.Fatalf("sweepOnce: %v", err)
@@ -219,7 +223,7 @@ func TestSweepLeavesAVMWhoseLeaseExists(t *testing.T) {
 	sweeper, _ := newSweeper(t,
 		leaseFor("some-other-lease", server),
 		leaseFor("held-lease", server),
-		sweepSecret())
+		sweepSecret(server))
 	swept, err := sweeper.sweepOnce(context.Background())
 	if err != nil {
 		t.Fatalf("sweepOnce: %v", err)
@@ -240,7 +244,7 @@ func TestSweepLeavesAVMWhoseVMsDisagreeOnTheLease(t *testing.T) {
 	cloneNested(t, f, "ci-op-abc-1-1", "ci-op-abc", "lease-one")
 	cloneNested(t, f, "ci-op-abc-1-2", "ci-op-abc", "lease-two")
 
-	sweeper, _ := newSweeper(t, leaseFor("some-other-lease", server), sweepSecret())
+	sweeper, _ := newSweeper(t, leaseFor("some-other-lease", server), sweepSecret(server))
 	swept, err := sweeper.sweepOnce(context.Background())
 	if err != nil {
 		t.Fatalf("sweepOnce: %v", err)
@@ -265,7 +269,7 @@ func TestSweepLeavesTheVMsOfALiveEnvironment(t *testing.T) {
 	env.Namespace = sweepNamespace
 	env.Spec.Lease = v1alpha1.LeaseReference{Name: "released-lease"}
 
-	sweeper, _ := newSweeper(t, leaseFor("some-other-lease", server), sweepSecret(), env)
+	sweeper, _ := newSweeper(t, leaseFor("some-other-lease", server), sweepSecret(server), env)
 	swept, err := sweeper.sweepOnce(context.Background())
 	if err != nil {
 		t.Fatalf("sweepOnce: %v", err)
@@ -285,7 +289,7 @@ func TestSweepNeverTouchesAnUnannotatedVM(t *testing.T) {
 	server, f := startSweepVCSim(t)
 	cloneNested(t, f, "not-ours-1", "", "")
 
-	sweeper, _ := newSweeper(t, leaseFor("some-other-lease", server), sweepSecret())
+	sweeper, _ := newSweeper(t, leaseFor("some-other-lease", server), sweepSecret(server))
 	swept, err := sweeper.sweepOnce(context.Background())
 	if err != nil {
 		t.Fatalf("sweepOnce: %v", err)
@@ -304,7 +308,7 @@ func TestSweepNeverTouchesAVMWithoutAnOwnerAnnotation(t *testing.T) {
 	server, f := startSweepVCSim(t)
 	cloneNested(t, f, "nobody-1", "", "released-lease")
 
-	sweeper, _ := newSweeper(t, leaseFor("some-other-lease", server), sweepSecret())
+	sweeper, _ := newSweeper(t, leaseFor("some-other-lease", server), sweepSecret(server))
 	swept, err := sweeper.sweepOnce(context.Background())
 	if err != nil {
 		t.Fatalf("sweepOnce: %v", err)
@@ -353,7 +357,7 @@ func TestSweepTreatsABlankAnnotationAsUnannotated(t *testing.T) {
 	server, f := startSweepVCSim(t)
 	cloneNested(t, f, "blank-1", " ", "released-lease")
 
-	sweeper, _ := newSweeper(t, leaseFor("some-other-lease", server), sweepSecret())
+	sweeper, _ := newSweeper(t, leaseFor("some-other-lease", server), sweepSecret(server))
 	swept, err := sweeper.sweepOnce(context.Background())
 	if err != nil {
 		t.Fatalf("sweepOnce: %v", err)

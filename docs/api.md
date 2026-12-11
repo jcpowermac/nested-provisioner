@@ -289,3 +289,20 @@ Listed so nobody codes against them: `datastoreSharing` (validated, no effect â€
 host), `status.leaseExpiry`, `status.objects[].deadline`, non-ESXi datastores (no NFS anywhere in the
 code, despite the Ansible's NFS options), and OVF import from a content-library path â€” `media.*.ovfURL`
 must be `http`/`https`, so the godoc's "or as a content library item path" is wider than the code.
+
+## Credentials
+
+The referenced Secret is read with **one credential pair per vCenter**, keyed by
+the server name the Lease reports, which is the shape the cluster's own
+`kube-system/vsphere-creds` uses:
+
+```yaml
+data:
+  vcenter-130.ci.ibmc.devcluster.openshift.com.username: YWRtaW5pc3RyYXRvckB2c3BoZXJlLmxvY2Fs
+  vcenter-130.ci.ibmc.devcluster.openshift.com.password: <base64>
+```
+
+A secret with only a flat `username`/`password` no longer works: with more than one
+vCenter in the secret there is no way to tell which pair is meant, so the operator
+requires the lease's server to name it. The server comes from `lease.status.server`;
+the CR does not name a vCenter.

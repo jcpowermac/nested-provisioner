@@ -171,13 +171,23 @@ func (s *Sweeper) sweepOnce(ctx context.Context) (Swept, error) {
 	if err := s.Client.Get(ctx, types.NamespacedName{Name: s.SecretName, Namespace: s.Namespace}, &secret); err != nil {
 		return swept, fmt.Errorf("sweep: get secret %q: %w", s.SecretName, err)
 	}
-	cfg := vsphere.Config{
-		Username: string(secret.Data["username"]),
-		Password: string(secret.Data["password"]),
-		Insecure: true,
-	}
-	if cfg.Username == "" || cfg.Password == "" {
-		return swept, fmt.Errorf("sweep: secret %q must set username and password", s.SecretName)
+	// Credentials are resolved per target: one cloud-provider secret holds a pair
+	// per vCenter, keyed by that vCenter's name, so the server being scanned picks
+	// the pair. A target with no credentials is reported, not fatal, so one
+	// unreadable vCenter does not stall the reclaim of another.
+	credentials := func(server string) (vsphere.Config, error) {
+		key := vsphere.CredentialKey(server)
+		cfg := vsphere.Config{
+			URL:      server,
+			Username: string(secret.Data[key+".username"]),
+			Password: string(secret.Data[key+".password"]),
+			Insecure: true,
+		}
+		if cfg.Username == "" || cfg.Password == "" {
+			return cfg, fmt.Errorf("secret %q has no credentials for %q: expected %q and %q",
+				s.SecretName, key, key+".username", key+".password")
+		}
+		return cfg, nil
 	}
 
 	// Candidates are collected per owner before anything is destroyed, so the
@@ -185,7 +195,12 @@ func (s *Sweeper) sweepOnce(ctx context.Context) (Swept, error) {
 	// environment with four hosts is one decision, not four.
 	owners := map[string][]*candidate{}
 	for _, target := range targets {
-		cfg.URL = target.server
+		cfg, err := credentials(target.server)
+		if err != nil {
+			swept.Unreachable = append(swept.Unreachable, fmt.Sprintf("%s: %v", target.server, err))
+			log.Info("cannot use the credentials for a vCenter", "server", target.server, "error", err.Error())
+			continue
+		}
 		c, err := s.Cache.Get(ctx, cfg)
 		if err != nil {
 			swept.Unreachable = append(swept.Unreachable, fmt.Sprintf("%s: connect: %v", target.server, err))

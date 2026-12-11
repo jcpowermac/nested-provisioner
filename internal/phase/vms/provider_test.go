@@ -51,10 +51,18 @@ func leaseObject(vcpus, memoryGiB int64, server string) *unstructured.Unstructur
 	return l
 }
 
+// secretObject is the cloud-provider shape: one credential pair per vCenter,
+// keyed by the name the lease reports, for every server these fixtures name.
 func secretObject(user, password string) *corev1.Secret {
+	data := map[string][]byte{}
+	for _, server := range []string{"127.0.0.1:1", "https://vc/sdk", "pending", "vc", "pool-vc"} {
+		key := vsphere.CredentialKey(server)
+		data[key+".username"] = []byte(user)
+		data[key+".password"] = []byte(password)
+	}
 	return &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "nested-vcenter", Namespace: "vsphere-infra-helpers"},
-		Data:       map[string][]byte{"username": []byte(user), "password": []byte(password)},
+		Data:       data,
 	}
 }
 
@@ -269,4 +277,15 @@ func TestCloneSpecForRequiresALeasePlacement(t *testing.T) {
 	if _, err := CloneSpecFor(e, top, vsphere.Target{Datacenter: "d"}, top.Hosts[0], "vm/nested"); err == nil {
 		t.Error("CloneSpecFor accepted a lease with no cluster")
 	}
+}
+
+// serverOf is the vCenter the lease names, which is the key the credential secret
+// uses for that vCenter's pair.
+func serverOf(t *testing.T, lease *unstructured.Unstructured) string {
+	t.Helper()
+	server, _, _ := unstructured.NestedString(lease.Object, "status", "server")
+	if server == "" {
+		t.Fatal("the lease fixture names no server")
+	}
+	return server
 }

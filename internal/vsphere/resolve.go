@@ -60,6 +60,23 @@ type Target struct {
 	Datastore string
 }
 
+// CredentialKey is the prefix a credential secret uses for one vCenter: the
+// server as the secret spells it, without scheme, userinfo or path. It is exported
+// because every reader of those credentials must agree on the spelling — the
+// sweep builds its own Config and would otherwise look for flat keys again.
+func CredentialKey(server string) string {
+	key := strings.TrimSpace(server)
+	key = strings.TrimPrefix(key, "https://")
+	key = strings.TrimPrefix(key, "http://")
+	if i := strings.IndexByte(key, '/'); i >= 0 {
+		key = key[:i]
+	}
+	if i := strings.LastIndexByte(key, '@'); i >= 0 {
+		key = key[i+1:]
+	}
+	return strings.TrimSuffix(key, "/")
+}
+
 // Resolve reads the environment's Lease and credential Secret and returns the
 // connection target. A lease that has not been fulfilled is ErrLeasePending,
 // which callers treat as transient rather than as a failure.
@@ -86,10 +103,16 @@ func Resolve(ctx context.Context, c client.Client, leaseName, leaseNamespace, se
 	if err := c.Get(ctx, types.NamespacedName{Name: secretName, Namespace: secretNamespace}, &secret); err != nil {
 		return Target{}, fmt.Errorf("vsphere: get secret %q: %w", secretName, err)
 	}
-	user := string(secret.Data["username"])
-	password := string(secret.Data["password"])
+	// The cloud-provider secret names one vCenter per key — the cluster's own
+	// kube-system/vsphere-creds holds "<vcenter>.username"/"<vcenter>.password" for
+	// every vCenter it knows. The lease's server selects the pair, so with several
+	// vCenters there is exactly one right answer and no guessing.
+	key := CredentialKey(placement.Server)
+	user := string(secret.Data[key+".username"])
+	password := string(secret.Data[key+".password"])
 	if user == "" || password == "" {
-		return Target{}, fmt.Errorf("vsphere: secret %q must set username and password", secretName)
+		return Target{}, fmt.Errorf("vsphere: secret %q has no credentials for the leased vCenter %q: expected %q and %q",
+			secretName, key, key+".username", key+".password")
 	}
 
 	return Target{
