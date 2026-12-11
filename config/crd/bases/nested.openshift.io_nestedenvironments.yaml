@@ -83,7 +83,9 @@ spec:
                 description: |-
                   deploymentTarget is where the appliances and hosts are deployed. It is the
                   whole truth about placement and every field in it is required (design
-                  §13.3).
+                  §13.3). It is immutable once set: a changed target names a different
+                  inventory, and nothing here can move an environment that has already been
+                  built — converging would clone a second set of VMs and leak the first.
                 properties:
                   computeCluster:
                     description: computeCluster is the compute cluster basename to
@@ -123,6 +125,10 @@ spec:
                 - networks
                 - server
                 type: object
+                x-kubernetes-validations:
+                - message: 'spec.deploymentTarget is immutable: delete and recreate
+                    the environment to build somewhere else'
+                  rule: '!has(oldSelf) || self == oldSelf'
               failureDomains:
                 description: |-
                   failureDomains describes each nested failure domain. One nested
@@ -430,6 +436,52 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              deploymentTarget:
+                description: |-
+                  deploymentTarget is the target this environment was first built against.
+                  Recorded so a spec that later disagrees is refused instead of building a
+                  second environment beside the first. The API server rejects such an update
+                  too (a CEL rule on spec.deploymentTarget); this covers a CR recreated from a
+                  stale manifest, and a CRD applied before that rule existed.
+                properties:
+                  computeCluster:
+                    description: computeCluster is the compute cluster basename to
+                      place appliances in.
+                    minLength: 1
+                    type: string
+                  datacenter:
+                    description: datacenter is the datacenter basename to place appliances
+                      in.
+                    minLength: 1
+                    type: string
+                  datastore:
+                    description: datastore is the datastore basename to place appliances
+                      in.
+                    minLength: 1
+                    type: string
+                  networks:
+                    description: |-
+                      networks are the portgroup basenames the appliances and hosts attach to.
+                      The clone maps them onto the appliance's NICs in order, so the order
+                      matters.
+                    items:
+                      type: string
+                    minItems: 1
+                    type: array
+                    x-kubernetes-list-type: set
+                  server:
+                    description: |-
+                      server is the vCenter to provision into. Credentials are keyed per
+                      vCenter, so this also selects them (design §13.3).
+                    minLength: 1
+                    type: string
+                required:
+                - computeCluster
+                - datacenter
+                - datastore
+                - networks
+                - server
+                type: object
               lastSyncTime:
                 description: |-
                   lastSyncTime is when the controller last successfully talked to vSphere.

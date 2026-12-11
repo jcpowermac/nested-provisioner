@@ -90,6 +90,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return r.degrade(ctx, &env, statusBase, ReasonInvalidSpec, deriveErr.Error(), false)
 	}
 
+	// Enforced before any phase runs: a changed target would otherwise be
+	// converged into a second inventory, alongside — not instead of — the VMs
+	// already built in the first. The API server refuses such an update too (the
+	// CEL rule on spec.deploymentTarget); this catches a CR recreated from a
+	// stale manifest and a CRD applied before that rule existed.
+	if err := lockDeploymentTarget(&env); err != nil {
+		return r.degrade(ctx, &env, statusBase, ReasonInvalidSpec, err.Error(), false)
+	}
+
 	// The whole-environment budget, enforced here rather than by the step: a
 	// phase that never finishes must become a visible failure (design §14.4).
 	// It applies while converging only: a Ready environment must not turn into a
@@ -321,6 +330,23 @@ func (r *Reconciler) updateStatus(ctx context.Context, env, base *v1alpha1.Neste
 		return fmt.Errorf("patch status: %w", err)
 	}
 	return nil
+}
+
+// lockDeploymentTarget records the target this environment was built against and
+// refuses a later disagreement. A nil status means nothing has been built here
+// yet, so the current spec is the truth and is recorded for the next pass.
+func lockDeploymentTarget(env *v1alpha1.NestedEnvironment) error {
+	if env.Status.DeploymentTarget == nil {
+		env.Status.DeploymentTarget = env.Spec.DeploymentTarget.DeepCopy()
+		return nil
+	}
+	if equality.Semantic.DeepEqual(env.Spec.DeploymentTarget, *env.Status.DeploymentTarget) {
+		return nil
+	}
+	was := env.Status.DeploymentTarget
+	now := env.Spec.DeploymentTarget
+	return fmt.Errorf("spec.deploymentTarget is immutable once built: this environment was built in %s/%s/%s, the spec now asks for %s/%s/%s; delete and recreate the environment to build somewhere else",
+		was.Server, was.Datacenter, was.ComputeCluster, now.Server, now.Datacenter, now.ComputeCluster)
 }
 
 // requeueAfter publishes the status and asks for the retry, in one step. A failed

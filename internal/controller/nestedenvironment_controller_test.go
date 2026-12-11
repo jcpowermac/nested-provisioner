@@ -25,6 +25,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -428,6 +429,47 @@ func TestReconcileInvalidSpecDegradesWithoutRunningPhases(t *testing.T) {
 	cond := condition(got, v1alpha1.ConditionDegraded)
 	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != ReasonInvalidSpec {
 		t.Fatalf("Degraded = %+v, want reason %q", cond, ReasonInvalidSpec)
+	}
+}
+
+// A target is where the VMs were built. Changing it later must not converge: the
+// phases would clone a second set of VMs into the new inventory and leave the
+// first behind, which is a leak no teardown path would find.
+func TestReconcileRefusesAChangedDeploymentTarget(t *testing.T) {
+	env := newEnv()
+	built := env.Spec.DeploymentTarget.DeepCopy()
+	built.ComputeCluster = "somewhere-else"
+	env.Status.DeploymentTarget = built
+	p := &stubPhase{name: "p", done: true}
+	r, c := newReconciler(t, []Phase{p}, env)
+
+	reconcile(t, r, env.Name)
+	got := get(t, c, env.Name)
+
+	if p.callCount() != 0 {
+		t.Errorf("phase ran against a changed deployment target")
+	}
+	cond := condition(got, v1alpha1.ConditionDegraded)
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != ReasonInvalidSpec {
+		t.Fatalf("Degraded = %+v, want reason %q", cond, ReasonInvalidSpec)
+	}
+	if !strings.Contains(cond.Message, "immutable") || !strings.Contains(cond.Message, "somewhere-else") {
+		t.Errorf("message = %q, want it to name the immutability and the built cluster", cond.Message)
+	}
+}
+
+func TestReconcileRecordsTheDeploymentTargetItBuilt(t *testing.T) {
+	env := newEnv()
+	r, c := newReconciler(t, []Phase{&stubPhase{name: "p", done: true}}, env)
+
+	reconcile(t, r, env.Name)
+	got := get(t, c, env.Name)
+
+	if got.Status.DeploymentTarget == nil {
+		t.Fatal("status.deploymentTarget is nil, want the target this pass built against")
+	}
+	if !equality.Semantic.DeepEqual(*got.Status.DeploymentTarget, got.Spec.DeploymentTarget) {
+		t.Errorf("status.deploymentTarget = %+v, want %+v", *got.Status.DeploymentTarget, got.Spec.DeploymentTarget)
 	}
 }
 

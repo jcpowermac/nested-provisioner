@@ -65,8 +65,11 @@ type NestedEnvironmentSpec struct {
 
 	// deploymentTarget is where the appliances and hosts are deployed. It is the
 	// whole truth about placement and every field in it is required (design
-	// §13.3).
+	// §13.3). It is immutable once set: a changed target names a different
+	// inventory, and nothing here can move an environment that has already been
+	// built — converging would clone a second set of VMs and leak the first.
 	// +required
+	// +kubebuilder:validation:XValidation:rule="!has(oldSelf) || self == oldSelf",message="spec.deploymentTarget is immutable: delete and recreate the environment to build somewhere else"
 	DeploymentTarget DeploymentTarget `json:"deploymentTarget"`
 
 	// media selects the vSphere builds to deploy. The version -> URL mapping is
@@ -325,6 +328,14 @@ type NestedEnvironmentStatus struct {
 	// (design §13.3).
 	// +optional
 	LeaseRef *LeaseReference `json:"leaseRef,omitempty"`
+
+	// deploymentTarget is the target this environment was first built against.
+	// Recorded so a spec that later disagrees is refused instead of building a
+	// second environment beside the first. The API server rejects such an update
+	// too (a CEL rule on spec.deploymentTarget); this covers a CR recreated from a
+	// stale manifest, and a CRD applied before that rule existed.
+	// +optional
+	DeploymentTarget *DeploymentTarget `json:"deploymentTarget,omitempty"`
 }
 
 // ObservedTopology is the observed shape of the nested environment.
