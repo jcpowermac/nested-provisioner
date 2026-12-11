@@ -166,6 +166,15 @@ Expect the first success to take 10-20 minutes: the ESXi OVA is 864 MB, download
   and `duration`, expected failures logged with the message and no stack, and a real `--zap-log-level`
   flag. Keep `.status` the primary surface; logs are for "why is it not converging".
 
+- **Upgrading past the `deploymentTarget` change**: environments created under the old schema
+  (`spec.lease`, no `spec.deploymentTarget`) resolve to an empty target, so the fabric steps cannot
+  locate their objects. Teardown now reclaims their **VMs** by owner annotation discovered through the
+  credential Secret (design §8), skips the fabric steps with a recorded reason, and names the remainder
+  in the condition. Anything orphaned *before* the `nested.openshift.io/job-namespace` annotation
+  existed cannot be reached by the sweep either — the sweep fails closed on an unknown namespace — so
+  such VMs need a one-time manual delete by owner annotation. That is the safe direction, not a gap to
+  paper over.
+
 ## Traps worth remembering
 
 - `pkill -f <name>` in an ssh command kills the ssh shell itself. Use `pkill -x`.

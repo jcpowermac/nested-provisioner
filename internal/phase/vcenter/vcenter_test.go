@@ -209,6 +209,27 @@ func TestDeleteReportsABlockedTeardown(t *testing.T) {
 	}
 }
 
+// An environment created before spec.deploymentTarget existed names no placement,
+// so the appliance cannot be looked up here. The vms phase reclaims its VM by
+// owner annotation, so this phase skips rather than failing the teardown (§8).
+func TestDeleteSkipsWithoutADeploymentTarget(t *testing.T) {
+	e, top := env()
+	e.Spec.DeploymentTarget = v1alpha1.DeploymentTarget{}
+	f := &fakeProvisioner{}
+
+	err := New(f).Delete(context.Background(), e, &controller.DeleteScope{Environment: e.Name, Topology: top})
+	var skip *controller.Skipped
+	if !errors.As(err, &skip) {
+		t.Fatalf("Delete = %v, want a *controller.Skipped", err)
+	}
+	if skip.Reason == "" {
+		t.Error("the skip does not say why, so status cannot explain the remainder")
+	}
+	if f.deletes != 0 {
+		t.Errorf("DeleteVCenter called %d times, want none without a target", f.deletes)
+	}
+}
+
 func TestNewDefaultsTheRequeue(t *testing.T) {
 	p := New(nil)
 	if p.requeue != retryInterval {

@@ -80,6 +80,8 @@ type fakeProvisioner struct {
 	hostErr    error
 	folderErr  error
 	deleteErr  error
+	reclaims   int
+	reclaimErr error
 }
 
 func (f *fakeProvisioner) EnsureFolder(context.Context, *v1alpha1.NestedEnvironment, *platform.Topology) error {
@@ -118,6 +120,13 @@ func (f *fakeProvisioner) DeleteHost(_ context.Context, _ *v1alpha1.NestedEnviro
 	defer f.mu.Unlock()
 	f.deletes = append(f.deletes, host)
 	return f.deleteErr
+}
+
+func (f *fakeProvisioner) Reclaim(_ context.Context, _ *v1alpha1.NestedEnvironment) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reclaims++
+	return f.reclaimErr
 }
 
 func TestPhaseName(t *testing.T) {
@@ -283,5 +292,42 @@ func TestDeleteReportsABlockedTeardown(t *testing.T) {
 	scope := &controller.DeleteScope{Environment: e.Name, OwnerLabel: controller.OwnerLabel, Topology: top}
 	if err := p.Delete(context.Background(), e, scope); err == nil {
 		t.Fatal("Delete swallowed a blocked teardown")
+	}
+}
+
+// An environment created before spec.deploymentTarget existed has no inventory to
+// look its hosts up in, so teardown reclaims them by name and owner annotation
+// instead of failing at the first lookup (design §8).
+func TestDeleteReclaimsWhenTheDeploymentTargetIsEmpty(t *testing.T) {
+	e, top := env()
+	e.Spec.DeploymentTarget = v1alpha1.DeploymentTarget{}
+	f := &fakeProvisioner{}
+
+	scope := &controller.DeleteScope{Environment: e.Name, OwnerLabel: controller.OwnerLabel, Topology: top}
+	if err := New(f, 4).Delete(context.Background(), e, scope); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if f.reclaims != 1 {
+		t.Errorf("reclaims = %d, want 1", f.reclaims)
+	}
+	if len(f.deletes) != 0 {
+		t.Errorf("named deletes = %v, want none: there is no inventory to look them up in", f.deletes)
+	}
+}
+
+// With a deployment target nothing changes: the hosts are still deleted by name.
+func TestDeleteNamesTheHostsWhenTheDeploymentTargetIsSet(t *testing.T) {
+	e, top := env()
+	f := &fakeProvisioner{}
+
+	scope := &controller.DeleteScope{Environment: e.Name, OwnerLabel: controller.OwnerLabel, Topology: top}
+	if err := New(f, 4).Delete(context.Background(), e, scope); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if f.reclaims != 0 {
+		t.Errorf("reclaims = %d, want 0 when the spec names a placement", f.reclaims)
+	}
+	if len(f.deletes) != len(top.Hosts) {
+		t.Errorf("deletes = %v, want one per host", f.deletes)
 	}
 }

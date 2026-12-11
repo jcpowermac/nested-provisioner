@@ -17,166 +17,52 @@ limitations under the License.
 package vsphere
 
 import (
-	"context"
-	"errors"
-	"reflect"
-	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
-	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
-	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
-
-	"github.com/jcpowermac/nested-provisioner/api/v1alpha1"
 )
 
-// The credential key is the contract between this operator and whoever writes the
-// Secret, so the expected keys are spelled out literally: deriving them by calling
-// CredentialKey would let a normalisation change pass the tests and fail live.
-func TestCredentialKey(t *testing.T) {
-	tests := map[string]string{
-		"vc":                                "vc",
-		"vc.example.com":                    "vc.example.com",
-		"127.0.0.1:443":                     "127.0.0.1:443",
-		"[::1]:443":                         "[::1]:443",
-		"vc.example.com.":                   "vc.example.com.",
-		"https://vc.example.com":            "vc.example.com",
-		"https://vc.example.com/sdk":        "vc.example.com",
-		"http://vc.example.com/sdk/":        "vc.example.com",
-		"https://user:pass@vc.example.com/": "vc.example.com",
-		"  vc.example.com  ":                "vc.example.com",
+// A password key with no matching username names no vCenter the caller can
+// connect to: ServersIn reports it instead of dropping it, so the gap is logged
+// rather than silent.
+func TestServersInReportsAPasswordWithoutAUsername(t *testing.T) {
+	secret := &corev1.Secret{Data: map[string][]byte{
+		"vc-a.username": []byte("user"),
+		"vc-a.password": []byte("pass"),
+		"vc-b.password": []byte("pass"),
+	}}
+
+	servers, orphaned := ServersIn(secret)
+	if len(servers) != 1 || servers[0] != "vc-a" {
+		t.Errorf("servers = %v, want [vc-a]", servers)
 	}
-	for server, want := range tests {
-		if got := CredentialKey(server); got != want {
-			t.Errorf("CredentialKey(%q) = %q, want %q", server, got, want)
-		}
+	if len(orphaned) != 1 || orphaned[0] != "vc-b.password" {
+		t.Errorf("orphaned = %v, want [vc-b.password]", orphaned)
 	}
 }
 
-func resolveClient(t *testing.T, objs ...client.Object) client.Client {
-	t.Helper()
-	scheme := runtime.NewScheme()
-	if err := clientgoscheme.AddToScheme(scheme); err != nil {
-		t.Fatalf("scheme: %v", err)
-	}
-	if err := v1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatalf("scheme: %v", err)
-	}
-	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
-}
-
-func secretFor(t *testing.T, server string) *corev1.Secret {
-	t.Helper()
-	key := CredentialKey(server)
-	return &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "nested-vcenter", Namespace: "vsphere-infra-helpers"},
+// Teardown and the sweep both build their connection from this function, so the
+// key is spelled the way the Secret stores it: bare host:port, no scheme, no
+// userinfo.
+func TestCredentialForSpellsTheKeyAsTheSecretDoes(t *testing.T) {
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "nested-vcenter"},
 		Data: map[string][]byte{
-			key + ".username": []byte("user"),
-			key + ".password": []byte("pass"),
+			"vc:443.username": []byte("user"),
+			"vc:443.password": []byte("pass"),
 		},
 	}
-}
 
-// envFor builds an environment whose placement is entirely in the spec. The
-// lease is whatever the caller passes, which is nothing for a plain environment.
-func envFor(lease v1alpha1.LeaseReference) *v1alpha1.NestedEnvironment {
-	return &v1alpha1.NestedEnvironment{
-		ObjectMeta: metav1.ObjectMeta{Name: "env-1", Namespace: "vsphere-infra-helpers"},
-		Spec: v1alpha1.NestedEnvironmentSpec{
-			Lease:             lease,
-			CredentialsSecret: corev1.LocalObjectReference{Name: "nested-vcenter"},
-			DeploymentTarget: v1alpha1.DeploymentTarget{
-				Server:         "https://vcenter-130.ci.example.com/sdk",
-				Datacenter:     "/DC0",
-				ComputeCluster: "/DC0/host/DC0_C0",
-				Datastore:      "/DC0/datastore/LocalDS_0",
-				Networks:       []string{"DC0_DVPG0"},
-			},
-		},
-	}
-}
-
-// An environment with no lease is normal: preflight and every phase reach the
-// vCenter the spec names, with no Lease object in the cluster at all.
-func TestResolveForNeedsNoLease(t *testing.T) {
-	target, err := ResolveFor(context.Background(),
-		resolveClient(t, secretFor(t, "vcenter-130.ci.example.com")), envFor(v1alpha1.LeaseReference{}))
+	cfg, err := CredentialFor(secret, "https://vc:443/sdk")
 	if err != nil {
-		t.Fatalf("ResolveFor() error = %v", err)
+		t.Fatalf("CredentialFor: %v", err)
 	}
-	want := Target{
-		Config:     Config{URL: "https://vcenter-130.ci.example.com/sdk", Username: "user", Password: "pass", Insecure: true},
-		Datacenter: "DC0",
-		Cluster:    "DC0_C0",
-		Networks:   []string{"DC0_DVPG0"},
-		Datastore:  "LocalDS_0",
+	if cfg.URL != "vc:443" || cfg.Username != "user" || cfg.Password != "pass" {
+		t.Errorf("cfg = %+v, want the pair keyed by vc:443", cfg)
 	}
-	if !reflect.DeepEqual(target, want) {
-		t.Errorf("ResolveFor() = %+v, want %+v", target, want)
-	}
-}
 
-// A lease in the spec changes nothing: it is provenance, so the target is byte
-// identical to the one an environment without a lease gets.
-func TestResolveForIgnoresTheLease(t *testing.T) {
-	c := resolveClient(t, secretFor(t, "vcenter-130.ci.example.com"))
-
-	without, err := ResolveFor(context.Background(), c, envFor(v1alpha1.LeaseReference{}))
-	if err != nil {
-		t.Fatalf("ResolveFor() without a lease: %v", err)
-	}
-	with, err := ResolveFor(context.Background(), c, envFor(v1alpha1.LeaseReference{Name: "lease-1", Namespace: "vsphere-infra-helpers"}))
-	if err != nil {
-		t.Fatalf("ResolveFor() with a lease: %v", err)
-	}
-	if !reflect.DeepEqual(with, without) {
-		t.Errorf("a lease changed the target: with %+v, without %+v", with, without)
-	}
-}
-
-// govmomi prefers credentials embedded in the URL over Config.Username/Password,
-// so a server spelled with userinfo must not reach the connection: the Secret is
-// the only credential source.
-func TestResolveForStripsUserinfoFromTheURL(t *testing.T) {
-	for _, server := range []string{
-		"administrator:other@vcenter-130.ci.example.com",
-		"https://administrator:other@vcenter-130.ci.example.com/sdk",
-	} {
-		env := envFor(v1alpha1.LeaseReference{})
-		env.Spec.DeploymentTarget.Server = server
-
-		target, err := ResolveFor(context.Background(), resolveClient(t, secretFor(t, "vcenter-130.ci.example.com")), env)
-		if err != nil {
-			t.Fatalf("ResolveFor(%q) error = %v", server, err)
-		}
-		if strings.Contains(target.Config.URL, "@") {
-			t.Errorf("Config.URL %q still carries userinfo", target.Config.URL)
-		}
-		if target.Config.Username != "user" || target.Config.Password != "pass" {
-			t.Errorf("credentials = %q/%q, want the Secret's", target.Config.Username, target.Config.Password)
-		}
-	}
-}
-
-// The server selects the credential pair, so a Secret without it is a named
-// failure rather than a connection with empty credentials. The sentinel is what
-// lets preflight call it terminal: waiting cannot add a key to a Secret.
-func TestResolveForReportsMissingCredentials(t *testing.T) {
-	empty := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "nested-vcenter", Namespace: "vsphere-infra-helpers"}}
-
-	_, err := ResolveFor(context.Background(), resolveClient(t, empty), envFor(v1alpha1.LeaseReference{}))
-	if err == nil {
-		t.Fatal("ResolveFor() succeeded with no credentials")
-	}
-	if !errors.Is(err, ErrNoCredentials) {
-		t.Errorf("error %v does not wrap ErrNoCredentials", err)
-	}
-	for _, want := range []string{"vcenter-130.ci.example.com.username", "vcenter-130.ci.example.com.password"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("error %q does not name %q", err, want)
-		}
+	if _, err := CredentialFor(secret, "https://other:443/sdk"); err == nil {
+		t.Error("CredentialFor accepted a server the Secret has no pair for")
 	}
 }

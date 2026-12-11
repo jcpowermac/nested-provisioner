@@ -131,6 +131,11 @@ func (p *Phase) Delete(ctx context.Context, env *v1alpha1.NestedEnvironment, sco
 	if p.provisioner == nil {
 		return nil
 	}
+	if controller.Targetless(env) {
+		// Without a placement the appliance cannot be named in an inventory, so the
+		// vms phase reclaims its VM by name and owner annotation instead (design §8).
+		return &controller.Skipped{Reason: "spec.deploymentTarget is empty, so the appliance cannot be looked up; the vms phase reclaims its VM by owner annotation"}
+	}
 	done := controller.Step(ctx, p.Name(), "delete", env.Name+platform.VCenterVMSuffix)
 	err := p.provisioner.DeleteVCenter(ctx, env, scope)
 	done(err)

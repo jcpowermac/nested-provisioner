@@ -59,6 +59,10 @@ type Provisioner interface {
 	EnsureHost(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology, host string) (Host, error)
 	// DeleteHost removes one ESXi host by name.
 	DeleteHost(ctx context.Context, env *v1alpha1.NestedEnvironment, scope *controller.DeleteScope, host string) error
+	// Reclaim destroys this environment's VMs when spec.deploymentTarget is empty,
+	// finding them by name and owner annotation through the hosting vCenters the
+	// credential Secret names.
+	Reclaim(ctx context.Context, env *v1alpha1.NestedEnvironment) error
 }
 
 // Phase provisions the VMs.
@@ -198,6 +202,18 @@ func isPoweredOn(o v1alpha1.ObservedObject) bool {
 // and is torn down by its own phase, which runs after this one in reverse order.
 func (p *Phase) Delete(ctx context.Context, env *v1alpha1.NestedEnvironment, scope *controller.DeleteScope) error {
 	if p.provisioner == nil {
+		return nil
+	}
+	if controller.Targetless(env) {
+		// The spec predates spec.deploymentTarget, so there is no inventory to
+		// look the hosts up in. They are still ours to reclaim, by name and owner
+		// annotation, through the hosting vCenter (design §8).
+		done := controller.Step(ctx, p.Name(), "reclaim", "")
+		err := p.provisioner.Reclaim(ctx, env)
+		done(err)
+		if err != nil {
+			return fmt.Errorf("vms: %w", err)
+		}
 		return nil
 	}
 	hosts := hostsFromScope(env, scope)

@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -103,6 +104,23 @@ type DeleteScope struct {
 	OwnerLabel  string
 	Topology    *platform.Topology
 }
+
+// Targetless reports whether the spec names no hosting vCenter: an environment
+// created before spec.deploymentTarget existed. Teardown must still reclaim its
+// VMs, which it does by name and owner annotation through the hosting vCenter the
+// credential Secret names, never from what the CR still says (design §8).
+func Targetless(env *v1alpha1.NestedEnvironment) bool {
+	return strings.TrimSpace(env.Spec.DeploymentTarget.Server) == ""
+}
+
+// Skipped is what a phase returns from Delete when it cannot run and why: the
+// environment predates the field the phase places from. It is not a failure — the
+// remaining phases still run, so the VMs are still reclaimed — but it is a
+// remainder, and teardown records it in status rather than releasing the
+// finalizer as though the environment were clean.
+type Skipped struct{ Reason string }
+
+func (s *Skipped) Error() string { return s.Reason }
 
 // Phase is one ordered unit of convergence.
 type Phase interface {

@@ -474,22 +474,3 @@ func TestSweepScansOnlyWhatTheSecretNames(t *testing.T) {
 		t.Fatal("a VM on an unnamed vCenter was destroyed")
 	}
 }
-
-// A password key with no matching username names no vCenter the pass can scan:
-// serversIn reports it instead of dropping it, so the gap is logged rather than
-// silent.
-func TestServersInReportsAPasswordWithoutAUsername(t *testing.T) {
-	secret := &corev1.Secret{Data: map[string][]byte{
-		"vc-a.username": []byte("user"),
-		"vc-a.password": []byte("pass"),
-		"vc-b.password": []byte("pass"),
-	}}
-
-	servers, orphaned := serversIn(secret)
-	if len(servers) != 1 || servers[0] != "vc-a" {
-		t.Errorf("servers = %v, want [vc-a]", servers)
-	}
-	if len(orphaned) != 1 || orphaned[0] != "vc-b.password" {
-		t.Errorf("orphaned = %v, want [vc-b.password]", orphaned)
-	}
-}

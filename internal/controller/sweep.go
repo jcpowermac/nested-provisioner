@@ -154,24 +154,9 @@ func (s *Sweeper) sweepOnce(ctx context.Context) (Swept, error) {
 	}
 	// Credentials are resolved per target: one cloud-provider secret holds a pair
 	// per vCenter, keyed by that vCenter's name, so the server being scanned picks
-	// the pair.
-	credentials := func(server string) (vsphere.Config, error) {
-		key := vsphere.CredentialKey(server)
-		cfg := vsphere.Config{
-			// The key is a bare host:port — govmomi defaults that to https, which
-			// is the only scheme a vCenter serves. CredentialKey also strips any
-			// userinfo, so a key spelled with credentials cannot bypass the Secret.
-			URL:      vsphere.CredentialKey(server),
-			Username: string(secret.Data[key+".username"]),
-			Password: string(secret.Data[key+".password"]),
-			Insecure: true,
-		}
-		if cfg.Username == "" || cfg.Password == "" {
-			return cfg, fmt.Errorf("secret %q has no credentials for %q: expected %q and %q",
-				s.SecretName, key, key+".username", key+".password")
-		}
-		return cfg, nil
-	}
+	// the pair. The Secret's key set is also the inventory, and the reason this
+	// shared reader exists: teardown reads it the same way when the CR no longer
+	// says where its VMs are (design §8).
 
 	// Candidates are collected per owner before anything is destroyed, so the
 	// gates are decided once per environment rather than once per VM: an
@@ -181,13 +166,13 @@ func (s *Sweeper) sweepOnce(ctx context.Context) (Swept, error) {
 	// The Secret's key set is the inventory, so a password without a username is a
 	// vCenter this pass will scan nothing in. Say which key, or the omission is
 	// invisible: the pass looks complete and covers less than the Secret suggests.
-	servers, orphaned := serversIn(&secret)
+	servers, orphaned := vsphere.ServersIn(&secret)
 	for _, key := range orphaned {
 		log.Info("credential Secret has a password with no username: that vCenter is not scanned", "key", key)
 	}
 
 	for _, server := range servers {
-		cfg, err := credentials(server)
+		cfg, err := vsphere.CredentialFor(&secret, server)
 		if err != nil {
 			unscannable = append(unscannable, fmt.Sprintf("%s: %v", server, err))
 			log.Info("cannot use the credentials for a vCenter", "server", server, "error", err.Error())
@@ -330,31 +315,6 @@ func (s *Sweeper) jobNamespaceExists(ctx context.Context, name string) (bool, er
 		return false, err
 	}
 	return true, nil
-}
-
-// serversIn is the sweep's inventory: every vCenter the credential Secret holds a
-// pair for, sorted, plus the password keys that name no username so the caller
-// can warn about them. The Secret's key set is the blast radius — those are the
-// only vCenters this pass will look in, and nothing else knows where the operator
-// has been.
-func serversIn(secret *corev1.Secret) (servers, orphanedPasswords []string) {
-	for key := range secret.Data {
-		server, ok := strings.CutSuffix(key, ".username")
-		if !ok {
-			server, isPassword := strings.CutSuffix(key, ".password")
-			if _, paired := secret.Data[server+".username"]; isPassword && !paired {
-				orphanedPasswords = append(orphanedPasswords, key)
-			}
-			continue
-		}
-		if strings.TrimSpace(server) == "" {
-			continue
-		}
-		servers = append(servers, server)
-	}
-	sort.Strings(servers)
-	sort.Strings(orphanedPasswords)
-	return servers, orphanedPasswords
 }
 
 // candidate pairs a candidate VM with the inventory it was found in, so a log

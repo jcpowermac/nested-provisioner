@@ -153,6 +153,12 @@ func (p *Phase) Delete(ctx context.Context, env *v1alpha1.NestedEnvironment, sco
 	if p.fabric == nil {
 		return nil
 	}
+	if controller.Targetless(env) {
+		// The nested objects cannot be located without a placement, and they do
+		// not need to be: they live in the nested vCenter, whose appliance VM the
+		// vms phase reclaims, and the fabric goes with it (design §8).
+		return &controller.Skipped{Reason: "spec.deploymentTarget is empty, so the fabric objects cannot be located; they live in the nested vCenter and go with its VM"}
+	}
 	steps := p.steps()
 	for i := len(steps) - 1; i >= 0; i-- {
 		done := controller.Step(ctx, p.Name(), "delete "+steps[i].label, "")

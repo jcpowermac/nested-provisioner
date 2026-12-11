@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/url"
 	"path"
+	"sort"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -129,6 +130,52 @@ func ResolveFor(ctx context.Context, c client.Client, env *v1alpha1.NestedEnviro
 		Networks:   networks,
 		Datastore:  baseName(want.Datastore),
 	}, nil
+}
+
+// ServersIn is the inventory a cloud-provider credential Secret describes: one
+// server per "<server>.username" key, sorted, plus the password keys that name no
+// username so the caller can say which vCenter it is not covering.
+//
+// The key set is the only record of where this operator has been, so it is how
+// teardown finds the VMs of an environment whose spec no longer says where they
+// are, and how the GC sweep decides its blast radius (design §8, §14.6).
+func ServersIn(secret *corev1.Secret) (servers, orphanedPasswords []string) {
+	for key := range secret.Data {
+		server, ok := strings.CutSuffix(key, ".username")
+		if !ok {
+			server, isPassword := strings.CutSuffix(key, ".password")
+			if _, paired := secret.Data[server+".username"]; isPassword && !paired {
+				orphanedPasswords = append(orphanedPasswords, key)
+			}
+			continue
+		}
+		if strings.TrimSpace(server) == "" {
+			continue
+		}
+		servers = append(servers, server)
+	}
+	sort.Strings(servers)
+	sort.Strings(orphanedPasswords)
+	return servers, orphanedPasswords
+}
+
+// CredentialFor builds the connection for one server the Secret names. The key is
+// a bare host:port — govmomi defaults that to https, which is the only scheme a
+// vCenter serves. CredentialKey also strips any userinfo, so a key spelled with
+// credentials cannot bypass the Secret.
+func CredentialFor(secret *corev1.Secret, server string) (Config, error) {
+	key := CredentialKey(server)
+	cfg := Config{
+		URL:      key,
+		Username: string(secret.Data[key+".username"]),
+		Password: string(secret.Data[key+".password"]),
+		Insecure: true,
+	}
+	if cfg.Username == "" || cfg.Password == "" {
+		return cfg, fmt.Errorf("secret %q has no credentials for %q: expected %q and %q",
+			secret.Name, key, key+".username", key+".password")
+	}
+	return cfg, nil
 }
 
 // baseName turns an inventory path into the name vSphere uses: "/DC0/datastore/ds"

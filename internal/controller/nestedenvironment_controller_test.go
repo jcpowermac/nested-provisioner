@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -470,6 +471,65 @@ func TestReconcileDeletionBlockedKeepsFinalizer(t *testing.T) {
 	}
 	if res.RequeueAfter == 0 {
 		t.Error("blocked teardown did not ask for a requeue")
+	}
+}
+
+// A teardown that could not run every phase must not release the finalizer as
+// though the environment were clean. A skipped phase is not a failure — the VMs are
+// still reclaimed — but the condition names what was skipped and where the rest
+// of the work went (design §8).
+func TestReconcileDeletionRecordsASkippedPhase(t *testing.T) {
+	env := newEnv()
+	env.Finalizers = []string{FinalizerName}
+	now := metav1.Now()
+	env.DeletionTimestamp = &now
+	reclaimed := &stubPhase{name: "vms", done: true}
+	skipped := &stubPhase{name: "fabric", delErr: &Skipped{Reason: "spec.deploymentTarget is empty"}}
+	r, c := newReconciler(t, []Phase{reclaimed, skipped}, env)
+
+	res := reconcile(t, r, env.Name)
+	got := get(t, c, env.Name)
+
+	if len(got.Finalizers) == 0 {
+		t.Fatal("finalizer was removed even though teardown skipped a phase")
+	}
+	if reclaimed.deletes != 1 {
+		t.Errorf("vms deletes = %d, want 1: a skipped phase must not stop the VM reclaim", reclaimed.deletes)
+	}
+	cond := condition(got, v1alpha1.ConditionDegraded)
+	if cond == nil {
+		t.Fatal("a skipped phase left no condition, so the remainder is invisible")
+	}
+	if !strings.Contains(cond.Message, "fabric skipped: spec.deploymentTarget is empty") {
+		t.Errorf("Degraded message %q does not name what was skipped", cond.Message)
+	}
+	if !strings.Contains(cond.Message, "sweep's or a human's") {
+		t.Errorf("Degraded message %q does not say who reclaims the remainder", cond.Message)
+	}
+	if res.RequeueAfter == 0 {
+		t.Error("an incomplete teardown did not ask for a requeue")
+	}
+}
+
+// The grace period still expires for an incomplete teardown: the object is not held
+// forever, and the remainder is handed over as the log says it is.
+func TestReconcileReleasesTheFinalizerAfterTheGracePeriod(t *testing.T) {
+	env := newEnv()
+	env.Finalizers = []string{FinalizerName}
+	now := metav1.Now()
+	env.DeletionTimestamp = &now
+	// The block started longer ago than the grace period allows.
+	env.Annotations = map[string]string{
+		TeardownDeadlineAnnotation: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Add(-2 * teardownGrace).Format(time.RFC3339),
+	}
+	p := &stubPhase{name: "fabric", delErr: &Skipped{Reason: "spec.deploymentTarget is empty"}}
+	r, c := newReconciler(t, []Phase{p}, env)
+
+	reconcile(t, r, env.Name)
+
+	err := c.Get(context.Background(), types.NamespacedName{Namespace: "vsphere-infra-helpers", Name: env.Name}, &v1alpha1.NestedEnvironment{})
+	if !apierrors.IsNotFound(err) {
+		t.Fatalf("object still exists after the grace period expired: %v", err)
 	}
 }
 

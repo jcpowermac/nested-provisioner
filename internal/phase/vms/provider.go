@@ -21,9 +21,13 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"sort"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/vmware/govmomi/find"
 	"github.com/vmware/govmomi/object"
@@ -246,6 +250,132 @@ func (p *VSphereProvisioner) DeleteHost(ctx context.Context, env *v1alpha1.Neste
 // target resolves the credential Secret once, for every call that needs it.
 func (p *VSphereProvisioner) target(ctx context.Context, env *v1alpha1.NestedEnvironment) (vsphere.Target, error) {
 	return vsphere.ResolveFor(ctx, p.Client, env)
+}
+
+// Reclaim destroys this environment's VMs when the spec no longer says which
+// vCenter holds them: an environment created before spec.deploymentTarget
+// existed. The search is deliberately narrow — only the vCenters the credential
+// Secret names, and only VMs called what status recorded (or "<env>-*" when it
+// recorded nothing) whose owner annotation is this environment — so a field added
+// later cannot leave VMs behind again (design §8).
+//
+// It returns a remainder, not silence, for anything it refused to delete or could
+// not reach.
+func (p *VSphereProvisioner) Reclaim(ctx context.Context, env *v1alpha1.NestedEnvironment) error {
+	if p.Client == nil {
+		return fmt.Errorf("vms: no client configured")
+	}
+	if p.Cache == nil {
+		return fmt.Errorf("vms: no vCenter cache configured")
+	}
+	name := env.Spec.CredentialsSecret.Name
+	var secret corev1.Secret
+	if err := p.Client.Get(ctx, types.NamespacedName{Name: name, Namespace: env.Namespace}, &secret); err != nil {
+		return fmt.Errorf("vms: get secret %q: %w", name, err)
+	}
+
+	servers, orphaned := vsphere.ServersIn(&secret)
+	log := logf.FromContext(ctx).WithName("vms")
+	for _, key := range orphaned {
+		log.Info("credential Secret has a password with no username: that vCenter is not reclaimed in", "key", key)
+	}
+
+	isOurs := reclaimNames(env)
+	var remain []string
+	for _, server := range servers {
+		cfg, err := vsphere.CredentialFor(&secret, server)
+		if err != nil {
+			remain = append(remain, err.Error())
+			continue
+		}
+		c, err := p.Cache.Get(ctx, cfg)
+		if err != nil {
+			// Unreachable is unknown, not empty: this vCenter may still hold the VMs.
+			remain = append(remain, fmt.Sprintf("%s: connect: %v", server, err))
+			continue
+		}
+		remain = append(remain, reclaimInventories(ctx, c, env, server, isOurs)...)
+	}
+	if len(remain) > 0 {
+		return errors.New(strings.Join(remain, "; "))
+	}
+	return nil
+}
+
+// reclaimInventories destroys this environment's VMs in every datacenter of one
+// vCenter, and reports what it left behind.
+func reclaimInventories(ctx context.Context, c *vsphere.Client, env *v1alpha1.NestedEnvironment, server string, isOurs func(string) bool) []string {
+	log := logf.FromContext(ctx)
+	datacenters, err := c.Finder().DatacenterList(ctx, "*")
+	if err != nil {
+		return []string{fmt.Sprintf("%s: list datacenters: %v", server, err)}
+	}
+	names := make([]string, 0, len(datacenters))
+	for _, dc := range datacenters {
+		names = append(names, dc.Name())
+	}
+	// Deterministic order, so a teardown is reproducible and a log line has a place.
+	sort.Strings(names)
+
+	var remain []string
+	for _, datacenter := range names {
+		finder, err := c.FinderAt(ctx, datacenter)
+		if err != nil {
+			remain = append(remain, fmt.Sprintf("%s/%s: %v", server, datacenter, err))
+			continue
+		}
+		// The nested folder is where every VM this operator creates lives, so a
+		// datacenter without one holds nothing of ours.
+		vms, err := finder.VirtualMachineList(ctx, platform.FolderName+"/*")
+		if err != nil {
+			if vmIsNotFound(err) {
+				continue
+			}
+			remain = append(remain, fmt.Sprintf("%s/%s: list VMs: %v", server, datacenter, err))
+			continue
+		}
+		for _, obj := range vms {
+			if !isOurs(obj.Name()) {
+				continue
+			}
+			owner, err := vm.OwnerOf(ctx, obj)
+			if err != nil {
+				remain = append(remain, fmt.Sprintf("%s/%s: %v", server, datacenter, err))
+				continue
+			}
+			// A name match is not proof we created the VM: an unannotated VM may
+			// belong to another job, so it is refused and named instead (design §8).
+			if err := vm.RequireOwner(obj.Name(), owner, env.Name); err != nil {
+				remain = append(remain, fmt.Sprintf("%s/%s: %v", server, datacenter, err))
+				continue
+			}
+			if err := vm.Destroy(ctx, obj); err != nil {
+				remain = append(remain, fmt.Sprintf("%s/%s: %v", server, datacenter, err))
+				continue
+			}
+			log.Info("reclaimed a nested VM", "vm", obj.Name(), "server", server, "datacenter", datacenter)
+		}
+	}
+	return remain
+}
+
+// reclaimNames is what a VM must be called to be this environment's: the names
+// status recorded, or — when it recorded none, as a CR torn down straight after
+// creation does — anything starting "<env>-".
+func reclaimNames(env *v1alpha1.NestedEnvironment) func(string) bool {
+	recorded := map[string]bool{}
+	for _, o := range env.Status.Objects {
+		if o.Kind == "VirtualMachine" && o.Name != "" {
+			recorded[o.Name] = true
+		}
+	}
+	prefix := env.Name + "-"
+	return func(name string) bool {
+		if len(recorded) == 0 {
+			return strings.HasPrefix(name, prefix)
+		}
+		return recorded[name]
+	}
 }
 
 func (p *VSphereProvisioner) endpoint(ctx context.Context, env *v1alpha1.NestedEnvironment) (string, error) {

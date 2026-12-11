@@ -18,7 +18,9 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -224,18 +226,41 @@ func (r *Reconciler) finalize(ctx context.Context, env *v1alpha1.NestedEnvironme
 	scope := &DeleteScope{Environment: env.Name, OwnerLabel: OwnerLabel, Topology: top}
 
 	var blocked error
+	var skipped []string
 	for i := len(r.Phases) - 1; i >= 0; i-- {
 		phase := r.Phases[i]
-		if err := phase.Delete(ctx, env, scope); err != nil {
-			// INFO for the same reason: vSphere refusing a delete is a condition the
-			// status names, not a bug.
-			log.Info("teardown blocked", "phase", phase.Name(), "error", err.Error())
-			blocked = fmt.Errorf("%s: %w", phase.Name(), err)
-			break
+		err := phase.Delete(ctx, env, scope)
+		if err == nil {
+			continue
 		}
+		var skip *Skipped
+		if errors.As(err, &skip) {
+			// Not a failure: a phase that cannot locate its objects must not stop
+			// the VM reclaim, which is what actually returns the capacity. It is a
+			// remainder all the same, recorded in status below.
+			log.Info("teardown step skipped", "phase", phase.Name(), "reason", skip.Reason)
+			skipped = append(skipped, fmt.Sprintf("%s skipped: %s", phase.Name(), skip.Reason))
+			continue
+		}
+		// INFO for the same reason: vSphere refusing a delete is a condition the
+		// status names, not a bug.
+		log.Info("teardown blocked", "phase", phase.Name(), "error", err.Error())
+		blocked = fmt.Errorf("%s: %w", phase.Name(), err)
+		break
 	}
 
+	remainder := strings.Join(skipped, "; ")
 	if blocked != nil {
+		if remainder != "" {
+			remainder += "; "
+		}
+		remainder += blocked.Error()
+	}
+
+	if remainder != "" {
+		// Name what teardown left behind, so a human can act on it: the object goes
+		// away after the grace period whether or not anything could reach it.
+		message := remainder + "; the remainder is the label sweep's or a human's to reclaim"
 		// Record when the block started, so the finalizer can be released after
 		// a bounded grace period instead of wedging the namespace forever.
 		blockedSince := r.now()
@@ -255,12 +280,12 @@ func (r *Reconciler) finalize(ctx context.Context, env *v1alpha1.NestedEnvironme
 		}
 
 		if r.now().Sub(blockedSince) > teardownGrace {
-			log.Info("releasing finalizer after teardown grace period; the label sweep owns the remainder",
-				"environment", env.Name, "blocked", blocked.Error())
+			log.Info("releasing finalizer after teardown grace period; the remainder is the label sweep's or a human's",
+				"environment", env.Name, "remainder", remainder)
 		} else {
-			setCondition(env, metav1.Condition{Type: v1alpha1.ConditionDegraded, Status: metav1.ConditionTrue, Reason: v1alpha1.ReasonDeletingBlocked, Message: blocked.Error()})
-			setCondition(env, metav1.Condition{Type: v1alpha1.ConditionProgressing, Status: metav1.ConditionFalse, Reason: v1alpha1.ReasonDeletingBlocked, Message: blocked.Error()})
-			setCondition(env, metav1.Condition{Type: v1alpha1.ConditionReady, Status: metav1.ConditionFalse, Reason: v1alpha1.ReasonDeletingBlocked, Message: blocked.Error()})
+			setCondition(env, metav1.Condition{Type: v1alpha1.ConditionDegraded, Status: metav1.ConditionTrue, Reason: v1alpha1.ReasonDeletingBlocked, Message: message})
+			setCondition(env, metav1.Condition{Type: v1alpha1.ConditionProgressing, Status: metav1.ConditionFalse, Reason: v1alpha1.ReasonDeletingBlocked, Message: message})
+			setCondition(env, metav1.Condition{Type: v1alpha1.ConditionReady, Status: metav1.ConditionFalse, Reason: v1alpha1.ReasonDeletingBlocked, Message: message})
 			env.Status.ObservedGeneration = env.Generation
 			return r.requeueAfter(ctx, blockRequeue, env, statusBase)
 		}

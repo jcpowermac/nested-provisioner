@@ -233,6 +233,27 @@ func TestDeleteWithoutAnImplementationIsANoOp(t *testing.T) {
 	}
 }
 
+// An environment created before spec.deploymentTarget existed names no placement,
+// so the fabric steps cannot find their objects. They are skipped — not failed —
+// so the VM reclaim still runs, and the reason travels to status (design §8).
+func TestDeleteSkipsWithoutADeploymentTarget(t *testing.T) {
+	e, top := env()
+	e.Spec.DeploymentTarget = v1alpha1.DeploymentTarget{}
+	f := &recordingFabric{}
+
+	err := New(f).Delete(context.Background(), e, &controller.DeleteScope{Environment: e.Name, Topology: top})
+	var skip *controller.Skipped
+	if !errors.As(err, &skip) {
+		t.Fatalf("Delete = %v, want a *controller.Skipped", err)
+	}
+	if skip.Reason == "" {
+		t.Error("the skip does not say why, so status cannot explain the remainder")
+	}
+	if len(f.deletes) != 0 {
+		t.Errorf("delete steps = %v, want none without a target", f.deletes)
+	}
+}
+
 // A host that exists but is not usable yet (booting, waiting for DHCP) must make
 // the phase requeue, not degrade the environment: CI reads Degraded as a hard
 // failure, and a nested ESXi takes minutes to become reachable.
