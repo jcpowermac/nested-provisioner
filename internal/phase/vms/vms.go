@@ -63,9 +63,6 @@ type Provisioner interface {
 	// finding them by name and owner annotation through the hosting vCenters the
 	// credential Secret names.
 	Reclaim(ctx context.Context, env *v1alpha1.NestedEnvironment) error
-	// PruneHosts destroys the hosts this environment owns that spec.hosts no
-	// longer names, and returns their names.
-	PruneHosts(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]string, error)
 }
 
 // Phase provisions the VMs.
@@ -134,15 +131,6 @@ func (p *Phase) Reconcile(ctx context.Context, env *v1alpha1.NestedEnvironment, 
 
 	if !hostsReady {
 		return controller.Result{Objects: objects, RequeueAfter: retryInterval}, nil
-	}
-
-	// Only once every host the spec names is up: a removal waits behind a host
-	// that is still cloning, which is the safe order — this deletes VMs.
-	pruneDone := controller.Step(ctx, p.Name(), "prune", "")
-	_, err = p.provisioner.PruneHosts(ctx, env, top)
-	pruneDone(err)
-	if err != nil {
-		return controller.Result{Objects: objects}, fmt.Errorf("vms: prune: %w", err)
 	}
 	return controller.Result{Objects: objects, Done: true}, nil
 }
