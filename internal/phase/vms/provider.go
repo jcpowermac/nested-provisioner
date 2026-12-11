@@ -464,6 +464,60 @@ func TemplateName(ovfURL, cluster string) string {
 	return base
 }
 
+// PruneHosts destroys the hosts this environment owns that spec.hosts no longer
+// names. Drift correction for a removal: without it the VM is orphaned forever,
+// because teardown only walks the hosts the spec still lists and the GC sweep
+// leaves anything whose environment exists.
+//
+// The folder is the authority, not status.objects: a host that left spec.hosts
+// leaves the reported list on the same pass, so a status diff would never see it.
+// Returns the names destroyed, so the caller can say what it took.
+func (p *VSphereProvisioner) PruneHosts(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]string, error) {
+	c, _, err := p.connectWithConfig(ctx, env)
+	if err != nil {
+		return nil, err
+	}
+	target, err := p.target(ctx, env)
+	if err != nil {
+		return nil, err
+	}
+	finder, err := c.FinderAt(ctx, target.Datacenter)
+	if err != nil {
+		return nil, err
+	}
+	refs, err := finder.VirtualMachineList(ctx, p.Folder+"/*")
+	if err != nil {
+		if vmIsNotFound(err) {
+			return nil, nil // no folder yet, so nothing to prune
+		}
+		return nil, fmt.Errorf("vms: list %q: %w", p.Folder, err)
+	}
+
+	found := make([]ownedVM, 0, len(refs))
+	for _, ref := range refs {
+		ownership, err := vm.OwnershipOf(ctx, ref)
+		if err != nil {
+			return nil, err
+		}
+		found = append(found, ownedVM{name: ref.Name(), owner: ownership.Owner, ref: ref})
+	}
+
+	var pruned []string
+	for _, orphan := range orphanHostVMs(found, top.Hosts, env.Name, env.Name+platform.VCenterVMSuffix) {
+		// The name is not proof: prove ownership again on the path that deletes.
+		if err := vm.RequireOwner(orphan.name, orphan.owner, env.Name); err != nil {
+			return pruned, err
+		}
+		if err := vm.Destroy(ctx, orphan.ref); err != nil {
+			return pruned, fmt.Errorf("vms: prune %q: %w", orphan.name, err)
+		}
+		pruned = append(pruned, orphan.name)
+		logf.FromContext(ctx).Info("pruned a nested host the spec no longer names",
+			"environment", env.Name, "vm", orphan.name)
+	}
+	return pruned, nil
+}
+
 // vmIsNotFound reports a finder not-found, which is the only lookup failure that
 // means "the object is gone".
 func vmIsNotFound(err error) bool {

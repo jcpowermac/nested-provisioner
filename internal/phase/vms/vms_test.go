@@ -82,6 +82,9 @@ type fakeProvisioner struct {
 	deleteErr  error
 	reclaims   int
 	reclaimErr error
+
+	prunes   []string
+	pruneErr error
 }
 
 func (f *fakeProvisioner) EnsureFolder(context.Context, *v1alpha1.NestedEnvironment, *platform.Topology) error {
@@ -127,6 +130,13 @@ func (f *fakeProvisioner) Reclaim(_ context.Context, _ *v1alpha1.NestedEnvironme
 	defer f.mu.Unlock()
 	f.reclaims++
 	return f.reclaimErr
+}
+
+func (f *fakeProvisioner) PruneHosts(_ context.Context, _ *v1alpha1.NestedEnvironment, top *platform.Topology) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.prunes = append(f.prunes, top.Hosts...)
+	return nil, f.pruneErr
 }
 
 func TestPhaseName(t *testing.T) {
