@@ -31,6 +31,7 @@ import (
 	"github.com/vmware/govmomi/object"
 	"github.com/vmware/govmomi/vim25/mo"
 	vimtypes "github.com/vmware/govmomi/vim25/types"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 // HardwareVersion21 is what the Ansible pins (`version: 21` in esxinested.yml).
@@ -288,17 +289,20 @@ func configSpec(spec CloneSpec) *vimtypes.VirtualMachineConfigSpec {
 		NumCPUs:           spec.CPUs,
 		NumCoresPerSocket: &cores,
 		MemoryMB:          spec.MemoryMiB,
-		Version:           hardwareVersion(spec),
 		CpuAllocation:     &vimtypes.ResourceAllocationInfo{Shares: &high},
 		MemoryAllocation:  &vimtypes.ResourceAllocationInfo{Shares: &high},
 	}
 	if spec.NestedHV {
-		// govmomi v0.56 dropped VirtualMachineFlagInfo.NestedHVEnabled (the
-		// Ansible's nested_virt), so nested virtualisation is requested the way
-		// the hypervisor reads it: the vvtd/vhv extraConfig pair.
+		// nestedHVEnabled is the supported field for nested virtualisation, on the
+		// spec and on the config. The Ansible's vhv.enable extraConfig is not: the
+		// hypervisor accepts it, folds it into this flag and drops the entry, so
+		// comparing the entry reconfigures the VM on every pass forever.
+		enabled := true
+		config.NestedHVEnabled = &enabled
+		// vvtd is a separate capability (virtualised VT-d), and it does persist as
+		// extraConfig.
 		config.ExtraConfig = append(config.ExtraConfig,
-			&vimtypes.OptionValue{Key: "vvtd.enabled", Value: "TRUE"},
-			&vimtypes.OptionValue{Key: "vhv.enable", Value: "TRUE"})
+			&vimtypes.OptionValue{Key: "vvtd.enabled", Value: "TRUE"})
 	}
 	return config
 }
@@ -543,8 +547,13 @@ func ApplyHardware(ctx context.Context, vmObj *object.VirtualMachine, spec Clone
 	// forever. The version is pinned at deploy time (the OVF or the template),
 	// and upgraded only when the VM is already off.
 	poweredOff := props.Runtime.PowerState == vimtypes.VirtualMachinePowerStatePoweredOff
-	if hardwareMatches(props, spec, poweredOff) {
+	if differences := hardwareDifferences(props, spec, poweredOff); len(differences) == 0 {
 		return nil
+	} else {
+		// Named, so a pass that keeps reconfiguring says why instead of looking
+		// like the same blind write it used to be.
+		logf.FromContext(ctx).V(1).Info("reconfiguring host hardware",
+			"vm", vmObj.Name(), "differences", differences, "poweredOff", poweredOff)
 	}
 	config := configSpec(spec)
 	if !poweredOff {
@@ -556,6 +565,28 @@ func ApplyHardware(ctx context.Context, vmObj *object.VirtualMachine, spec Clone
 	}
 	if err := task.Wait(ctx); err != nil {
 		return fmt.Errorf("vm: wait for reconfigure of %q: %w", vmObj.Name(), err)
+	}
+	if poweredOff && props.Config.Version != hardwareVersion(spec) {
+		// Not a Reconfigure field: vCenter accepts config.version in the spec, runs
+		// the task to success and leaves the version where it was (seen twice live,
+		// on vCenter 9). UpgradeVM is the API for it, and it needs the VM powered
+		// off — a nested ESXi is never powered off for us, so this only helps a
+		// fresh host between its deploy and its power-on.
+		if err := UpgradeHardwareVersion(ctx, vmObj, hardwareVersion(spec)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// UpgradeHardwareVersion moves a powered-off VM to version, e.g. "vmx-22".
+func UpgradeHardwareVersion(ctx context.Context, vmObj *object.VirtualMachine, version string) error {
+	task, err := vmObj.UpgradeVM(ctx, version)
+	if err != nil {
+		return fmt.Errorf("vm: upgrade hardware of %q to %s: %w", vmObj.Name(), version, err)
+	}
+	if err := task.Wait(ctx); err != nil {
+		return fmt.Errorf("vm: wait for hardware upgrade of %q: %w", vmObj.Name(), err)
 	}
 	return nil
 }
@@ -571,46 +602,46 @@ var hardwareProps = []string{
 	"config.cpuAllocation",
 	"config.memoryAllocation",
 	"config.extraConfig",
+	"config.nestedHVEnabled",
 	"runtime.powerState",
 }
 
-// hardwareMatches reports whether the VM already carries everything configSpec
-// would set. A field that cannot be read counts as a difference: reconfiguring a
-// converged VM is cheap, skipping a needed change is not. The version is compared
-// only when the VM is off, for the reason in ApplyHardware.
-func hardwareMatches(props mo.VirtualMachine, spec CloneSpec, poweredOff bool) bool {
+// hardwareDifferences names what configSpec would still change. A field that
+// cannot be read counts as a difference: reconfiguring a converged VM is cheap,
+// skipping a needed change is not. The version is compared only when the VM is
+// off, for the reason in ApplyHardware.
+func hardwareDifferences(props mo.VirtualMachine, spec CloneSpec, poweredOff bool) []string {
 	if props.Config == nil {
-		return false
+		return []string{"config"} // nothing readable, so nothing is known to match
 	}
-	hw := props.Config.Hardware
-	if hw.NumCPU != spec.CPUs || int64(hw.MemoryMB) != spec.MemoryMiB {
-		return false
+	var out []string
+	if hw := props.Config.Hardware; hw.NumCPU != spec.CPUs || int64(hw.MemoryMB) != spec.MemoryMiB {
+		out = append(out, "cpu/memory")
 	}
-	if hw.NumCoresPerSocket == nil || *hw.NumCoresPerSocket != spec.CoresPerSocket {
-		return false
+	if hw := props.Config.Hardware; hw.NumCoresPerSocket == nil || *hw.NumCoresPerSocket != spec.CoresPerSocket {
+		out = append(out, "coresPerSocket")
 	}
 	if poweredOff && props.Config.Version != hardwareVersion(spec) {
-		return false
+		out = append(out, "version "+props.Config.Version+" -> "+hardwareVersion(spec))
 	}
 	if props.Config.CpuAllocation == nil || props.Config.CpuAllocation.Shares == nil ||
 		props.Config.CpuAllocation.Shares.Level != vimtypes.SharesLevelHigh {
-		return false
+		out = append(out, "cpu shares")
 	}
 	if props.Config.MemoryAllocation == nil || props.Config.MemoryAllocation.Shares == nil ||
 		props.Config.MemoryAllocation.Shares.Level != vimtypes.SharesLevelHigh {
-		return false
+		out = append(out, "memory shares")
 	}
-	if !spec.NestedHV {
-		return true
-	}
-	// Nested virtualisation is the vvtd/vhv extraConfig pair, which is how
-	// configSpec asks for it (govmomi v0.56 dropped NestedHVEnabled).
-	for _, key := range []string{"vvtd.enabled", "vhv.enable"} {
-		if !extraConfigTrue(props.Config.ExtraConfig, key) {
-			return false
+	if spec.NestedHV {
+		if props.Config.NestedHVEnabled == nil || !*props.Config.NestedHVEnabled {
+			out = append(out, "nestedHV")
+		}
+		// vvtd is read back as extraConfig, unlike nestedHV.
+		if !extraConfigTrue(props.Config.ExtraConfig, "vvtd.enabled") {
+			out = append(out, "extraConfig vvtd.enabled")
 		}
 	}
-	return true
+	return out
 }
 
 // extraConfigTrue reports whether an extraConfig key is set to TRUE. vSphere

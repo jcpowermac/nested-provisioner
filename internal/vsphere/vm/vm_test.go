@@ -136,10 +136,14 @@ func TestCloneFromTemplateCreates(t *testing.T) {
 			extra[opt.Key] = fmt.Sprint(opt.Value)
 		}
 	}
+	// nestedHVEnabled is not asserted here: vcsim does not model it (it reads back
+	// nil), and TestConfigSpec covers the spec field. It is the flag, not the
+	// Ansible's vhv.enable extraConfig, because the hypervisor folds that into the
+	// flag and drops the entry.
 	// The value matters, not just the key: "FALSE" would pass a presence check
 	// and produce a VM that cannot host ESXi.
-	if extra["vvtd.enabled"] != "TRUE" || extra["vhv.enable"] != "TRUE" {
-		t.Errorf("nested virtualisation extraConfig = %v, want TRUE for vvtd.enabled and vhv.enable", extra)
+	if extra["vvtd.enabled"] != "TRUE" {
+		t.Errorf("vvtd extraConfig = %v, want TRUE", extra)
 	}
 	// The owner annotation is what lets teardown prove it may delete this VM.
 	if !strings.Contains(props.Config.Annotation, OwnerAnnotation+"="+spec.Owner) {
@@ -274,8 +278,10 @@ func TestConfigSpec(t *testing.T) {
 	spec := specFor("template")
 	cfg := configSpec(spec)
 
-	if cfg.Version != HardwareVersion21 {
-		t.Errorf("Version = %q, want %q", cfg.Version, HardwareVersion21)
+	// The hardware version is not part of the reconfigure: vCenter accepts it and
+	// ignores it, so it goes through UpgradeVM (see ApplyHardware).
+	if cfg.Version != "" {
+		t.Errorf("Version = %q, want it left out of the reconfigure", cfg.Version)
 	}
 	if cfg.NumCPUs != spec.CPUs || cfg.NumCoresPerSocket == nil || *cfg.NumCoresPerSocket != spec.CoresPerSocket {
 		t.Errorf("cpu = %d cores=%v, want %d/%d", cfg.NumCPUs, cfg.NumCoresPerSocket, spec.CPUs, spec.CoresPerSocket)
@@ -295,8 +301,11 @@ func TestConfigSpec(t *testing.T) {
 			keys[opt.Key] = fmt.Sprint(opt.Value)
 		}
 	}
-	if keys["vvtd.enabled"] != "TRUE" || keys["vhv.enable"] != "TRUE" {
-		t.Errorf("nested virtualisation extraConfig = %v, want vvtd.enable and vhv.enable TRUE", keys)
+	if keys["vvtd.enabled"] != "TRUE" {
+		t.Errorf("vvtd extraConfig = %v, want TRUE", keys)
+	}
+	if cfg.NestedHVEnabled == nil || !*cfg.NestedHVEnabled {
+		t.Errorf("NestedHVEnabled = %v, want true", cfg.NestedHVEnabled)
 	}
 
 	off := specFor("template")

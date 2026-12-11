@@ -27,6 +27,7 @@ import (
 func converged() (mo.VirtualMachine, CloneSpec) {
 	cores := int32(16)
 	level := vimtypes.SharesLevelHigh
+	enabled := true
 	spec := CloneSpec{CPUs: 16, CoresPerSocket: 16, MemoryMiB: 65536, NestedHV: true}
 	props := mo.VirtualMachine{ManagedEntity: mo.ManagedEntity{Name: "np-1"}}
 	props.Config = &vimtypes.VirtualMachineConfigInfo{
@@ -38,9 +39,9 @@ func converged() (mo.VirtualMachine, CloneSpec) {
 		},
 		CpuAllocation:    &vimtypes.ResourceAllocationInfo{Shares: &vimtypes.SharesInfo{Level: level}},
 		MemoryAllocation: &vimtypes.ResourceAllocationInfo{Shares: &vimtypes.SharesInfo{Level: level}},
+		NestedHVEnabled:  &enabled,
 		ExtraConfig: []vimtypes.BaseOptionValue{
 			&vimtypes.OptionValue{Key: "vvtd.enabled", Value: "TRUE"},
-			&vimtypes.OptionValue{Key: "vhv.enable", Value: "TRUE"},
 		},
 	}
 	return props, spec
@@ -48,7 +49,7 @@ func converged() (mo.VirtualMachine, CloneSpec) {
 
 func TestHardwareMatches(t *testing.T) {
 	props, spec := converged()
-	if !hardwareMatches(props, spec, true) {
+	if len(hardwareDifferences(props, spec, true)) != 0 {
 		t.Fatal("a converged host does not match: every pass would reconfigure it")
 	}
 
@@ -66,12 +67,16 @@ func TestHardwareMatches(t *testing.T) {
 		spoil: func(_ *mo.VirtualMachine, s *CloneSpec) { s.MemoryMiB = 131072 },
 	}, {
 		name:  "nested HV wanted but not set on the VM",
-		spoil: func(p *mo.VirtualMachine, _ *CloneSpec) { p.Config.ExtraConfig = nil },
+		spoil: func(p *mo.VirtualMachine, _ *CloneSpec) { p.Config.NestedHVEnabled = nil },
 	}, {
-		name: "nested HV set to false, not TRUE",
+		name: "nested HV set to false",
 		spoil: func(p *mo.VirtualMachine, _ *CloneSpec) {
-			p.Config.ExtraConfig[1].(*vimtypes.OptionValue).Value = "FALSE"
+			off := false
+			p.Config.NestedHVEnabled = &off
 		},
+	}, {
+		name:  "vvtd missing from extraConfig",
+		spoil: func(p *mo.VirtualMachine, _ *CloneSpec) { p.Config.ExtraConfig = nil },
 	}, {
 		name:  "an older hardware version",
 		spoil: func(p *mo.VirtualMachine, _ *CloneSpec) { p.Config.Version = "vmx-19" },
@@ -87,7 +92,7 @@ func TestHardwareMatches(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			props, spec := converged()
 			tc.spoil(&props, &spec)
-			if hardwareMatches(props, spec, true) {
+			if len(hardwareDifferences(props, spec, true)) == 0 {
 				t.Error("hardwareMatches = true, want a reconfigure")
 			}
 		})
@@ -98,8 +103,9 @@ func TestHardwareMatchesIgnoresNestedHVWhenNotAskedFor(t *testing.T) {
 	props, spec := converged()
 	spec.NestedHV = false
 	props.Config.ExtraConfig = nil
-	if !hardwareMatches(props, spec, false) {
-		t.Error("hardwareMatches = false for a spec that does not ask for nested HV")
+	props.Config.NestedHVEnabled = nil
+	if len(hardwareDifferences(props, spec, false)) != 0 {
+		t.Error("differences reported for a spec that does not ask for nested HV")
 	}
 }
 
@@ -109,11 +115,11 @@ func TestHardwareMatchesUsesTheResolvedVersion(t *testing.T) {
 	props, spec := converged()
 	spec.Version = "vmx-22"
 	props.Config.Version = "vmx-22"
-	if !hardwareMatches(props, spec, true) {
+	if len(hardwareDifferences(props, spec, true)) != 0 {
 		t.Error("a powered-off VM already at the resolved version counts as drift")
 	}
 	props.Config.Version = "vmx-21"
-	if hardwareMatches(props, spec, true) {
+	if len(hardwareDifferences(props, spec, true)) == 0 {
 		t.Error("a powered-off VM at the old pinned version does not count as drift")
 	}
 }
@@ -125,10 +131,10 @@ func TestHardwareMatchesUsesTheResolvedVersion(t *testing.T) {
 func TestHardwareMatchesIgnoresTheVersionOfARunningVM(t *testing.T) {
 	props, spec := converged()
 	props.Config.Version = "vmx-14"
-	if !hardwareMatches(props, spec, false) {
+	if len(hardwareDifferences(props, spec, false)) != 0 {
 		t.Error("a powered-on VM with an older hardware version counts as drift, want no reconfigure")
 	}
-	if hardwareMatches(props, spec, true) {
+	if len(hardwareDifferences(props, spec, true)) == 0 {
 		t.Error("a powered-off VM with an older hardware version does not count as drift, want an upgrade")
 	}
 }
