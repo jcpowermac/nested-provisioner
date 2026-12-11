@@ -105,6 +105,17 @@ them converged. `Degraded` carries a reason CI can triage from.
 `docs/design.md` §14 lists the ten production failure modes the code defends against, each with the
 mechanism that defends it.
 
+## Documentation
+
+| Document | Read it for |
+|---|---|
+| [`docs/api.md`](docs/api.md) | the `NestedEnvironment` API: every spec field with its validation and default, the status shape, the condition types and reasons, and the rules the schema cannot express |
+| [`examples/nestedenvironment.yaml`](examples/nestedenvironment.yaml) | a complete, valid environment with every field commented, plus the Secret it needs |
+| [`docs/architecture.md`](docs/architecture.md) | how a reconcile runs: the phase pipeline, the fabric step order, the condition state machine, teardown, the sweep gates and the ownership model, as diagrams |
+| [`docs/developing.md`](docs/developing.md) | building, testing, and running against a leased vCenter |
+| [`docs/design.md`](docs/design.md) | why it is built this way, including the options rejected |
+| [`docs/handoff.md`](docs/handoff.md) | the current state of the work and what is not done |
+
 ## Repository layout
 
 ```

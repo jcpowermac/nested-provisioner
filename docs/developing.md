@@ -1,5 +1,8 @@
 # Developing
 
+If you are looking for the API rather than the build, start with
+[`api.md`](api.md), and for how a reconcile actually runs, [`architecture.md`](architecture.md).
+
 The provisioner is a Kubernetes operator. There is no CLI: you ask for an
 environment by creating a `NestedEnvironment`, and you remove it by deleting
 that object. See `docs/design.md` §13 for the API and §14 for the production

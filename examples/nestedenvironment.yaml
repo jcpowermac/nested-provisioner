@@ -1,0 +1,96 @@
+---
+# A complete NestedEnvironment: two failure domains, three nested ESXi hosts, one vCenter.
+#
+# Apply into the controller's persistent namespace, never a ci-op-* namespace: those are TTL-reaped and
+# teardown would go with them. `spec` is immutable, so a change means delete and recreate.
+#
+# Field-by-field reference: docs/api.md. Design rationale: docs/design.md §13.3.
+# Before this object can become Ready it needs:
+#   - the Lease it names (created by vsphere-capacity-manager, not by this file — see examples/README.md)
+#   - the credential Secret below (replace the placeholders, or create your own and point at it)
+#   - the CRD, the manager, and network access to the OVA host and the leased vCenter
+apiVersion: nested.openshift.io/v1alpha1
+kind: NestedEnvironment
+metadata:
+  # CLUSTER_NAME in CI. It is required even though the schema allows any name: it names the nested vCenter
+  # VM (<name>-vcenter) and is the value of the nested.openshift.io/owner label on every object this
+  # creates. Host names are declared by you, not derived from this.
+  name: my-cluster-abc123
+  namespace: vsphere-infra-helpers   # the persistent namespace; the Lease is read from here by default
+  labels:
+    nested.openshift.io/owner: my-cluster-abc123        # what teardown sweeps by; set by the step in CI
+    nested.openshift.io/job-namespace: ci-op-abc123     # informational; the controller does not read it
+spec:
+  lease:
+    # The vspherecapacitymanager.splat.io/v1 Lease this environment is scoped to. Placement (datacenter,
+    # cluster, datastore, networks) comes from the Lease, never from this spec. It does NOT set CPU,
+    # memory or disk — that is spec.sizing and spec.hosts[]. Read-only for this operator.
+    name: my-cluster-abc123-lease
+    # namespace: vsphere-infra-helpers   # optional; omitted means "the same namespace as this object"
+  credentialsSecret:
+    # Secret in this namespace with keys `username` and `password` for the HOSTING vCenter (the one the
+    # Lease places VMs in), not the nested vCenter this operator is about to create. Written by hand.
+    name: nested-vcenter
+  media:
+    esxi:
+      # Must be http(s) with a host. A 4xx fails preflight outright; 5xx and transport errors retry.
+      ovfURL: "http://ova-host.example.com/Nested_ESXi7.0u3q_Appliance_Template_v1.ova"
+      # Advisory: parsed only for the "ESXi must not be newer than vCenter" check, and for humans
+      # reading the object a week later. Unparseable or empty passes.
+      version: "7.0u3q"
+    vcenter:
+      ovfURL: "http://ova-host.example.com/VMware-vCenter-Server-Appliance-8.0.2.00100-22617221_OVF10.ova"
+      version: "8.0u2c"
+  vcenter:
+    domain: vsphere.local   # default; the `domain` vApp property of the appliance
+    deploymentOption: tiny  # default; tiny|small|medium|large|infrastructure
+  sizing:
+    # Default hardware for every nested ESXi host; a host may replace it wholesale (see host 3).
+    cpus: 8           # min 1
+    memoryMiB: 32768  # min 2048
+    diskGiB: 1024     # min 20. The VMFS data disk (unit 2), found by size, so it must clearly exceed the
+                      # appliance's own boot disks. One 1 TiB datastore per host comes out of this.
+  hosts:
+    # `name` is the VM name in the nested inventory: DNS-1123 label, and never <metadata.name>-vcenter
+    # (that name belongs to the vCenter VM, so such a host would never be provisioned).
+    - name: my-cluster-abc123-1
+      failureDomain: zone-1   # must be one of spec.failureDomains[].name
+    - name: my-cluster-abc123-2
+      failureDomain: zone-1
+    - name: my-cluster-abc123-3
+      failureDomain: zone-2
+      sizing:                 # optional override, replacing spec.sizing for this host only — all three
+        cpus: 16              # fields are required: an override is never merged field by field
+        memoryMiB: 65536
+        diskGiB: 512
+  # Shared (default) or Dedicated. Currently validated only: the fabric step creates one VMFS datastore
+  # per host either way.
+  datastoreSharing: Shared
+  # Whole-environment budget in seconds, minimum 60, default 5400. A caller must wait longer than this.
+  # On expiry the environment is Degraded with reason Timeout.
+  timeoutSeconds: 5400
+  failureDomains:
+    # Two failure domains, deliberately sharing one datacenter and cluster: that is what production
+    # specs do (cidatacenter-nested-0 / cicluster-nested-0), because a failure domain is a placement
+    # inside the nested inventory, not a datacenter of its own. Each domain gets a zone tag and a DRS
+    # host group of its hosts.
+    - name: zone-1
+      datacenter: cidatacenter-nested-0   # the NESTED datacenter (created inside the nested vCenter)
+      cluster: cicluster-nested-0         # the NESTED cluster; a name or an inventory path
+      networks: ["VM Network"]            # portgroups the nested hosts attach to; at least one
+    - name: zone-2
+      datacenter: cidatacenter-nested-0
+      cluster: cicluster-nested-0
+      networks: ["VM Network"]
+---
+# The credential Secret the CR names above. Placeholders only — never commit real credentials, and in
+# CI this comes from the vault-mounted kubeconfig namespace rather than from this file.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: nested-vcenter       # must match spec.credentialsSecret.name, same namespace as the CR
+  namespace: vsphere-infra-helpers
+type: Opaque
+stringData:
+  username: REPLACE_ME       # key names are fixed: cloud-provider-vSphere's contract
+  password: REPLACE_ME
