@@ -87,7 +87,10 @@ func (p *Phase) Reconcile(ctx context.Context, env *v1alpha1.NestedEnvironment, 
 	if p.provisioner == nil {
 		return controller.Result{}, fmt.Errorf("vms: no provisioner configured")
 	}
-	if err := p.provisioner.EnsureFolder(ctx, env, top); err != nil {
+	done := controller.Step(ctx, p.Name(), "folder", "")
+	err := p.provisioner.EnsureFolder(ctx, env, top)
+	done(err)
+	if err != nil {
 		if errors.Is(err, ErrLeasePending) {
 			return controller.Result{RequeueAfter: retryInterval}, nil
 		}
@@ -102,7 +105,9 @@ func (p *Phase) Reconcile(ctx context.Context, env *v1alpha1.NestedEnvironment, 
 	for i, host := range top.Hosts {
 		i, host := i, host
 		g.Go(func() error {
+			done := controller.Step(gctx, p.Name(), "host", host)
 			h, err := p.provisioner.EnsureHost(gctx, env, top, host)
+			done(err)
 			if err != nil {
 				return fmt.Errorf("vms: host %s: %w", host, err)
 			}
@@ -204,7 +209,10 @@ func (p *Phase) Delete(ctx context.Context, env *v1alpha1.NestedEnvironment, sco
 	}
 	hosts := hostsFromScope(env, scope)
 	for i := len(hosts) - 1; i >= 0; i-- {
-		if err := p.provisioner.DeleteHost(ctx, env, scope, hosts[i]); err != nil {
+		done := controller.Step(ctx, p.Name(), "delete host", hosts[i])
+		err := p.provisioner.DeleteHost(ctx, env, scope, hosts[i])
+		done(err)
+		if err != nil {
 			return fmt.Errorf("vms: delete host %s: %w", hosts[i], err)
 		}
 	}

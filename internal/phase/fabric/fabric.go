@@ -117,7 +117,9 @@ func (p *Phase) Reconcile(ctx context.Context, env *v1alpha1.NestedEnvironment, 
 
 	var objects []v1alpha1.ObservedObject
 	for _, s := range p.steps() {
+		done := controller.Step(ctx, p.Name(), s.label, "")
 		observed, err := s.fn(ctx, env, top)
+		done(err)
 		objects = append(objects, observed...)
 		if err != nil {
 			// A host that exists but is not usable yet — still connecting, or no
@@ -153,7 +155,10 @@ func (p *Phase) Delete(ctx context.Context, env *v1alpha1.NestedEnvironment, sco
 	}
 	steps := p.steps()
 	for i := len(steps) - 1; i >= 0; i-- {
-		if err := p.fabric.DeleteStep(ctx, env, scope, steps[i].label); err != nil {
+		done := controller.Step(ctx, p.Name(), "delete "+steps[i].label, "")
+		err := p.fabric.DeleteStep(ctx, env, scope, steps[i].label)
+		done(err)
+		if err != nil {
 			return fmt.Errorf("fabric: delete %s: %w", steps[i].label, err)
 		}
 	}

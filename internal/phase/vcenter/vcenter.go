@@ -79,7 +79,10 @@ func (p *Phase) Reconcile(ctx context.Context, env *v1alpha1.NestedEnvironment, 
 		return controller.Result{}, fmt.Errorf("vcenter: no provisioner configured")
 	}
 
+	applianceName := env.Name + platform.VCenterVMSuffix
+	done := controller.Step(ctx, p.Name(), "appliance", applianceName)
 	appliance, err := p.provisioner.EnsureVCenter(ctx, env, top)
+	done(err)
 	if err != nil {
 		// A lease that has not been fulfilled yet is the job's problem, not a
 		// provisioning failure: requeue exactly as the vms phase does.
@@ -135,7 +138,10 @@ func (p *Phase) Delete(ctx context.Context, env *v1alpha1.NestedEnvironment, sco
 	if p.provisioner == nil {
 		return nil
 	}
-	if err := p.provisioner.DeleteVCenter(ctx, env, scope); err != nil {
+	done := controller.Step(ctx, p.Name(), "delete", env.Name+platform.VCenterVMSuffix)
+	err := p.provisioner.DeleteVCenter(ctx, env, scope)
+	done(err)
+	if err != nil {
 		return fmt.Errorf("vcenter: delete: %w", err)
 	}
 	return nil

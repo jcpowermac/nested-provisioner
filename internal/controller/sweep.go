@@ -104,7 +104,9 @@ func (s *Sweeper) Start(ctx context.Context) error {
 		case <-ticker.C:
 			swept, err := s.sweepOnce(ctx)
 			if err != nil {
-				log.Error(err, "sweep pass failed")
+				// INFO, not ERROR: an unreachable vCenter is not a bug, and ERROR is
+				// where zap attaches the stack trace that buries the message.
+				log.Info("sweep pass failed", "error", err.Error())
 				continue
 			}
 			if len(swept.Destroyed) > 0 {
@@ -187,7 +189,7 @@ func (s *Sweeper) sweepOnce(ctx context.Context) (Swept, error) {
 		c, err := s.Cache.Get(ctx, cfg)
 		if err != nil {
 			swept.Unreachable = append(swept.Unreachable, fmt.Sprintf("%s: connect: %v", target.server, err))
-			log.Error(err, "cannot reach vCenter", "server", target.server)
+			log.Info("cannot reach vCenter", "server", target.server, "error", err.Error())
 			continue
 		}
 		finder, err := c.FinderAt(ctx, target.datacenter)
@@ -253,7 +255,7 @@ func (s *Sweeper) sweepOnce(ctx context.Context) (Swept, error) {
 		for _, ref := range owners[owner] {
 			if err := vm.Destroy(ctx, ref.vm); err != nil {
 				swept.Unreachable = append(swept.Unreachable, fmt.Sprintf("%s/%s: %v", owner, ref.vm.Name(), err))
-				log.Error(err, "cannot destroy orphaned VM", "owner", owner, "vm", ref.vm.Name())
+				log.Info("cannot destroy orphaned VM", "owner", owner, "vm", ref.vm.Name(), "error", err.Error())
 				continue
 			}
 			swept.Destroyed = append(swept.Destroyed, owner+"/"+ref.vm.Name())

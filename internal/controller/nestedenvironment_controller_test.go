@@ -32,6 +32,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/jcpowermac/nested-provisioner/api/v1alpha1"
 	"github.com/jcpowermac/nested-provisioner/internal/platform"
@@ -86,6 +87,8 @@ type stubPhase struct {
 	err     error
 	delErr  error
 	objects []v1alpha1.ObservedObject
+	reason  string
+	message string
 }
 
 func (s *stubPhase) Name() string { return s.name }
@@ -94,10 +97,8 @@ func (s *stubPhase) Reconcile(_ context.Context, _ *v1alpha1.NestedEnvironment, 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls++
-	if s.err != nil {
-		return Result{}, s.err
-	}
-	return Result{Done: s.done, RequeueAfter: s.requeue, Objects: s.objects}, nil
+	res := Result{Done: s.done, RequeueAfter: s.requeue, Objects: s.objects, Reason: s.reason, Message: s.message}
+	return res, s.err
 }
 
 func (s *stubPhase) Delete(_ context.Context, _ *v1alpha1.NestedEnvironment, _ *DeleteScope) error {
@@ -232,6 +233,120 @@ func TestReconcileProgressingRequeues(t *testing.T) {
 	}
 	if ready := condition(got, v1alpha1.ConditionReady); ready != nil && ready.Status == metav1.ConditionTrue {
 		t.Error("Ready is True while a phase is still progressing")
+	}
+}
+
+// The stuck-Ready bug: a phase waiting on a named check must say which one, so
+// status is never a bare "converging" (design §5.7, §14.4).
+func TestReconcileNamesTheCheckAPhaseIsWaitingOn(t *testing.T) {
+	env := newEnv()
+	p := &stubPhase{
+		name: "preflight", done: false, requeue: 30 * time.Second,
+		reason: "OVFUnreachable", message: "preflight: media.esxi.ovfURL http://ova/esxi.ova: connection refused",
+	}
+	r, c := newReconciler(t, []Phase{p}, env)
+
+	reconcile(t, r, env.Name)
+	got := get(t, c, env.Name)
+
+	cond := condition(got, v1alpha1.ConditionReady)
+	if cond == nil || cond.Status != metav1.ConditionFalse {
+		t.Fatalf("Ready = %+v, want False", cond)
+	}
+	if cond.Reason != "preflight/OVFUnreachable" {
+		t.Errorf("Ready reason = %q, want preflight/OVFUnreachable", cond.Reason)
+	}
+	if cond.Message != p.message {
+		t.Errorf("Ready message = %q, want the phase's own %q", cond.Message, p.message)
+	}
+}
+
+// A named failure keeps its name in Degraded, so the reason CI reads is the
+// check that failed and not a generic phase failure.
+func TestReconcileNamesTheCheckThatFailed(t *testing.T) {
+	env := newEnv()
+	p := &stubPhase{
+		name: "preflight", err: errors.New("preflight: media.esxi.ovfURL http://ova/esxi.ova returned 404"),
+		reason: "OVFNotFound", message: "preflight: media.esxi.ovfURL http://ova/esxi.ova returned 404",
+	}
+	r, c := newReconciler(t, []Phase{p}, env)
+
+	reconcile(t, r, env.Name)
+	got := get(t, c, env.Name)
+
+	cond := condition(got, v1alpha1.ConditionDegraded)
+	if cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Fatalf("Degraded = %+v, want True", cond)
+	}
+	if cond.Reason != "preflight/OVFNotFound" {
+		t.Errorf("Degraded reason = %q, want preflight/OVFNotFound", cond.Reason)
+	}
+	if cond.Message != p.message {
+		t.Errorf("Degraded message = %q, want the phase's own %q", cond.Message, p.message)
+	}
+}
+
+// An expected phase failure is published, not returned. controller-runtime logs a
+// returned error as "Reconciler error" with a Go stack trace, and warns when the
+// Result is non-zero as well — exactly the noise that hid the real message in the
+// pod. Routine failures (an unreachable OVA, a host still booting, a pending
+// lease) must leave Reconcile with a plain requeue.
+func TestReconcilePhaseFailureRequeuesWithoutAnError(t *testing.T) {
+	env := newEnv()
+	message := "preflight: media.esxi.ovfURL http://ova/esxi.ova: HEAD context deadline exceeded; GET dial tcp: connection refused"
+	p := &stubPhase{name: "preflight", err: errors.New(message), reason: "OVFUnreachable", message: message}
+	r, c := newReconciler(t, []Phase{p}, env)
+
+	res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{
+		Namespace: env.Namespace, Name: env.Name,
+	}})
+	if err != nil {
+		t.Fatalf("an expected phase failure returned an error: %v", err)
+	}
+	if res.RequeueAfter != blockRequeue {
+		t.Fatalf("Result = %+v, want RequeueAfter %v and no error", res, blockRequeue)
+	}
+
+	got := get(t, c, env.Name)
+	cond := condition(got, v1alpha1.ConditionDegraded)
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != "preflight/OVFUnreachable" {
+		t.Fatalf("Degraded = %+v, want True with reason preflight/OVFUnreachable", cond)
+	}
+	if cond.Message != message {
+		t.Errorf("Degraded message = %q, want %q", cond.Message, message)
+	}
+}
+
+// The other half of the same contract: a status patch that fails is a genuine
+// API error, so it is returned — but alone. A Result beside an error makes
+// controller-runtime log "returned both a non-zero result and a non-nil error"
+// and wheel in a stack trace, which is the noise being removed.
+func TestReconcileReturnsNoResultBesideAnError(t *testing.T) {
+	env := newEnv()
+	s := newScheme(t)
+	base := fake.NewClientBuilder().WithScheme(s).WithObjects(env).
+		WithStatusSubresource(&v1alpha1.NestedEnvironment{}).Build()
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		SubResourcePatch: func(context.Context, client.Client, string, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
+			return errors.New("status patch refused")
+		},
+	})
+	p := &stubPhase{name: "preflight", err: errors.New("ova 404"), reason: "OVFNotFound", message: "ova 404"}
+	r := &Reconciler{
+		Client: c,
+		Scheme: s,
+		Phases: []Phase{p},
+		Clock:  func() time.Time { return time.Now() },
+	}
+
+	res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{
+		Namespace: env.Namespace, Name: env.Name,
+	}})
+	if err == nil {
+		t.Fatal("a failed status patch was swallowed")
+	}
+	if res != (ctrl.Result{}) {
+		t.Fatalf("Result = %+v beside an error %v, want the zero Result", res, err)
 	}
 }
 

@@ -74,6 +74,13 @@ type Result struct {
 	// RequeueAfter asks to be called again, for phases waiting on something
 	// (a guest IP, a task). Zero means "no opinion".
 	RequeueAfter time.Duration
+	// Reason names the check this phase is waiting on, or the one that failed,
+	// and becomes "<phase>/<Reason>" in status. Empty leaves status saying only
+	// "<phase> is converging", which is the state a stuck phase must not be in.
+	Reason string
+	// Message is the sentence CI reads when Reason is set: which URL, which
+	// object, and what it answered.
+	Message string
 	// Objects is the observed state of the vSphere objects this phase owns,
 	// folded into status.objects.
 	Objects []v1alpha1.ObservedObject
@@ -110,6 +117,34 @@ func setCondition(env *v1alpha1.NestedEnvironment, cond metav1.Condition) {
 		cond.LastTransitionTime = metav1.Now()
 	}
 	meta.SetStatusCondition(&env.Status.Conditions, cond)
+}
+
+// reasonOf is the status reason a phase's report produces: the phase name alone
+// when the phase has nothing more specific to say, "<phase>/<check>" when it
+// names the check it is waiting on or the one that failed.
+func reasonOf(phase Phase, res Result) string {
+	if res.Reason == "" {
+		return phase.Name()
+	}
+	return phase.Name() + "/" + res.Reason
+}
+
+// errorReason leaves an unnamed failure as <PhaseFailed>, so a phase that does
+// not name its checks keeps the reason it always had.
+func errorReason(phase Phase, res Result) string {
+	if res.Reason == "" {
+		return ReasonPhaseFailed
+	}
+	return reasonOf(phase, res)
+}
+
+// errorMessage prefers the phase's own sentence, because it names the URL or the
+// object that answered badly.
+func errorMessage(phase Phase, res Result, err error) string {
+	if res.Message != "" {
+		return res.Message
+	}
+	return fmt.Sprintf("%s: %v", phase.Name(), err)
 }
 
 // mergeObjects folds this pass's observations into status.objects.

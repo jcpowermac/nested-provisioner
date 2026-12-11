@@ -142,7 +142,7 @@ internal/platform/              spec -> typed topology; semantic validation
 internal/vsphere/               connection, session cache, lease/Secret resolution, TLS, CA cert
 internal/vsphere/ensure/        idempotent Ensure*/Delete* per vSphere object
 internal/vsphere/vm/            clone, OVF deploy, disks, power, guest address
-internal/phase/media/           OVF reachability, before anything is cloned
+internal/phase/preflight/       the inputs proven reachable: OVAs, vCenter, lease placement
 internal/phase/vms/             the nested ESXi hosts, in parallel
 internal/phase/vcenter/         the appliance: OVF with vApp properties, API, CA certificate
 internal/phase/fabric/          the nested vCenter's own configuration, in dependency order
@@ -999,7 +999,7 @@ of this row do not; **open** = not implemented.
 
 | # | Behaviour | Implementation | Status |
 |---|---|---|---|
-| 1 | Resolve the OVA sources and prove they are reachable | `phase/media` | done |
+| 1 | Prove the inputs before anything is cloned: both OVAs answer, the hosting vCenter answers and authenticates, and the lease's datacenter, cluster, datastore and networks exist | `phase/preflight` (`OVFUnreachable`, `VCenterUnreachable`, `DatacenterMissing`, …) | done |
 | 2 | Derive topology from the spec (datacenters, clusters, hosts, networks) | `internal/platform` | done |
 | 3 | Import an OVF into a template, or deploy from it directly | `vm.DeployFromOvf` | partial — the descriptor, property mapping and lease handshake are tested; disk upload (`lease.Wait` with real file items) is not, because vcsim transfers no bytes |
 | 4 | Deploy a nested ESXi host: memory, CPUs, cores-per-socket, high shares, nested virtualisation, hardware v21 | `vm.CloneFromTemplate`, `vm/configSpec` | done |

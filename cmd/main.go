@@ -28,6 +28,7 @@ import (
 	// to ensure that exec-entrypoint and run can make use of them.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
+	"go.uber.org/zap/zapcore"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -44,7 +45,7 @@ import (
 	nestedv1alpha1 "github.com/jcpowermac/nested-provisioner/api/v1alpha1"
 	"github.com/jcpowermac/nested-provisioner/internal/controller"
 	"github.com/jcpowermac/nested-provisioner/internal/phase/fabric"
-	"github.com/jcpowermac/nested-provisioner/internal/phase/media"
+	"github.com/jcpowermac/nested-provisioner/internal/phase/preflight"
 	"github.com/jcpowermac/nested-provisioner/internal/phase/vcenter"
 	"github.com/jcpowermac/nested-provisioner/internal/phase/vms"
 	"github.com/jcpowermac/nested-provisioner/internal/vsphere"
@@ -109,11 +110,25 @@ func main() {
 	// be namespaced too. Empty keeps the cluster-wide watch the laptop uses.
 	watchNamespace := flag.String("namespace", os.Getenv("WATCH_NAMESPACE"),
 		"Namespace to watch; empty watches every namespace.")
+	// -v is what people type (the klog habit), so it lands on the same knob as
+	// --zap-log-level rather than being an unknown flag the pod dies on.
+	verbosity := flag.Int("v", 0,
+		"Verbosity, an alias for --zap-log-level: 0 is info, 1 or more is debug.")
 	opts := zap.Options{
 		Development: true,
+		// Development mode defaults the stack trace threshold to WARN, which is
+		// why every phase failure arrived buried under a controller-runtime
+		// trace. Stacks are for errors that are actually bugs.
+		StacktraceLevel: zapcore.ErrorLevel,
 	}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
+
+	// An explicit --zap-log-level wins, so a Deployment can pin the level.
+	if level, ok := zapLevel(*verbosity, flagSet(flag.CommandLine, "v"), flagSet(flag.CommandLine, "zap-log-level")); ok {
+		// The values are ours, so this cannot fail.
+		_ = flag.CommandLine.Set("zap-log-level", level)
+	}
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 
@@ -259,7 +274,7 @@ func main() {
 		},
 	}
 	phases := []controller.Phase{
-		media.New(nil), // OVF reachability, before anything is cloned
+		preflight.New(nil, mgr.GetClient(), cache),    // inputs proven before anything is cloned
 		vms.New(provisioner, maxConcurrentReconciles), // the hosts
 		vcenter.New(appliance),                        // a guest of the hosts, so it runs after them
 		fabric.New(nestedFabric),                      // the nested vCenter's own configuration
@@ -326,4 +341,29 @@ func cacheOptions(namespace string) cache.Options {
 		return cache.Options{}
 	}
 	return cache.Options{DefaultNamespaces: map[string]cache.Config{namespace: {}}}
+}
+
+// flagSet reports whether name was given on the command line, as opposed to left
+// at its default.
+func flagSet(fs *flag.FlagSet, name string) bool {
+	given := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			given = true
+		}
+	})
+	return given
+}
+
+// zapLevel turns -v into the --zap-log-level value it stands for: 0 is info, 1 or
+// more is debug. It reports false when -v was not given, or when --zap-log-level
+// was, because then the explicit value is already the one to use.
+func zapLevel(v int, verbosityGiven, levelGiven bool) (string, bool) {
+	if !verbosityGiven || levelGiven {
+		return "", false
+	}
+	if v > 0 {
+		return "debug", true
+	}
+	return "info", true
 }

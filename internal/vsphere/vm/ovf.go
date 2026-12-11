@@ -21,7 +21,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"os"
 	pathpkg "path"
@@ -35,6 +34,7 @@ import (
 	"github.com/vmware/govmomi/ovf/importer"
 	"github.com/vmware/govmomi/vim25"
 	vimtypes "github.com/vmware/govmomi/vim25/types"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 // fetchTimeout bounds downloading the appliance. It is generous on purpose: the
@@ -80,6 +80,9 @@ type OVFSpec struct {
 //
 // Returns created=true only when this call deployed it.
 func DeployFromOvf(ctx context.Context, c *vim25.Client, f *find.Finder, spec OVFSpec) (*object.VirtualMachine, bool, error) {
+	// The manager's logger, not stdlib log: one format, and level-filterable.
+	log := logf.FromContext(ctx).WithName("ovf")
+
 	if strings.TrimSpace(spec.Name) == "" {
 		return nil, false, fmt.Errorf("ovf: name is required")
 	}
@@ -142,12 +145,14 @@ func DeployFromOvf(ctx context.Context, c *vim25.Client, f *find.Finder, spec OV
 		return nil, false, err
 	}
 
+	progress := Progress{Log: log}
 	imp := &importer.Importer{
 		// Surface the importer's own warnings: when a network mapping is rejected it
 		// only logs, and silence there becomes "Host did not have any virtual network
-		// defined" from vSphere.
+		// defined" from vSphere. Its upload progress arrives here too, every ~100ms,
+		// and is throttled to one line per 5% or 30s.
 		Log: func(msg string) (int, error) {
-			log.Printf("ovf: %s", strings.TrimSpace(msg))
+			importerProgress(&progress, msg)
 			return len(msg), nil
 		},
 		Client:       c,
@@ -277,7 +282,15 @@ func fetchArchive(ctx context.Context, spec OVFSpec) (string, func(), error) {
 	if err != nil {
 		return "", cleanup, fmt.Errorf("ovf: temp file: %w", err)
 	}
-	if _, err := io.Copy(tmp, resp.Body); err != nil {
+	// Nothing used to be logged for the whole of this: half an hour of silence
+	// for the appliance, which reads exactly like a hang.
+	progress := Progress{Log: logf.FromContext(ctx).WithName("ovf")}
+	if _, err := io.Copy(tmp, &progressReader{
+		r:     resp.Body,
+		prog:  &progress,
+		name:  "download " + pathpkg.Base(strings.Split(spec.OVFURL, "?")[0]),
+		total: resp.ContentLength,
+	}); err != nil {
 		tmp.Close()
 		os.Remove(tmp.Name())
 		return "", cleanup, fmt.Errorf("ovf: write %q: %w", spec.OVFURL, err)

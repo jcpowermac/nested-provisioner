@@ -123,7 +123,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	for _, phase := range r.Phases {
 		res, err := phase.Reconcile(ctx, &env, top)
 		if err != nil {
-			log.Error(err, "phase failed", "phase", phase.Name())
+			// INFO, not Error: every failure that reaches here is vSphere or the
+			// network saying no — a 404 OVA, an unreachable vCenter — and status
+			// already names it. zap attaches the stack trace at ERROR, and that
+			// trace is what used to bury this message in `oc logs`. ERROR is left
+			// for errors this controller returns, which are its own bugs.
+			log.Info("phase failed", "phase", phase.Name(), "reason", errorReason(phase, res), "error", err.Error())
+			// Published in status and never returned: a returned error is a
+			// controller-runtime stack trace and a "returned both a non-zero result
+			// and an error" warning, for a condition the environment already names.
 			// Keep everything this pass observed, not only the phase that failed: a
 			// failed phase that already created hosts must still report them (status
 			// stops explaining what exists, and teardown loses its fallback list),
@@ -133,8 +141,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			if res.VCenter != nil {
 				env.Status.VCenter = res.VCenter
 			}
-			return r.degrade(ctx, &env, statusBase, ReasonPhaseFailed,
-				fmt.Sprintf("%s: %v", phase.Name(), err), true)
+			return r.degrade(ctx, &env, statusBase, errorReason(phase, res),
+				errorMessage(phase, res, err), true)
 		}
 		results = append(results, res)
 		observed = append(observed, res.Objects...)
@@ -144,14 +152,18 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		if !res.Done {
 			// Stop at the first phase that still has work: later phases depend
 			// on earlier ones (design §13.4 ordering).
-			msg := fmt.Sprintf("%s is converging", phase.Name())
-			setCondition(&env, metav1.Condition{Type: v1alpha1.ConditionProgressing, Status: metav1.ConditionTrue, Reason: phase.Name(), Message: msg})
-			setCondition(&env, metav1.Condition{Type: v1alpha1.ConditionReady, Status: metav1.ConditionFalse, Reason: phase.Name(), Message: msg})
+			reason := reasonOf(phase, res)
+			msg := res.Message
+			if msg == "" {
+				msg = fmt.Sprintf("%s is converging", phase.Name())
+			}
+			setCondition(&env, metav1.Condition{Type: v1alpha1.ConditionProgressing, Status: metav1.ConditionTrue, Reason: reason, Message: msg})
+			setCondition(&env, metav1.Condition{Type: v1alpha1.ConditionReady, Status: metav1.ConditionFalse, Reason: reason, Message: msg})
 			meta.RemoveStatusCondition(&env.Status.Conditions, v1alpha1.ConditionDegraded)
 			env.Status.Objects = mergeObjects(env.Status.Objects, observed, false)
 			env.Status.ObservedGeneration = env.Generation
 			env.Status.LastSyncTime = &metav1.Time{Time: r.now()}
-			return ctrl.Result{RequeueAfter: minimumRequeue(results, blockRequeue)}, r.updateStatus(ctx, &env, statusBase)
+			return r.requeueAfter(ctx, minimumRequeue(results, blockRequeue), &env, statusBase)
 		}
 	}
 
@@ -165,12 +177,18 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	// A Ready environment is still re-checked: without this, drift, a deleted
 	// VM or an expired lease is never noticed.
-	return ctrl.Result{RequeueAfter: minimumRequeue(results, pollInterval)}, r.updateStatus(ctx, &env, statusBase)
+	return r.requeueAfter(ctx, minimumRequeue(results, pollInterval), &env, statusBase)
 }
 
 // degrade records a failure and asks for a retry. touchSync says whether this
 // path actually talked to vSphere, because LastSyncTime means exactly that and
 // CI's staleness check depends on it (design §14.9).
+//
+// An expected failure — vSphere said no, the OVA is a 404, a host is still
+// booting — is published in status and not returned: an error here makes
+// controller-runtime log "Reconciler error" with a Go stack trace, which is the
+// noise this operator's logging rework exists to remove. Only a failure of the
+// status patch itself is returned, and alone, never beside a Result.
 func (r *Reconciler) degrade(ctx context.Context, env *v1alpha1.NestedEnvironment, base *v1alpha1.NestedEnvironment, reason, message string, touchSync bool) (ctrl.Result, error) {
 	setCondition(env, metav1.Condition{Type: v1alpha1.ConditionDegraded, Status: metav1.ConditionTrue, Reason: reason, Message: message})
 	setCondition(env, metav1.Condition{Type: v1alpha1.ConditionProgressing, Status: metav1.ConditionFalse, Reason: reason, Message: message})
@@ -179,7 +197,7 @@ func (r *Reconciler) degrade(ctx context.Context, env *v1alpha1.NestedEnvironmen
 	if touchSync {
 		env.Status.LastSyncTime = &metav1.Time{Time: r.now()}
 	}
-	return ctrl.Result{RequeueAfter: blockRequeue}, r.updateStatus(ctx, env, base)
+	return r.requeueAfter(ctx, blockRequeue, env, base)
 }
 
 // finalize runs teardown in reverse phase order and releases the finalizer only
@@ -200,7 +218,9 @@ func (r *Reconciler) finalize(ctx context.Context, env *v1alpha1.NestedEnvironme
 	for i := len(r.Phases) - 1; i >= 0; i-- {
 		phase := r.Phases[i]
 		if err := phase.Delete(ctx, env, scope); err != nil {
-			log.Error(err, "teardown blocked", "phase", phase.Name())
+			// INFO for the same reason: vSphere refusing a delete is a condition the
+			// status names, not a bug.
+			log.Info("teardown blocked", "phase", phase.Name(), "error", err.Error())
 			blocked = fmt.Errorf("%s: %w", phase.Name(), err)
 			break
 		}
@@ -233,7 +253,7 @@ func (r *Reconciler) finalize(ctx context.Context, env *v1alpha1.NestedEnvironme
 			setCondition(env, metav1.Condition{Type: v1alpha1.ConditionProgressing, Status: metav1.ConditionFalse, Reason: v1alpha1.ReasonDeletingBlocked, Message: blocked.Error()})
 			setCondition(env, metav1.Condition{Type: v1alpha1.ConditionReady, Status: metav1.ConditionFalse, Reason: v1alpha1.ReasonDeletingBlocked, Message: blocked.Error()})
 			env.Status.ObservedGeneration = env.Generation
-			return ctrl.Result{RequeueAfter: blockRequeue}, r.updateStatus(ctx, env, statusBase)
+			return r.requeueAfter(ctx, blockRequeue, env, statusBase)
 		}
 	}
 
@@ -260,6 +280,17 @@ func (r *Reconciler) updateStatus(ctx context.Context, env, base *v1alpha1.Neste
 		return fmt.Errorf("patch status: %w", err)
 	}
 	return nil
+}
+
+// requeueAfter publishes the status and asks for the retry, in one step. A failed
+// patch is an API error this controller cannot classify, so it is returned with an
+// empty Result: controller-runtime then backs off and logs it once, where a Result
+// beside an error only earns a warning that both were returned.
+func (r *Reconciler) requeueAfter(ctx context.Context, after time.Duration, env, base *v1alpha1.NestedEnvironment) (ctrl.Result, error) {
+	if err := r.updateStatus(ctx, env, base); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: after}, nil
 }
 
 // SetupWithManager registers the controller. maxConcurrent must cover peak

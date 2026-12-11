@@ -82,7 +82,7 @@ a requeue.
 
 | Phase | What it converges |
 |---|---|
-| `media` | the OVF sources are reachable (4xx fails, 5xx requeues) |
+| `preflight` | the inputs, each check with its own timeout and status reason: both OVA URLs answer (4xx fails, 5xx retries), the hosting vCenter answers and authenticates, and the lease's datacenter, cluster, datastore and networks exist |
 | `vms` | the nested ESXi hosts, in parallel, from the ESXi OVF: hardware v21, nested virtualisation, high shares, data disk, adapters, guest tools and address |
 | `vcenter` | the vCenter appliance from its OVF with the full vApp property set, then its API, then its CA certificate |
 | `fabric` | the nested vCenter's own configuration: datacenters, clusters and resource pools, hosts, VMFS datastores, the distributed switch, portgroups, zone/region tags, DRS host groups |
@@ -111,7 +111,7 @@ mechanism that defends it.
 api/v1alpha1/               NestedEnvironment types (generated deepcopy, CRD)
 cmd/                        the manager
 internal/controller/        the reconciler: phases, conditions, finalizer
-internal/phase/media|vms|vcenter|fabric/   the ordered phases
+internal/phase/preflight|vms|vcenter|fabric/   the ordered phases
 internal/vsphere/           connection, session cache, lease/Secret resolution, TLS
 internal/vsphere/ensure/    idempotent Ensure*/Delete* per vSphere object
 internal/vsphere/vm/        clone, OVF deploy, disks, power, guest address
