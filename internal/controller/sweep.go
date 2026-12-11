@@ -51,7 +51,13 @@ import (
 // job's sweep must never tear down another job's live nested vCenter, so the
 // annotations alone are never enough.
 type Sweeper struct {
-	Client client.Client
+	// Client must be an uncached reader (mgr.GetAPIReader): a Namespace is
+	// cluster-scoped, and the manager's cache is scoped to one namespace, so a
+	// cached read of it blocks in WaitForCacheSync forever — an informer that can
+	// never sync. That hung the pass at the second gate and silenced every later
+	// pass (found live, not in a fake-client test). The gates also want the
+	// current state of the API, not a cache that may still list a deleted CR.
+	Client client.Reader
 	// Cache holds one connection per hosting vCenter, shared with the
 	// reconciler so a sweep never opens a second session to the same endpoint.
 	Cache *vsphere.Cache

@@ -294,7 +294,9 @@ func main() {
 	// environment is gone) has no object to watch, so it cannot be an event
 	// handler (design §5.7, §14.6).
 	if err := mgr.Add(&controller.Sweeper{
-		Client:     mgr.GetClient(),
+		// Uncached: the second gate reads a cluster-scoped Namespace, which the
+		// namespace-scoped manager cache answers by blocking forever (sweep.go).
+		Client:     mgr.GetAPIReader(),
 		Cache:      cache,
 		Namespace:  *watchNamespace,
 		SecretName: sweepCredentialsSecret,
