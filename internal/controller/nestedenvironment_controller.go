@@ -29,10 +29,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	"github.com/jcpowermac/nested-provisioner/api/v1alpha1"
 	"github.com/jcpowermac/nested-provisioner/internal/platform"
@@ -340,7 +342,14 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager, maxConcurrent int) error
 		maxConcurrent = 1
 	}
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1alpha1.NestedEnvironment{}).
+		// Spec changes only. Every pass stamps status.lastSyncTime, and a status
+		// write is an update on the watched object: without this predicate the
+		// controller wakes itself, and a Ready environment re-converged every ~10s
+		// instead of the 5 minute pollInterval — a full vSphere sweep six times a
+		// minute. Drift is still corrected, by that requeue, which is what §5.4
+		// promises; deletion still reaches the reconciler, GenerationChanged
+		// passes Create and Delete through.
+		For(&v1alpha1.NestedEnvironment{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Named("nestedenvironment").
 		WithOptions(controller.Options{MaxConcurrentReconciles: maxConcurrent}).
 		Complete(r)
