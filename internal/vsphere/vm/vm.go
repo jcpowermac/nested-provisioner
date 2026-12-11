@@ -513,7 +513,18 @@ func editSpec(device vimtypes.BaseVirtualDevice) vimtypes.VirtualMachineConfigSp
 // socket, memory, high shares, hardware version and nested virtualisation. It runs
 // after a clone or an OVF deploy, because neither reliably carries all of it: an
 // OVF's own spec wins at deploy time, and older vCenters drop parts of a clone spec.
+//
+// It reads before it writes. A converged host used to get a Reconfigure task on
+// every pass — a vSphere edit of a powered-on VM, every pollInterval, for every
+// host, changing nothing.
 func ApplyHardware(ctx context.Context, vmObj *object.VirtualMachine, spec CloneSpec) error {
+	var props mo.VirtualMachine
+	if err := vmObj.Properties(ctx, vmObj.Reference(), hardwareProps, &props); err != nil {
+		return fmt.Errorf("vm: read hardware of %q: %w", vmObj.Name(), err)
+	}
+	if hardwareMatches(props, spec) {
+		return nil
+	}
 	task, err := vmObj.Reconfigure(ctx, *configSpec(spec))
 	if err != nil {
 		return fmt.Errorf("vm: reconfigure %q: %w", vmObj.Name(), err)
@@ -522,6 +533,70 @@ func ApplyHardware(ctx context.Context, vmObj *object.VirtualMachine, spec Clone
 		return fmt.Errorf("vm: wait for reconfigure of %q: %w", vmObj.Name(), err)
 	}
 	return nil
+}
+
+// hardwareProps is exactly what configSpec writes, so the read costs no more than
+// the decision needs.
+var hardwareProps = []string{
+	"config.hardware.numCPU",
+	"config.hardware.numCoresPerSocket",
+	"config.hardware.memoryMB",
+	"config.version",
+	"config.cpuAllocation",
+	"config.memoryAllocation",
+	"config.extraConfig",
+}
+
+// hardwareMatches reports whether the VM already carries everything configSpec
+// would set. A field that cannot be read counts as a difference: reconfiguring a
+// converged VM is cheap, skipping a needed change is not.
+func hardwareMatches(props mo.VirtualMachine, spec CloneSpec) bool {
+	if props.Config == nil {
+		return false
+	}
+	hw := props.Config.Hardware
+	if hw.NumCPU != spec.CPUs || int64(hw.MemoryMB) != spec.MemoryMiB {
+		return false
+	}
+	if hw.NumCoresPerSocket == nil || *hw.NumCoresPerSocket != spec.CoresPerSocket {
+		return false
+	}
+	if props.Config.Version != HardwareVersion21 {
+		return false
+	}
+	if props.Config.CpuAllocation == nil || props.Config.CpuAllocation.Shares == nil ||
+		props.Config.CpuAllocation.Shares.Level != vimtypes.SharesLevelHigh {
+		return false
+	}
+	if props.Config.MemoryAllocation == nil || props.Config.MemoryAllocation.Shares == nil ||
+		props.Config.MemoryAllocation.Shares.Level != vimtypes.SharesLevelHigh {
+		return false
+	}
+	if !spec.NestedHV {
+		return true
+	}
+	// Nested virtualisation is the vvtd/vhv extraConfig pair, which is how
+	// configSpec asks for it (govmomi v0.56 dropped NestedHVEnabled).
+	for _, key := range []string{"vvtd.enabled", "vhv.enable"} {
+		if !extraConfigTrue(props.Config.ExtraConfig, key) {
+			return false
+		}
+	}
+	return true
+}
+
+// extraConfigTrue reports whether an extraConfig key is set to TRUE. vSphere
+// stores these as strings, but the type is interface{}, so compare the rendered
+// value rather than asserting one.
+func extraConfigTrue(options []vimtypes.BaseOptionValue, key string) bool {
+	for _, option := range options {
+		value, ok := option.(*vimtypes.OptionValue)
+		if !ok || value.Key != key {
+			continue
+		}
+		return strings.EqualFold(fmt.Sprint(value.Value), "TRUE")
+	}
+	return false
 }
 
 // Disks returns a VM's disks.
