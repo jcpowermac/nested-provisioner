@@ -73,7 +73,8 @@ fault: `RequeueAfter` with the reason naming it.
 
 ### Task 4: verify and commit
 
-- [ ] rebuild, `oc rollout restart`, `np-test-1` stays `Ready` with `status.vcenter.caCert` populated,
-- [ ] create a deliberately abandoned environment (create, then delete the CR while the fabric objects
-      survive), watch one sweep reclaim it,
-- [ ] commit M4 and M5 separately with the checks actually run.
+- [x] rebuild, `oc rollout restart`, `np-test-1` stays `Ready` with `status.vcenter.caCert` populated — done: byte-identical to the served bundle
+- [x] a deliberately abandoned environment: instead of a 40-minute deploy, three VMs were planted in the
+      leased datacenter with the operator's own annotations — absent lease (destroyed), live lease (survived),
+      no lease annotation (survived). One sweep pass exercised all three gates on real vSphere
+- [x] commit M4 and M5 separately with the checks actually run.

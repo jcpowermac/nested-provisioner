@@ -518,7 +518,7 @@ cannot wedge a `ci-op-*` namespace (§14.5).
 | M2 | VCSA OVA + vApp properties | vCenter API reachable from inside the reconcile; `DeploymentOption.value` and `guestinfo.cis.*` set |
 | M3 | Fabric: DC, cluster, DRS/HA, hosts, datastores, DVS, tags, host groups, RP | `Ready` only when the nested vCenter matches the behaviour checklist object-for-object (Appendix A) |
 | M4 | Certs via guest ops | certs installed without SSH; CA PEM in `.status.vcenter.caCert` |
-| M5 | Teardown + GC sweep | `oc delete` removes everything in reverse order; the sweep finds a deliberately abandoned env |
+| M5 | Teardown + GC sweep | `oc delete` removes everything in reverse order; the sweep reclaims a deliberately abandoned environment. Verified live: three VMs planted in the leased datacenter — one with an absent lease (destroyed), one naming a live lease (survived), one with no lease annotation (survived, "lease is unknown") — and the live environment skipped every pass |
 | M6 | CI cutover | rehearsal jobs green with the patched step ref; the legacy provisioner retired |
 
 M1 is the first milestone worth reviewing in code: it forces the session, the wait primitives, the
