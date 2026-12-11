@@ -58,13 +58,12 @@ make deploy-local NAMESPACE=my-ns SECRET=my-secret # or name them
 ```
 
 It applies the CRD, creates the namespace, runs the build, applies `deploy.yaml`, overrides the image,
-waits for the rollout, then prints whether the two things the controller needs actually exist:
+waits for the rollout, then prints whether the one thing the controller needs actually exists:
 
-- **a Lease** — `lease.vspherecapacitymanager.splat.io` in the namespace. Without the CRD installed on
-  the cluster, reading the Lease is a hard error, not a transient one; without a Lease object the
-  environment sits in `ErrLeasePending` and requeues.
-- **the credential Secret** — keys `username` and `password` for the *hosting* vCenter. Written by hand,
-  per §13.3.
+- **the credential Secret** — one `<server>.username`/`<server>.password` pair per hosting vCenter,
+  keyed by `spec.deploymentTarget.server`. Written by hand, per §13.3.
+
+No Lease is involved: `spec.lease` is optional provenance, and the controller reads no lease at all.
 
 Then:
 

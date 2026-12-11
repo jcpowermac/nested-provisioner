@@ -16,7 +16,8 @@ limitations under the License.
 
 // Package preflight proves the inputs of a run before anything expensive starts:
 // both OVAs answer, the hosting vCenter answers and authenticates, and the
-// objects the Lease names exist in it. Every check carries its own bounded
+// objects spec.deploymentTarget names exist in it. Every check carries its own
+// bounded
 // budget and its own name in status, so an environment that cannot proceed says
 // what stopped it instead of sitting at "converging" (design §5.6, §5.7, §14.4,
 // §14.5).
@@ -50,7 +51,7 @@ const (
 	// together, so the fallback cannot double the check's worst case.
 	probeBudget = 15 * time.Second
 	// vsphereBudget bounds the vCenter checks together: connect, authenticate,
-	// and the Lease's four lookups. A vCenter that cannot answer in this is down.
+	// and the target's four lookups. A vCenter that cannot answer in this is down.
 	vsphereBudget = 30 * time.Second
 )
 
@@ -59,9 +60,10 @@ const (
 const (
 	ReasonOVFUnreachable     = "OVFUnreachable"
 	ReasonOVFNotFound        = "OVFNotFound"
-	ReasonLeasePending       = "LeasePending"
-	ReasonLeaseInvalid       = "LeaseInvalid"
 	ReasonVCenterUnreachable = "VCenterUnreachable"
+	// ReasonCredentialsMissing is terminal: the Secret exists but holds no pair for
+	// spec.deploymentTarget.server, which waiting cannot change.
+	ReasonCredentialsMissing = "CredentialsMissing"
 	ReasonDatacenterMissing  = "DatacenterMissing"
 	ReasonClusterMissing     = "ClusterMissing"
 	ReasonDatastoreMissing   = "DatastoreMissing"
@@ -78,7 +80,7 @@ type Phase struct {
 }
 
 // New returns the preflight phase. A nil HTTP client gets one bounded by the
-// probe budget; kube and cache are what resolve the Lease and reach the
+// probe budget; kube and cache are what resolve the credentials and reach the
 // hosting vCenter.
 func New(httpClient *http.Client, kube client.Client, cache *vsphere.Cache) *Phase {
 	if httpClient == nil {
@@ -118,7 +120,7 @@ type failure struct {
 	reason  string
 	message string
 	// transient is a condition that can clear on its own: an OVA host briefly
-	// down, a Lease not fulfilled yet. It stays Ready=False with a named reason
+	// down, a credentials Secret not created yet. It stays Ready=False with a named reason
 	// rather than Degraded, so a blip does not read as a broken environment.
 	transient bool
 }
@@ -245,9 +247,10 @@ func (p *Phase) request(ctx context.Context, method, url string, header http.Hea
 }
 
 // checkHosting proves the hosting vCenter answers, accepts our credentials, and
-// holds the objects the Lease names. The Lease's placement is the authority: the
-// spec's datacenter and cluster are the ones this operator creates *inside* the
-// nested vCenter, which does not exist yet (design §14.5).
+// holds the objects spec.deploymentTarget names, each reported by path. The
+// target is the authority: the spec's failureDomain datacenters and clusters are
+// the ones this operator creates *inside* the nested vCenter, which does not
+// exist yet (design §14.5).
 func (p *Phase) checkHosting(ctx context.Context, env *v1alpha1.NestedEnvironment) error {
 	if p.kube == nil || p.cache == nil {
 		return fmt.Errorf("preflight: no vCenter access configured")
@@ -255,23 +258,9 @@ func (p *Phase) checkHosting(ctx context.Context, env *v1alpha1.NestedEnvironmen
 	ctx, cancel := context.WithTimeout(ctx, vsphereBudget)
 	defer cancel()
 
-	leaseNamespace := env.Spec.Lease.Namespace
-	if leaseNamespace == "" {
-		leaseNamespace = env.Namespace
-	}
-	target, err := vsphere.Resolve(ctx, p.kube, env.Spec.Lease.Name, leaseNamespace,
-		env.Spec.CredentialsSecret.Name, env.Namespace)
+	target, err := vsphere.ResolveFor(ctx, p.kube, env)
 	if err != nil {
-		// A Lease or Secret that is not there yet can appear; one with no
-		// usable credentials cannot fix itself.
-		reason := ReasonLeaseInvalid
-		if errors.Is(err, vsphere.ErrLeasePending) {
-			reason = ReasonLeasePending
-		}
-		return &failure{reason: reason, transient: true, message: fmt.Sprintf("preflight: %v", err)}
-	}
-	if target.Datacenter == "" {
-		return &failure{reason: ReasonLeaseInvalid, message: "preflight: the lease names no datacenter to place VMs in"}
+		return resolveFailure(err)
 	}
 
 	c, err := p.cache.Get(ctx, target.Config)
@@ -328,8 +317,20 @@ func authenticate(ctx context.Context, c *vsphere.Client) error {
 	return nil
 }
 
+// resolveFailure classifies a credential failure. A Secret that is not there yet
+// (anything that is not missing credentials, including apierrors.IsNotFound) can
+// appear, so it stays a wait. A Secret missing the target's pair cannot be fixed
+// by waiting: a retry would only report Timeout once timeoutSeconds expired,
+// blaming the vCenter for a misspelled server or a missing key.
+func resolveFailure(err error) error {
+	if errors.Is(err, vsphere.ErrNoCredentials) {
+		return &failure{reason: ReasonCredentialsMissing, message: fmt.Sprintf("preflight: %v", err)}
+	}
+	return &failure{reason: ReasonVCenterUnreachable, transient: true, message: fmt.Sprintf("preflight: %v", err)}
+}
+
 // lookupFailure names the object only when the finder says it is absent: a
-// lookup that failed for any other reason is the vCenter, not the Lease.
+// lookup that failed for any other reason is the vCenter, not the target.
 func lookupFailure(reason, what string, err error) error {
 	if !ensure.IsNotFound(err) {
 		reason = ReasonVCenterUnreachable

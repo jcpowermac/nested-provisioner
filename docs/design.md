@@ -289,10 +289,11 @@ a separate credential path, and no SSH.
   the object looked like. Deleting the CR then deletes whatever the owner label says was created,
   whether or not the first reconcile ever finished — the finalizer replaces both "re-run `up`" and
   "roll back what this run did".
-- **Leaks:** the controller's GC pass deletes objects that carry our owner label but whose
-  `NestedEnvironment` no longer exists, and objects whose lease has expired. It runs on a timer, so a
-  leaked environment is found in minutes, not at lease expiry (the bounds relationship is §2's lease
-  row).
+- **Leaks:** the controller's GC pass deletes objects that carry our owner label whose
+  `NestedEnvironment` no longer exists **and** whose recorded `nested.openshift.io/job-namespace` is
+  gone. It runs on a timer, so a leaked environment is found in minutes, not at lease expiry (the bounds
+  relationship is §2's lease row). It reads no lease. A VM that does not record its job namespace is
+  never swept.
 - **Logs:** per-object structured logs to the controller's stdout; a failed reconcile emits
   `oc describe nestedenv` plus events into `ARTIFACT_DIR` from the step, because the job log only sees
   the wait.
@@ -518,7 +519,7 @@ cannot wedge a `ci-op-*` namespace (§14.5).
 | M2 | VCSA OVA + vApp properties | vCenter API reachable from inside the reconcile; `DeploymentOption.value` and `guestinfo.cis.*` set |
 | M3 | Fabric: DC, cluster, DRS/HA, hosts, datastores, DVS, tags, host groups, RP | `Ready` only when the nested vCenter matches the behaviour checklist object-for-object (Appendix A) |
 | M4 | Certs via guest ops | certs installed without SSH; CA PEM in `.status.vcenter.caCert` |
-| M5 | Teardown + GC sweep | `oc delete` removes everything in reverse order; the sweep reclaims a deliberately abandoned environment. Verified live: three VMs planted in the leased datacenter — one with an absent lease (destroyed), one naming a live lease (survived), one with no lease annotation (survived, "lease is unknown") — and the live environment skipped every pass |
+| M5 | Teardown + GC sweep | `oc delete` removes everything in reverse order; the sweep reclaims a deliberately abandoned environment. Verified live: three VMs planted in the hosting datacenter — one whose lease was gone (destroyed), one naming a live lease (survived), one with no lease annotation (survived, "lease is unknown") — and the live environment skipped every pass. The lease gate those three exercised was replaced by the job-namespace gate (§14.6) when the operator was decoupled from the lease; the equivalent live verification is now "namespace gone → destroyed, namespace present → survives, no annotation → survives" |
 | M6 | CI cutover | rehearsal jobs green with the patched step ref; the legacy provisioner retired |
 
 M1 is the first milestone worth reviewing in code: it forces the session, the wait primitives, the
@@ -699,13 +700,19 @@ metadata:
   name: <CLUSTER_NAME>
   labels:
     nested.openshift.io/owner: <CLUSTER_NAME>
-    nested.openshift.io/job-namespace: <job ns>
-    boskos-lease-group: <LEASED_RESOURCE>   # makes teardown a label delete, like the Lease's
+    nested.openshift.io/job-namespace: <job ns>   # copied onto every VM the controller creates (§14.6)
+    boskos-lease-group: <LEASED_RESOURCE>   # if the job holds one; the controller never reads it
 spec:                                # +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec is immutable; delete and recreate"
-  lease:                             # LeaseReference{name, namespace}, vspherecapacitymanager.splat.io/v1
+  deploymentTarget:                  # +required, DeploymentTarget: the whole truth about placement
+    server: <vcenter>                # +required: the hosting vCenter; also selects the credential keys
+    datacenter: <datacenter>         # +required
+    computeCluster: <cluster>        # +required
+    datastore: <datastore>           # +required
+    networks: [<portgroup>]          # +required, MinItems=1, +listType=set: order is the NIC order
+  credentialsSecret: nested-vcenter  # LocalObjectReference, same namespace; keys "<server>.username", "<server>.password"
+  lease:                             # +optional, LeaseReference{name, namespace}: PROVENANCE ONLY, read by nothing
     name: <lease>
-    namespace: <lease ns>            # +optional: empty means "the CR's own namespace" (read-time, not defaulted); immutable
-  credentialsSecret: nested-vcenter  # LocalObjectReference, same namespace; keys username, password
+    namespace: <lease ns>            # +optional: recorded as given; immutable
   media:                             # which vSphere build to deploy — resolved by the step, recorded here
     esxi:                            # the ESXi appliance OVF
       ovfURL: "http://<ova-host>/Nested_ESXi7.0u3q_Appliance_Template_v1.ova"
@@ -762,10 +769,12 @@ status:                              # +kubebuilder:subresource:status
       message: "guest reported 10.0.0.5"
       lastTransitionTime: "2026-01-01T00:12:00Z"
   vcenter:                           # singular: one nested vCenter per environment
-    server: <lease server>
+    server: <deploymentTarget server>
     address: <nested vCenter IP>
     caCert: <PEM>
-  leaseExpiry: "2026-01-01T06:00:00Z"
+  leaseRef:                          # +optional, *LeaseReference: the lease this environment was handed
+    name: <lease>                    # recorded so a human can trace it; nothing reads it back
+    namespace: <lease ns>
 ```
 
 What changed from the sketch, and why — each of these is frozen once a `v1` ships:
@@ -776,15 +785,15 @@ What changed from the sketch, and why — each of these is frozen once a `v1` sh
 | `status.objects[].phase` — `phase` is forbidden, and a scalar cannot say *which* wait is stuck | per-object `conditions []metav1.Condition` |
 | no status subresource | `+kubebuilder:subresource:status`; without it the step's `oc apply` races the controller's status writes |
 | no immutability | spec-root `XValidation: self == oldSelf` — editing `hosts` mid-flight would silently redefine teardown |
-| hosts counted from a per-domain multiplier and sized from the `Lease`'s `vcpus`/`memory` | **`spec.sizing` plus `spec.hosts[]`**: the hosts and their hardware are what the job asks for, so they live in the CR, and two hosts in one domain can differ in size. The `Lease` is placement only — datacenter, cluster, datastore, networks — plus whether the environment may deploy at all |
+| hosts counted from a per-domain multiplier and sized from the `Lease`'s `vcpus`/`memory` | **`spec.sizing` plus `spec.hosts[]`**: the hosts and their hardware are what the job asks for, so they live in the CR, and two hosts in one domain can differ in size. **The CR is the truth about placement** — vCenter, datacenter, cluster, datastore, networks all live in `spec.deploymentTarget`. The `Lease`, when the job has one, is recorded provenance: written to `status.leaseRef` and read by nothing |
 | `datacenters`, `clustersPerDatacenter` in spec | deleted: one datacenter and cluster per failure domain is derivable (§5.3); the counts are reported in `status.topology` |
 | index-coupled `failureDomains: [names]` + `networks: [list]` | `failureDomains[]` objects keyed by `name`, each with its own networks |
 | failure domains implicitly mapped one datacenter/cluster per index | **`failureDomain.datacenter` and `.cluster` are explicit**, because production specs point several failure domains at one datacenter and cluster (the host-groups shim writes both zones at `cidatacenter-nested-0`/`cicluster-nested-0`). Deriving one per index would invent `cidatacenter-nested-1`, an object nothing else expects |
-| `leaseRef` / `credentialsSecretRef` | `lease` / `credentialsSecret` — the convention drops the `Ref` suffix — both resource-specific types |
+| `leaseRef` / `credentialsSecretRef` | `lease` / `credentialsSecret` in the spec — the convention drops the `Ref` suffix. `status.leaseRef` keeps it, because a `Ref` is exactly what a pointer to a foreign object is |
 | bare `int`, unvalidated version string | `*int32` + defaults |
 | `vcenterVersion: "7"\|"8"` enum — a closed set, and one string indexes *both* OVAs | `spec.media` with explicit `esxi`/`vcenter` OVF references. A new vSphere build needs no controller change and no frozen enum; mixed pairs (ESXi ≤ vCenter) are expressible; the version→URL mapping stays in the release step, where `VCENTER_VERSION` already lives. The CR records exactly which OVA ran, which a ConfigMap reference would not |
 | custom condition vocabulary (`Provisioning`, `WaitingForVCenterAPI`, `AuthFailed`) | `Ready` / `Progressing` / `Degraded`, with those words as `reason` values |
-| `status.vcenters[]` list for a one-vCenter design; `deadline` with no spec counterpart | `status.vcenter` struct; `spec.timeoutSeconds` is the provisioning budget, `status.leaseExpiry` is copied from the `Lease` and means something different — they are not each other's counterpart |
+| `status.vcenters[]` list for a one-vCenter design; `deadline` with no spec counterpart | `status.vcenter` struct; `spec.timeoutSeconds` is the provisioning budget, `status.objects[].deadline` is per-object — not each other's counterpart. `status.leaseExpiry` is deleted: the operator no longer resolves a lease, so it cannot know an expiry, and the field was never written |
 | `nested-provisioner/owner` label prefix | `nested.openshift.io/*` — the prefix must be the API group |
 | no printer columns, no `NestedEnvironmentList`, no short name | `+kubebuilder:resource:shortName=nestedenv`, columns for `Ready`/`Reason`/`Age`, generated `List` |
 | no FeatureGate for a new `v1alpha1` CRD | **not applicable here**: `+openshift:enable:FeatureGate` governs types that live in `openshift/api` and are compiled into the payload's CRD schema generator. This CRD is deployed by its own manifest in the release repo, so its gate is the manifest's presence, not a feature set |
@@ -802,12 +811,22 @@ Rules the API carries:
   **written by hand** — no VSO, no CSI projection — so an auth failure must surface `Degraded` with a
   reason naming the Secret: a stale copy after a password rotation has to be diagnosable from the CR.
   The step keeps its vault mount regardless, because `install-config.yaml` needs the same password.
-- **`spec.lease` is a reference, not a copy.** The controller reads the `Lease` object and validates
-  every requested topology object against it, which is *stronger* than a copied snapshot: lease scope
-  becomes a fact read from the lease owner's own object, not something the job asserts about itself
-  (§13.6.2). `Lease` is **namespaced** (`vspherecapacity-manager/config/crd/bases/…_leases.yaml:16`),
-  so this is a cross-namespace read with the RBAC and blast-radius consequences of one — hence the
-  optional-but-immutable namespace field.
+- **`spec.lease` is provenance, and optional.** The controller does not read the `Lease` object: no
+  placement, no credentials, no capacity, no gating, no teardown, and no RBAC on leases at all. When the
+  field is set it is copied to `status.leaseRef` so a human can trace which lease was handed over. An
+  environment with no lease is completely valid and provisions normally, which is what lets the operator
+  run outside vsphere-capacity-manager.
+- **`spec.deploymentTarget` is the whole truth about placement.** Every field is required, `networks` is
+  `MinItems=1`, and nothing narrows it because there is nothing to narrow: the CR names the vCenter, the
+  datacenter, the cluster, the datastore and the portgroups, and `vsphere.ResolveFor` builds the
+  connection target from exactly those (`Target`), reading only the credential Secret. Preflight proves
+  each object exists and reports a missing one by path (`preflight/DatacenterMissing`,
+  `ClusterMissing`, `DatastoreMissing`, `NetworkMissing`).
+- **Credentials are keyed by the target's server.** The Secret holds
+  `"<server>.username"`/`"<server>.password"` per vCenter, where `<server>` is the spelling without
+  scheme, userinfo or path (`vsphere.CredentialKey`); `spec.deploymentTarget.server` selects the pair.
+  Any userinfo in the server spelling is stripped from the connection URL, because govmomi prefers URL
+  credentials over `Username`/`Password` and would otherwise bypass the Secret.
 - **The CR is desired state, not a state file.** `status.objects[]` is an *observation* log — what
   exists, its MoID, which wait it is in — never an ownership record. Deletion is driven by the owner
   label and the finalizer.
@@ -899,7 +918,10 @@ is a risk the CLI does not have (a CLI can only break its own job):
    failed job still explains itself (today: `ara` sqlite in `ARTIFACT_DIR`).
 6. **Cross-namespace write access.** The job writes a CR into a namespace it does not own — either a
    RBAC grant or a scoped token (§13.2). Scope it to `get/create/delete` on `nestedenvironments` in
-   that one namespace; no `list` wildcard, no access to the controller's Secret.
+   that one namespace; no `list` wildcard, no access to the controller's Secret. The controller's own
+   RBAC is a namespaced `Role` with **one** cluster-scoped exception: `get` on `namespaces`, because the
+   sweep cannot tell a finished job namespace from a live one without asking, and guessing destroys
+   running installers (§14.6). No `list`, no `watch`, nothing else.
 7. **One owner key.** §5.3/§8 write `nested.openshift.io/owner` as a label on vSphere objects;
    §13 needs it as a label to select on. Standardise on the **label**, and have the controller also
    accept the annotation so an environment half-provisioned by an older run is still
@@ -975,7 +997,7 @@ reconcile time and expensive to retrofit after a CI outage.
 | 3 | Controller restarts mid-wait (rollout, OOM) | in-memory requeue interval is lost; the CR sits in `Progressing` until the next resync | persist the next-poll time in `status.objects[].deadline`; re-list all non-`Ready` environments at `SetupWithManager` |
 | 4 | The step's `oc wait --timeout` expires first | job fails while the CR keeps provisioning an orphan; the next job reuses `CLUSTER_NAME` and collides | not left to step discipline: the step computes its wait from the CR itself — `oc get nestedenv -o jsonpath='{.spec.timeoutSeconds}'` + 10 min slack — and on expiry reports without deleting; the controller independently sets `Degraded`/`Timeout` at its own deadline, so the two cannot disagree |
 | 5 | Finalizer held while vCenter is unreachable | `oc delete` hangs, `ci-op-*` namespace wedges in `Terminating` | finalizer deadline → `Degraded`/`DeletingBlocked`, then release and hand the remainder to the sweep. Abandonment is *recoverable*, not lost: the sweep selects by the `nested.openshift.io/owner` label on the vSphere objects, so it needs no CR — which is the only reason releasing the finalizer is safe |
-| 6 | GC sweep deletes an environment another job is using | live nested vCenter torn down under a running installer | GC only when the referenced `Lease` is gone or expired **and** the owner namespace is gone; never by label alone |
+| 6 | GC sweep deletes an environment another job is using | live nested vCenter torn down under a running installer | GC only when **both** gates pass: no `NestedEnvironment` of the owner's name exists **and** the `ci-op` namespace the VMs record as `nested.openshift.io/job-namespace` is gone. Never by label alone, and a VM that records no namespace is never swept. Inventory comes from the sweep credential Secret (its `<vcenter>.username` key set), and **any unscannable vCenter or datacenter means the pass destroys nothing** and says so. The namespace existence check is the one cluster-scoped RBAC grant (§13.6) |
 | 7 | CR deletion races an in-flight vSphere task | the clone completes after the finalizer returns; the VM is orphaned and unlabelled | `CancelTask` is not guaranteed for clone/add-host, so the finalizer **polls the task to completion and then deletes its result**, requeueing while any task is active. Never delete a VM whose task is still running |
 | 8 | The single shared credential expires or is locked | every reconcile fails at once and hot-loops | the cached client is **invalidated** when a failure looks like `NotAuthenticated`/`InvalidLogin`, so the next pass reconnects with the current Secret. A true circuit breaker (stop requeueing on all environments, back off minutes) is **not implemented**: today each environment backs off on its own 2-minute requeue |
 | 9 | Controller outage leaves `Ready=True` stale | installer reads a dead vCenter address out of `.status` and fails 20 minutes later | `lastSyncTime` + `observedGeneration` are written and `Ready` requires a recent successful poll. **The step-side staleness check does not exist yet**: it lands with the step rewrite (M6) |
@@ -999,7 +1021,7 @@ of this row do not; **open** = not implemented.
 
 | # | Behaviour | Implementation | Status |
 |---|---|---|---|
-| 1 | Prove the inputs before anything is cloned: both OVAs answer, the hosting vCenter answers and authenticates, and the lease's datacenter, cluster, datastore and networks exist | `phase/preflight` (`OVFUnreachable`, `VCenterUnreachable`, `DatacenterMissing`, …) | done |
+| 1 | Prove the inputs before anything is cloned: both OVAs answer, the hosting vCenter answers and authenticates, and `spec.deploymentTarget`'s datacenter, cluster, datastore and networks exist | `phase/preflight` (`OVFUnreachable`, `VCenterUnreachable`, `DatacenterMissing`, …) | done — no lease step: an environment without `spec.lease` preflights identically |
 | 2 | Derive topology from the spec (datacenters, clusters, hosts, networks) | `internal/platform` | done |
 | 3 | Import an OVF into a template, or deploy from it directly | `vm.DeployFromOvf` | partial — the descriptor, property mapping and lease handshake are tested; disk upload (`lease.Wait` with real file items) is not, because vcsim transfers no bytes |
 | 4 | Deploy a nested ESXi host: memory, CPUs, cores-per-socket, high shares, nested virtualisation, hardware v21 | `vm.CloneFromTemplate`, `vm/configSpec` | done |
@@ -1023,6 +1045,7 @@ of this row do not; **open** = not implemented.
 | 22 | Install the appliance's certificates | `vcenter/certs.FetchCABundle`, `phase/vcenter` `certificate` | done — no guest operations were needed: the reference never installs into a guest, it publishes `certs/lin/*` from `/certs/download.zip` as `additional_ca_cert.pem`, which is what this does. The CRL that `c_rehash` writes beside each certificate is skipped, the bundle order is stable, and the read happens only after the authenticated API probe (first boot regenerates the certificate). Verified live: `status.vcenter.caCert` is byte-identical to the bundle the nested vCenter serves |
 | 23 | Report the inventory the installer needs (vCenter address, CA, per-host addresses) | `status.vcenter` (server, address, caCert), `status.objects` (per-host addresses) | done — address, the trusted CA bundle and every host address are in status; the wider inventory (per-zone datastore and network names for the installer) is still read from the objects list rather than published as fields |
 | 24 | Teardown in reverse order, with a bounded grace period | `phase/fabric` `DeleteStep` order + finalizer | done |
+| 25 | Reclaim VMs an abandoned environment left behind, reading no lease | `controller.Sweeper` (owner annotation + recorded job namespace + namespace existence check; inventory from the sweep Secret) | done — a missing ClusterRole or an unreadable namespace makes the pass destroy nothing and report it |
 
 ## Appendix B — Evidence index
 

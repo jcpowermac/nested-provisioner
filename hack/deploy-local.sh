@@ -6,8 +6,9 @@
 # Prerequisites, all of which the script checks and reports rather than failing
 # deep inside a reconcile:
 #   - the NestedEnvironment CRD is applied (this script does that)
-#   - a vsphere-capacity-manager Lease exists in $NAMESPACE
-#   - a Secret named $SECRET exists in $NAMESPACE with keys username and password
+#   - a Secret named $SECRET exists in $NAMESPACE with a "<server>.username" and
+#     "<server>.password" pair per hosting vCenter (no Lease is read: spec.lease is
+#     optional provenance)
 #
 # Usage: hack/deploy-local.sh [namespace] [secret-name]
 set -euo pipefail
@@ -53,24 +54,17 @@ oc set image "deployment/${BUILD_NAME}" manager="${IMAGE}" -n "${NAMESPACE}"
 oc rollout status "deployment/${BUILD_NAME}" -n "${NAMESPACE}" --timeout=180s
 
 say "prerequisites the controller needs before a NestedEnvironment will converge"
-if oc get lease.vspherecapacitymanager.splat.io -n "${NAMESPACE}" >/dev/null 2>&1; then
-  leases="$(oc get lease.vspherecapacitymanager.splat.io -n "${NAMESPACE}" --no-headers 2>/dev/null | wc -l | tr -d ' ')"
-  printf '  leases in %s: %s\n' "${NAMESPACE}" "${leases}"
-  [ "${leases}" = "0" ] && printf '  (none: a NestedEnvironment will sit in ErrLeasePending until one exists)\n'
-else
-  printf '  the vspherecapacitymanager.splat.io Lease CRD is NOT installed on this cluster\n'
-fi
 if oc get secret "${SECRET}" -n "${NAMESPACE}" >/dev/null 2>&1; then
   keys="$(oc get secret "${SECRET}" -n "${NAMESPACE}" -o jsonpath='{.data}' | tr ',' '\n' | sed 's/[":{}]//g' | tr -d ' ' | sort | tr '\n' ' ')"
   printf '  secret %s keys: %s\n' "${SECRET}" "${keys}"
   case "${keys}" in
     *username*password*) ;;
-    *) printf '  (needs username AND password)\n' ;;
+    *) printf '  (needs "<server>.username" and "<server>.password", keyed by spec.deploymentTarget.server)\n' ;;
   esac
 else
   printf '  secret %s is MISSING\n' "${SECRET}"
   printf '  create it with:\n'
-  printf '    oc create secret generic %s -n %s --from-literal=username=... --from-literal=password=...\n' "${SECRET}" "${NAMESPACE}"
+  printf '    oc create secret generic %s -n %s --from-literal="<server>.username"=... --from-literal="<server>.password"=...\n' "${SECRET}" "${NAMESPACE}"
 fi
 
 say "controller"

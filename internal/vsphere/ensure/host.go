@@ -56,7 +56,7 @@ type HostSpec struct {
 // EnsureHost adds a nested ESXi host to a cluster, or as a standalone host when
 // no cluster is given.
 //
-// This operation mutates the leased infrastructure, so it validates its inputs
+// This operation mutates the hosting infrastructure, so it validates its inputs
 // before touching anything: an empty address would be interpreted by vSphere as
 // "add the local host", which is never what CI wants.
 func EnsureHost(ctx context.Context, rt soap.RoundTripper, f *find.Finder, spec HostSpec) (bool, error) {

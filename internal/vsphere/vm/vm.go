@@ -69,31 +69,40 @@ type CloneSpec struct {
 	// Owner is written to the VM's annotation so teardown can prove it owns the
 	// object before destroying it (design §5.3, §13.6).
 	Owner string
-	// Lease is the Lease the environment was scoped to, written beside the owner
-	// so the GC sweep can prove that scope is gone without guessing the lease
-	// name from the environment name (design §14.6).
+	// Lease is the Lease the environment was handed, written beside the owner as
+	// provenance only (design §13.3).
 	Lease string
+	// JobNamespace is the ci-op namespace the environment belongs to, written so
+	// the GC sweep can prove that namespace is gone (design §14.6).
+	JobNamespace string
 }
 
 // OwnerAnnotation carries the owning environment's name on every VM we create.
 const OwnerAnnotation = "nested.openshift.io/owner"
 
-// LeaseAnnotation carries the name of the Lease the environment was scoped to.
-// The sweep needs it: in CI a Lease is named from LEASED_RESOURCE, not after the
-// environment, so the owner name is not a statement about the lease at all.
+// LeaseAnnotation carries the name of the Lease the environment was handed. It
+// is provenance for a human; nothing reads it.
 const LeaseAnnotation = "nested.openshift.io/lease"
 
-// annotations renders the ownership pair as the VM's annotation: one "key=value"
-// line each, which is the form ownerOf and the sweep read back. An empty value is
-// left out rather than written blank, so "not set" and "set to empty" stay the
-// same thing.
-func annotations(owner, lease string) string {
-	lines := make([]string, 0, 2)
+// JobNamespaceAnnotation carries the ci-op namespace the environment belongs to.
+// The sweep needs it: the environment's own name is not a statement about the job
+// that created it, so the namespace recorded here is the second gate (§14.6).
+const JobNamespaceAnnotation = "nested.openshift.io/job-namespace"
+
+// annotations renders the ownership annotations as the VM's annotation: one
+// "key=value" line each, which is the form ownershipOf and the sweep read back.
+// An empty value is left out rather than written blank, so "not set" and "set to
+// empty" stay the same thing.
+func annotations(owner, lease, jobNamespace string) string {
+	lines := make([]string, 0, 3)
 	if owner != "" {
 		lines = append(lines, OwnerAnnotation+"="+owner)
 	}
 	if lease != "" {
 		lines = append(lines, LeaseAnnotation+"="+lease)
+	}
+	if jobNamespace != "" {
+		lines = append(lines, JobNamespaceAnnotation+"="+jobNamespace)
 	}
 	return strings.Join(lines, "\n")
 }
@@ -172,9 +181,9 @@ func CloneFromTemplate(ctx context.Context, f *find.Finder, spec CloneSpec) (*ob
 
 	// The clone does not reliably carry the annotation (vcsim drops it, and an
 	// older vCenter can too), and teardown depends on it, so set it explicitly.
-	if spec.Owner != "" || spec.Lease != "" {
+	if a := annotations(spec.Owner, spec.Lease, spec.JobNamespace); a != "" {
 		task, err := created.Reconfigure(ctx, vimtypes.VirtualMachineConfigSpec{
-			Annotation: annotations(spec.Owner, spec.Lease),
+			Annotation: a,
 		})
 		if err != nil {
 			return nil, false, fmt.Errorf("vm: set owner annotation on %q: %w", spec.Name, err)
@@ -230,9 +239,7 @@ func buildCloneSpec(ctx context.Context, f *find.Finder, spec CloneSpec) (vimtyp
 	}
 
 	config := configSpec(spec)
-	if spec.Owner != "" || spec.Lease != "" {
-		config.Annotation = annotations(spec.Owner, spec.Lease)
-	}
+	config.Annotation = annotations(spec.Owner, spec.Lease, spec.JobNamespace)
 	if nics, err := nicChanges(ctx, f, spec); err != nil {
 		return vimtypes.VirtualMachineCloneSpec{}, err
 	} else {
@@ -308,14 +315,15 @@ func diskResizeChange(ctx context.Context, f *find.Finder, spec CloneSpec) (*vim
 	return nil, nil
 }
 
-// Ownership is what a VM says about itself: which environment created it and
-// which Lease that environment was scoped to.
+// Ownership is what a VM says about itself: which environment created it, which
+// Lease that environment was handed, and which job namespace it belongs to.
 type Ownership struct {
-	Owner string
-	Lease string
+	Owner        string
+	Lease        string
+	JobNamespace string
 }
 
-// ownershipOf reads both ownership annotations off a VM in one round trip.
+// ownershipOf reads every ownership annotation off a VM in one round trip.
 func ownershipOf(ctx context.Context, vmObj *object.VirtualMachine) (Ownership, error) {
 	var props mo.VirtualMachine
 	if err := vmObj.Properties(ctx, vmObj.Reference(), []string{"config.annotation"}, &props); err != nil {
@@ -333,6 +341,9 @@ func ownershipOf(ctx context.Context, vmObj *object.VirtualMachine) (Ownership, 
 		if v, ok := strings.CutPrefix(line, LeaseAnnotation+"="); ok {
 			got.Lease = strings.TrimSpace(v)
 		}
+		if v, ok := strings.CutPrefix(line, JobNamespaceAnnotation+"="); ok {
+			got.JobNamespace = strings.TrimSpace(v)
+		}
 	}
 	return got, nil
 }
@@ -343,8 +354,8 @@ func OwnerOf(ctx context.Context, vmObj *object.VirtualMachine) (string, error) 
 	return got.Owner, err
 }
 
-// OwnershipOf exposes both annotations, for the GC sweep: it needs the lease the
-// scope came from, not only which environment claimed the VM.
+// OwnershipOf exposes every annotation, for the GC sweep: it needs the job
+// namespace the VMs record, not only which environment claimed them.
 func OwnershipOf(ctx context.Context, vmObj *object.VirtualMachine) (Ownership, error) {
 	return ownershipOf(ctx, vmObj)
 }

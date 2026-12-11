@@ -106,7 +106,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 		// The budget bounds the pass, not just its start: an appliance download can
 		// run for as long as the fetch allows, and a pass that outlives the deadline
-		// would keep holding the lease after the environment has already failed.
+		// would keep holding a vCenter session after the environment has already failed.
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithDeadline(ctx, deadline(&env))
 		defer cancel()
@@ -116,6 +116,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		Datacenters: int32(len(top.Datacenters)),
 		Clusters:    int32(len(top.Clusters)),
 		Hosts:       int32(len(top.Hosts)),
+	}
+	// spec.lease is provenance only: recorded where a human looks for it, and
+	// read by nothing. The operator places from spec.deploymentTarget alone
+	// (design §13.3).
+	if env.Spec.Lease.Name != "" {
+		env.Status.LeaseRef = &v1alpha1.LeaseReference{
+			Name:      env.Spec.Lease.Name,
+			Namespace: env.Spec.Lease.Namespace,
+		}
 	}
 
 	results := make([]Result, 0, len(r.Phases))
@@ -176,7 +185,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	env.Status.LastSyncTime = &metav1.Time{Time: r.now()}
 
 	// A Ready environment is still re-checked: without this, drift, a deleted
-	// VM or an expired lease is never noticed.
+	// VM is never noticed.
 	return r.requeueAfter(ctx, minimumRequeue(results, pollInterval), &env, statusBase)
 }
 

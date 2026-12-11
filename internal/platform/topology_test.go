@@ -33,8 +33,11 @@ func env() *v1alpha1.NestedEnvironment {
 	return &v1alpha1.NestedEnvironment{
 		ObjectMeta: metav1.ObjectMeta{Name: "ci-op-abc-12345", Namespace: "vsphere-infra-helpers"},
 		Spec: v1alpha1.NestedEnvironmentSpec{
-			Lease:             v1alpha1.LeaseReference{Name: "lease-1"},
 			CredentialsSecret: corev1.LocalObjectReference{Name: "nested-vcenter"},
+			DeploymentTarget: v1alpha1.DeploymentTarget{
+				Server: "vc", Datacenter: "wldn-130-DC", ComputeCluster: "wldn-130-cl01",
+				Datastore: "wldn-130-cl01-vsan01", Networks: []string{"ci-vlan-981"},
+			},
 			Media: v1alpha1.MediaSpec{
 				ESXi:    v1alpha1.OVFSource{OVFURL: "http://ova.example.com/esxi.ova", Version: "7.0u3q"},
 				VCenter: v1alpha1.OVFSource{OVFURL: "http://ova.example.com/vcsa.ova", Version: "8.0u2c"},
@@ -222,7 +225,11 @@ func TestDeriveRejectsInvalidSpec(t *testing.T) {
 		}, `hosts[2] "esxi-a2": effective sizing.diskGiB must be positive, got 0`},
 		{"timeout too small", func(e *v1alpha1.NestedEnvironment) { e.Spec.TimeoutSeconds = i32(5) }, "timeoutSeconds"},
 		{"unknown datastore sharing", func(e *v1alpha1.NestedEnvironment) { e.Spec.DatastoreSharing = "Sometimes" }, "datastoreSharing"},
-		{"missing lease name", func(e *v1alpha1.NestedEnvironment) { e.Spec.Lease.Name = "" }, "lease.name"},
+		{"missing server", func(e *v1alpha1.NestedEnvironment) { e.Spec.DeploymentTarget.Server = "" }, "deploymentTarget.server"},
+		{"missing datacenter", func(e *v1alpha1.NestedEnvironment) { e.Spec.DeploymentTarget.Datacenter = "" }, "deploymentTarget.datacenter"},
+		{"missing compute cluster", func(e *v1alpha1.NestedEnvironment) { e.Spec.DeploymentTarget.ComputeCluster = "" }, "deploymentTarget.computeCluster"},
+		{"missing datastore", func(e *v1alpha1.NestedEnvironment) { e.Spec.DeploymentTarget.Datastore = "" }, "deploymentTarget.datastore"},
+		{"no networks", func(e *v1alpha1.NestedEnvironment) { e.Spec.DeploymentTarget.Networks = nil }, "deploymentTarget.networks"},
 		{"missing credentials secret", func(e *v1alpha1.NestedEnvironment) { e.Spec.CredentialsSecret.Name = "" }, "credentialsSecret"},
 	}
 	for _, tc := range cases {

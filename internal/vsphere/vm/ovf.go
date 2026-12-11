@@ -63,9 +63,12 @@ type OVFSpec struct {
 	Networks []string
 	// Owner is written to the VM annotation so teardown can prove ownership.
 	Owner string
-	// Lease is the Lease the environment was scoped to, written beside the owner
-	// so the GC sweep can prove the scope is gone (design §14.6).
+	// Lease is the Lease the environment was handed, written beside the owner as
+	// provenance only (design §13.3).
 	Lease string
+	// JobNamespace is the ci-op namespace the environment belongs to, written so
+	// the GC sweep can prove that namespace is gone (design §14.6).
+	JobNamespace string
 	// HTTPClient fetches the descriptor; nil uses a bounded default.
 	HTTPClient *http.Client
 }
@@ -173,7 +176,7 @@ func DeployFromOvf(ctx context.Context, c *vim25.Client, f *find.Finder, spec OV
 		Name:             &name,
 		DiskProvisioning: "thin",
 		Deployment:       spec.DeploymentOption,
-		Annotation:       annotations(spec.Owner, spec.Lease),
+		Annotation:       annotations(spec.Owner, spec.Lease, spec.JobNamespace),
 		PowerOn:          false,
 		InjectOvfEnv:     false,
 		MarkAsTemplate:   false,
@@ -231,9 +234,10 @@ func DeployFromOvf(ctx context.Context, c *vim25.Client, f *find.Finder, spec OV
 	// depend on them, so repair them if the appliance came out unowned rather
 	// than leaving a VM nobody can delete.
 	if spec.Owner != "" {
-		if got, ownerErr := ownershipOf(ctx, deployed); ownerErr == nil && (got.Owner != spec.Owner || got.Lease != spec.Lease) {
+		if got, ownerErr := ownershipOf(ctx, deployed); ownerErr == nil &&
+			(got.Owner != spec.Owner || got.Lease != spec.Lease || got.JobNamespace != spec.JobNamespace) {
 			task, err := deployed.Reconfigure(ctx, vimtypes.VirtualMachineConfigSpec{
-				Annotation: annotations(spec.Owner, spec.Lease),
+				Annotation: annotations(spec.Owner, spec.Lease, spec.JobNamespace),
 			})
 			if err != nil {
 				return nil, false, fmt.Errorf("ovf: set owner annotation on %q: %w", spec.Name, err)

@@ -40,6 +40,10 @@ func full() *NestedEnvironment {
 		Spec: NestedEnvironmentSpec{
 			Lease:             LeaseReference{Name: "lease-1", Namespace: "vsphere-infra-helpers"},
 			CredentialsSecret: corev1.LocalObjectReference{Name: "nested-vcenter"},
+			DeploymentTarget: DeploymentTarget{
+				Server: "vc.example.com", Datacenter: "DC0", ComputeCluster: "DC0_C0",
+				Datastore: "LocalDS_0", Networks: []string{"DC0_DVPG0"},
+			},
 			Media: MediaSpec{
 				ESXi:    OVFSource{OVFURL: "http://ova-host/ESXi.ova", Version: "7.0u3q"},
 				VCenter: OVFSource{OVFURL: "http://ova-host/VCSA.ova", Version: "8.0u2c"},
@@ -65,8 +69,8 @@ func full() *NestedEnvironment {
 			Objects: []ObservedObject{{
 				Kind: "VirtualMachine", Name: "ns-abc-1", ManagedObjectID: "vm-123", Deadline: &now,
 			}},
-			VCenter:     &ObservedVCenter{Server: "s", Address: "1.2.3.4", CACert: "pem"},
-			LeaseExpiry: &now,
+			VCenter:  &ObservedVCenter{Server: "s", Address: "1.2.3.4", CACert: "pem"},
+			LeaseRef: &LeaseReference{Name: "lease-1", Namespace: "vsphere-infra-helpers"},
 		},
 	}
 }
@@ -82,17 +86,18 @@ func TestJSONTags(t *testing.T) {
 
 	for _, want := range []string{
 		`"lease"`, `"credentialsSecret"`, `"media"`, `"esxi"`, `"vcenter"`, `"ovfURL"`,
+		`"deploymentTarget"`, `"computeCluster"`, `"datastore"`,
 		`"sizing"`, `"cpus"`, `"memoryMiB"`, `"diskGiB"`, `"hosts"`, `"failureDomain"`,
 		`"datastoreSharing"`, `"timeoutSeconds"`,
 		`"failureDomains"`, `"networks"`,
-		`"lastSyncTime"`, `"managedObjectID"`, `"leaseExpiry"`, `"observedGeneration"`,
+		`"lastSyncTime"`, `"managedObjectID"`, `"leaseRef"`, `"observedGeneration"`,
 		`"objects"`, `"topology"`, `"address"`, `"domain"`, `"deploymentOption"`,
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("marshalled object is missing %s", want)
 		}
 	}
-	for _, unwanted := range []string{`"phase"`, `"vcenterVersion"`, `"vcenters"`, `"credentialsSecretRef"`, `"leaseRef"`, `"hostsPerFailureDomain"`} {
+	for _, unwanted := range []string{`"phase"`, `"vcenterVersion"`, `"vcenters"`, `"credentialsSecretRef"`, `"leaseExpiry"`, `"hostsPerFailureDomain"`} {
 		if strings.Contains(got, unwanted) {
 			t.Errorf("marshalled object still contains %s", unwanted)
 		}
@@ -213,5 +218,9 @@ func TestDeepCopyIsIndependent(t *testing.T) {
 	out.Status.Objects[0].ManagedObjectID = "changed"
 	if in.Status.Objects[0].ManagedObjectID == "changed" {
 		t.Fatal("DeepCopy shares status.objects with the original")
+	}
+	out.Spec.DeploymentTarget.Networks[0] = "changed"
+	if in.Spec.DeploymentTarget.Networks[0] == "changed" {
+		t.Fatal("DeepCopy shares spec.deploymentTarget.networks with the original")
 	}
 }

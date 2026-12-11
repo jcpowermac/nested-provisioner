@@ -57,8 +57,11 @@ func newEnv() *v1alpha1.NestedEnvironment {
 			CreationTimestamp: metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)),
 		},
 		Spec: v1alpha1.NestedEnvironmentSpec{
-			Lease:             v1alpha1.LeaseReference{Name: "lease-1"},
 			CredentialsSecret: corev1.LocalObjectReference{Name: "nested-vcenter"},
+			DeploymentTarget: v1alpha1.DeploymentTarget{
+				Server: "vc", Datacenter: "wldn-130-DC", ComputeCluster: "wldn-130-cl01",
+				Datastore: "wldn-130-cl01-vsan01", Networks: []string{"ci-vlan-981"},
+			},
 			Media: v1alpha1.MediaSpec{
 				ESXi:    v1alpha1.OVFSource{OVFURL: "http://ova/esxi.ova"},
 				VCenter: v1alpha1.OVFSource{OVFURL: "http://ova/vcsa.ova"},
@@ -193,6 +196,40 @@ func TestReconcileBecomesReady(t *testing.T) {
 	}
 	if got.Status.Topology.Hosts != 2 || got.Status.Topology.Datacenters != 1 {
 		t.Errorf("status.topology = %+v, want 1 datacenter and 2 hosts", got.Status.Topology)
+	}
+}
+
+// spec.lease is provenance: when it is set it is recorded in status.leaseRef, and
+// when it is absent the environment reconciles exactly the same way.
+func TestReconcileRecordsTheLeaseAsProvenance(t *testing.T) {
+	withLease := newEnv()
+	withLease.Spec.Lease = v1alpha1.LeaseReference{Name: "lease-1", Namespace: "vsphere-infra-helpers"}
+
+	none := newEnv()
+	none.Name = "ci-op-abc-2"
+	none.Spec.Hosts = []v1alpha1.Host{{Name: "ci-op-abc-2-1", FailureDomain: "zone-1"}}
+
+	p := &stubPhase{name: "media", done: true}
+	r, c := newReconciler(t, []Phase{p}, withLease, none)
+
+	reconcile(t, r, withLease.Name)
+	reconcile(t, r, none.Name)
+
+	got := get(t, c, withLease.Name)
+	if got.Status.LeaseRef == nil || got.Status.LeaseRef.Name != "lease-1" ||
+		got.Status.LeaseRef.Namespace != "vsphere-infra-helpers" {
+		t.Errorf("status.leaseRef = %+v, want the lease the spec named", got.Status.LeaseRef)
+	}
+	if cond := condition(got, v1alpha1.ConditionReady); cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Errorf("Ready condition = %+v, want True with a lease", cond)
+	}
+
+	bare := get(t, c, none.Name)
+	if bare.Status.LeaseRef != nil {
+		t.Errorf("status.leaseRef = %+v for an environment with no lease", bare.Status.LeaseRef)
+	}
+	if cond := condition(bare, v1alpha1.ConditionReady); cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Errorf("Ready condition = %+v, want True without a lease", cond)
 	}
 }
 

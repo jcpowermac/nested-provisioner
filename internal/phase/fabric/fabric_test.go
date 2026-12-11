@@ -36,8 +36,11 @@ func env() (*v1alpha1.NestedEnvironment, *platform.Topology) {
 	e := &v1alpha1.NestedEnvironment{
 		ObjectMeta: metav1.ObjectMeta{Name: "ci-op-abc-1", Namespace: "vsphere-infra-helpers"},
 		Spec: v1alpha1.NestedEnvironmentSpec{
-			Lease:             v1alpha1.LeaseReference{Name: "lease-1"},
 			CredentialsSecret: corev1.LocalObjectReference{Name: "nested-vcenter"},
+			DeploymentTarget: v1alpha1.DeploymentTarget{
+				Server: "vc", Datacenter: "wldn-130-DC", ComputeCluster: "wldn-130-cl01",
+				Datastore: "wldn-130-cl01-vsan01", Networks: []string{"ci-vlan-981"},
+			},
 			Media: v1alpha1.MediaSpec{
 				ESXi:    v1alpha1.OVFSource{OVFURL: "http://ova/esxi.ova"},
 				VCenter: v1alpha1.OVFSource{OVFURL: "http://ova/vcsa.ova"},

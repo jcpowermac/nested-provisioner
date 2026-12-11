@@ -10,15 +10,14 @@ Read [`../docs/api.md`](../docs/api.md) for the field reference and [`../docs/de
 
 ### What it needs before it can become `Ready`
 
-1. **The CRD and the manager.** `make deploy-local` does both, and prints whether the two inputs below
-   exist (`../docs/developing.md`).
-2. **The Lease.** Created by `vsphere-capacity-manager` in the same namespace — not by you and not by
-   this example. Without the CRD installed on the cluster, reading the Lease is a hard error rather
-   than a transient one; without a Lease object the environment waits with `Ready=False` and reason
-   `preflight/LeasePending`, requeuing — a wait, not a `Degraded`.
-3. **The credential Secret.** Included in the example with placeholders. It holds `username` and
-   `password` for the **hosting** vCenter — the one the Lease places the appliances in — not the nested
-   vCenter this operator creates. Written by hand: no VSO, no CSI projection.
+1. **The CRD and the manager.** `make deploy-local` does both, and prints whether the input below
+   exists (`../docs/developing.md`).
+2. **The credential Secret.** Included in the example with placeholders. It holds `<server>.username`
+   and `<server>.password` for the **hosting** vCenter — the one `spec.deploymentTarget` names — not the
+   nested vCenter this operator creates. Written by hand: no VSO, no CSI projection.
+
+No Lease is needed: `spec.lease` is optional provenance, read from nowhere. The example environment
+becomes `Ready` with no `vsphere-capacity-manager` anywhere.
 
 The files are applied **into the controller's namespace** (`vsphere-infra-helpers`), never a `ci-op-*`
 namespace: those are TTL-reaped, and teardown would be reaped with them.
@@ -28,12 +27,12 @@ namespace: those are TTL-reaped, and teardown would be reaped with them.
 oc apply -f examples/nestedenvironment.yaml
 ```
 
-### The Lease, for reference only
+### The Lease, when the job happens to hold one
 
-This is the shape the controller reads, shown as a comment so nobody applies it: the Lease is
-`vsphere-capacity-manager`'s object, and its `status` is written by that controller. Only `status.server`
-and `status.topology` (or `status.poolInfo[0].topology`) are read here; `spec.vcpus`, `spec.memory` and
-`spec.storage` are for other consumers and are ignored.
+Provenance only. The controller does **not** read this object — not for placement, not for credentials,
+not for capacity, not for teardown, not for the sweep — so the example environment needs no Lease at
+all. If the job has one, put its name in `spec.lease` and the operator copies it to `status.leaseRef` so
+a human can trace which lease was handed over. Shown as a comment so nobody applies it.
 
 ```yaml
 # apiVersion: vspherecapacitymanager.splat.io/v1
@@ -70,7 +69,7 @@ driven by the finalizer and the `nested.openshift.io/owner` label.
 ## Credentials
 
 The referenced Secret is read with **one credential pair per vCenter**, keyed by
-the server name the Lease reports, which is the shape the cluster's own
+`spec.deploymentTarget.server`, which is the shape the cluster's own
 `kube-system/vsphere-creds` uses:
 
 ```yaml
@@ -79,7 +78,6 @@ data:
   vcenter-130.ci.ibmc.devcluster.openshift.com.password: <base64>
 ```
 
-A secret with only a flat `username`/`password` no longer works: with more than one
+A secret with only a flat `username`/`password` does not work: with more than one
 vCenter in the secret there is no way to tell which pair is meant, so the operator
-requires the lease's server to name it. The server comes from `lease.status.server`;
-the CR does not name a vCenter.
+requires `spec.deploymentTarget.server` to name it.

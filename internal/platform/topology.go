@@ -182,8 +182,20 @@ func Validate(env *v1alpha1.NestedEnvironment) error {
 	if strings.TrimSpace(env.Name) == "" {
 		return fmt.Errorf("metadata.name is required (the step sets it to CLUSTER_NAME, which prefixes host names)")
 	}
-	if strings.TrimSpace(spec.Lease.Name) == "" {
-		return fmt.Errorf("lease.name is required")
+	if strings.TrimSpace(spec.DeploymentTarget.Server) == "" {
+		return fmt.Errorf("deploymentTarget.server is required")
+	}
+	if strings.TrimSpace(spec.DeploymentTarget.Datacenter) == "" {
+		return fmt.Errorf("deploymentTarget.datacenter is required")
+	}
+	if strings.TrimSpace(spec.DeploymentTarget.ComputeCluster) == "" {
+		return fmt.Errorf("deploymentTarget.computeCluster is required")
+	}
+	if strings.TrimSpace(spec.DeploymentTarget.Datastore) == "" {
+		return fmt.Errorf("deploymentTarget.datastore is required")
+	}
+	if len(spec.DeploymentTarget.Networks) == 0 {
+		return fmt.Errorf("deploymentTarget.networks must list at least one network")
 	}
 	if strings.TrimSpace(spec.CredentialsSecret.Name) == "" {
 		return fmt.Errorf("credentialsSecret.name is required")

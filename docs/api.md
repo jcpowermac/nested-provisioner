@@ -33,17 +33,19 @@ status subresource, so an `oc apply` of the spec never races the controller's st
 
 Metadata-side, the controller adds a `nested.openshift.io/owner: <metadata.name>` label to every
 vSphere object it creates, and a finalizer; neither is part of the spec, and both are what teardown
-uses. The step also sets `nested.openshift.io/job-namespace` — informational, not read by the
-controller.
+uses. The step also sets the `nested.openshift.io/job-namespace` label; the controller copies it onto
+every VM it creates (as the `nested.openshift.io/job-namespace` annotation), because the GC sweep's
+second gate is "that namespace is gone" (design §14.6).
 
 ## `spec`
 
-Nine top-level fields.
+Ten top-level fields.
 
 | Field | Type | Required | Default | Validation | Meaning |
 |---|---|---|---|---|---|
-| `lease` | `LeaseReference` | yes | — | — | the `vspherecapacitymanager.splat.io/v1` `Lease` this environment is scoped to |
-| `credentialsSecret` | `corev1.LocalObjectReference` | yes | — | — | a Secret **in this object's namespace** with keys `username` and `password` for the *hosting* vCenter |
+| `deploymentTarget` | `DeploymentTarget` | yes | — | every field required | where the appliances and hosts are deployed: the *hosting* vCenter and inventory |
+| `credentialsSecret` | `corev1.LocalObjectReference` | yes | — | — | a Secret **in this object's namespace** with keys `<server>.username` and `<server>.password` for the *hosting* vCenter |
+| `lease` | `LeaseReference` | no | absent | — | the `vspherecapacitymanager.splat.io/v1` `Lease` this environment was handed. **Provenance only**: recorded in `status.leaseRef`, read by nothing |
 | `media` | `MediaSpec` | yes | — | — | which ESXi and vCenter builds to deploy |
 | `vcenter` | `VCenterOptions` | no | see below | — | nested vCenter appliance options |
 | `sizing` | `Sizing` | yes | — | — | default hardware for every nested ESXi host |
@@ -56,11 +58,14 @@ Nine top-level fields.
 
 | Field | Type | Required | Default | Validation | Meaning |
 |---|---|---|---|---|---|
-| `name` | `string` | yes | — | `minLength: 1` | the Lease's name |
-| `namespace` | `string` | no | the CR's own namespace | — | the Lease's namespace; read-time fallback, not defaulted into the object |
+| `name` | `string` | no | `""` | `minLength: 1` when set | the Lease's name |
+| `namespace` | `string` | no | `""` | — | the Lease's namespace, recorded as given |
 
-The Lease is read on every pass and is the authority for *where the appliances go*; the controller does
-not trust the spec for scope. See [What the Lease provides](#what-the-lease-provides).
+**Optional, and read by nothing.** The operator does not fetch the `Lease` object: not for placement,
+not for credentials, not for capacity, not for gating, not for teardown, and not for the sweep. When
+the field is set it is copied to `status.leaseRef` so a human can trace which lease was handed over.
+An environment with no `lease` provisions exactly like one with it — which is what lets this operator
+run outside vsphere-capacity-manager.
 
 ### `credentialsSecret`
 
@@ -71,6 +76,33 @@ projection), which is why an auth failure surfaces as `Degraded` rather than bei
 The CRD schema makes `name` optional (`default: ""`) because that is how Kubernetes defines
 `LocalObjectReference`; the controller's `platform.Validate` rejects an empty name, so an applied
 `credentialsSecret: {}` is created and then reported `Degraded` with reason `InvalidSpec`.
+
+### `deploymentTarget` (`DeploymentTarget`)
+
+| Field | Type | Required | Default | Validation | Meaning |
+|---|---|---|---|---|---|
+| `server` | `string` | yes | — | `minLength: 1` | the hosting vCenter. Also selects the credential pair |
+| `datacenter` | `string` | yes | — | `minLength: 1` | the datacenter basename to place the appliances in |
+| `computeCluster` | `string` | yes | — | `minLength: 1` | the compute cluster basename |
+| `datastore` | `string` | yes | — | `minLength: 1` | the datastore basename |
+| `networks` | `[]string` | yes | — | `minItems: 1`, `listType: set` | portgroup basenames to attach to, in NIC order |
+
+It is the **whole truth about placement**, and there is nothing to narrow it: the CR names the vCenter,
+datacenter, cluster, datastore and portgroups, and `vsphere.ResolveFor` builds the connection target
+from exactly those, reading only the credential Secret. No `Lease` participates.
+
+Paths are accepted and reduced to their basename (`/DC0/host/DC0_C0` → `DC0_C0`). `networks` keeps the
+order given, because the clone maps the list onto the appliance's NICs positionally.
+
+`server` is also the credential selector: the Secret is keyed by `vsphere.CredentialKey(server)` — the
+spelling without scheme, userinfo or path — so `https://vc.example.com/sdk` reads
+`vc.example.com.username`. Any userinfo in the spelling is stripped from the connection URL before
+connecting, because govmomi prefers URL credentials over `Username`/`Password` and would otherwise
+bypass the Secret.
+
+`spec.failureDomains` is **not** the deployment target: those describe the datacenter, cluster and
+portgroups this operator creates *inside* the nested vCenter, which does not exist yet when the
+appliances are deployed.
 
 ### `media` (`MediaSpec`)
 
@@ -172,23 +204,16 @@ appliance VM and the fabric step finds it **by size** — it asks vSphere for a 
 `EnsureDatastores`). A value close to the appliance's boot-disk sizes would make that selection
 ambiguous, so the schema refuses anything under 20 GiB.
 
-## What the Lease provides
+## What the operator reads from vSphere
 
-Read from `vspherecapacitymanager.splat.io/v1` `Lease` `status`, and only these: `server` (the hosting
-vCenter), and from `status.topology` (or the first `status.poolInfo[0].topology` entry) `datacenter`,
-`computeCluster`, `datastore` and `networks`. Inventory paths are reduced to their base name.
+`spec.deploymentTarget` is the *hosting* placement; the datacenter and cluster in
+`spec.failureDomains[]` are the ones this operator creates **inside** the nested vCenter, which does not
+exist yet when the appliances are cloned. Conflating the two is the most common misreading of this API.
 
-The Lease is **placement plus permission to deploy**. It no longer sets CPU, memory or disk — those are
-`spec.sizing` and `spec.hosts[]`, because the hosts and their hardware are what the job asks for, and two
-hosts in one domain may differ in size (design §13.3). The Lease CRD still carries `spec.vcpus`,
-`spec.memory` and `spec.storage` for other consumers; this controller reads none of them. The Lease's
-placement is the *hosting* placement; the datacenter and cluster in `spec.failureDomains[]` are the ones
-this operator creates **inside** the nested vCenter, which does not exist yet when the appliances are
-cloned. Conflating the two is the most common misreading of this API.
-
-A Lease that has not been fulfilled yet is `ErrLeasePending` — `Ready=False`, `Progressing=True`, reason
-`preflight/LeasePending`, requeued — a wait, not a failure. A Lease that resolves but names no datacenter
-is `Degraded` with reason `preflight/LeaseInvalid`.
+Preflight proves the target before anything is cloned: the vCenter answers and authenticates, and the
+named datacenter, compute cluster, datastore and networks exist, each reported by path
+(`preflight/DatacenterMissing`, `ClusterMissing`, `DatastoreMissing`, `NetworkMissing`). Nothing about
+capacity, cpu, memory or storage is read from anywhere: hardware is `spec.sizing` and `spec.hosts[]`.
 
 ## `status`
 
@@ -202,7 +227,7 @@ Seven top-level fields. Written only through the status subresource; only the co
 | `topology` | `ObservedTopology` | each pass with a valid spec | observed counts: `datacenters`, `clusters`, `hosts` — derived from `spec`, never configured there. `datacenters` counts *distinct* values; `clusters` counts one per failure domain, so two failure domains sharing one cluster report `2`; `hosts` counts hosts |
 | `objects` | `[]ObservedObject` | each pass, merged | an observation log of the vSphere objects this environment owns. Not an ownership record — that is the owner label plus the finalizer |
 | `vcenter` | `*ObservedVCenter` | the vcenter phase | the nested vCenter the installer talks to |
-| `leaseExpiry` | `*metav1.Time` | **nothing** | declared as "the referenced Lease's expiry, copied for convenience"; the controller does not populate it, and the Lease as read here has no expiry field to copy. Do not depend on it |
+| `leaseRef` | `*LeaseReference` | any pass where `spec.lease.name` is set | the Lease this environment was handed, recorded as provenance. Nothing reads it back |
 
 ### `conditions`
 
@@ -226,13 +251,12 @@ environment.
 |---|---|---|
 | `preflight/OVFUnreachable` | Progressing (transient, retried every 30s) | an OVF URL did not answer: 5xx, DNS, refused, TLS or a timeout |
 | `preflight/OVFNotFound` | Degraded | an OVF URL answered 4xx, which waiting will not fix |
-| `preflight/LeasePending` | Progressing (transient, retried every 30s) | the Lease exists but has not been fulfilled |
-| `preflight/LeaseInvalid` | Progressing (transient) when the Lease cannot be read yet; Degraded when it names no datacenter | the Lease is unreadable, has unusable credentials or Secret, or gives no placement |
-| `preflight/VCenterUnreachable` | Degraded | the hosting vCenter did not answer, or rejected the credentials. The cached session is dropped so the next pass authenticates again |
-| `preflight/DatacenterMissing` | Degraded | the leased datacenter does not exist |
-| `preflight/ClusterMissing` | Degraded | the leased cluster does not exist in that datacenter |
-| `preflight/DatastoreMissing` | Degraded | the leased datastore does not exist |
-| `preflight/NetworkMissing` | Degraded | a leased portgroup does not exist |
+| `preflight/VCenterUnreachable` | Degraded, or Progressing (transient) when the credential Secret cannot be read yet | the hosting vCenter did not answer or rejected the credentials. The cached session is dropped so the next pass authenticates again |
+| `preflight/CredentialsMissing` | Degraded | the credential Secret exists but has no `<server>.username`/`<server>.password` pair for `spec.deploymentTarget.server`: a misspelled server or a missing key, which waiting cannot fix |
+| `preflight/DatacenterMissing` | Degraded | `spec.deploymentTarget.datacenter` does not exist |
+| `preflight/ClusterMissing` | Degraded | `spec.deploymentTarget.computeCluster` does not exist in that datacenter |
+| `preflight/DatastoreMissing` | Degraded | `spec.deploymentTarget.datastore` does not exist |
+| `preflight/NetworkMissing` | Degraded | a `spec.deploymentTarget.networks` entry does not exist |
 | `vms` / `vcenter` / `fabric` | Progressing | that phase is converging and did not name a more specific check |
 | `PhaseFailed` | Degraded | a phase failed without naming its check |
 | `InvalidSpec` | Degraded | `platform.Validate` rejected the spec; the message names the field |
@@ -286,14 +310,14 @@ sufficient. `status.vcenter` is absent until the appliance's API answers.
 ## Not implemented
 
 Listed so nobody codes against them: `datastoreSharing` (validated, no effect — one VMFS datastore per
-host), `status.leaseExpiry`, `status.objects[].deadline`, non-ESXi datastores (no NFS anywhere in the
-code, despite the Ansible's NFS options), and OVF import from a content-library path — `media.*.ovfURL`
-must be `http`/`https`, so the godoc's "or as a content library item path" is wider than the code.
+host), `status.objects[].deadline`, non-ESXi datastores (no NFS anywhere in the code, despite the
+Ansible's NFS options), and OVF import from a content-library path — `media.*.ovfURL` must be
+`http`/`https`, so the godoc's "or as a content library item path" is wider than the code.
 
 ## Credentials
 
 The referenced Secret is read with **one credential pair per vCenter**, keyed by
-the server name the Lease reports, which is the shape the cluster's own
+`spec.deploymentTarget.server`, which is the shape the cluster's own
 `kube-system/vsphere-creds` uses:
 
 ```yaml
@@ -302,7 +326,7 @@ data:
   vcenter-130.ci.ibmc.devcluster.openshift.com.password: <base64>
 ```
 
-A secret with only a flat `username`/`password` no longer works: with more than one
+A secret with only a flat `username`/`password` does not work: with more than one
 vCenter in the secret there is no way to tell which pair is meant, so the operator
-requires the lease's server to name it. The server comes from `lease.status.server`;
-the CR does not name a vCenter.
+requires `spec.deploymentTarget.server` to name it. The sweep's Secret is the same
+shape, and its key set is also which vCenters the sweep scans (design §14.6).

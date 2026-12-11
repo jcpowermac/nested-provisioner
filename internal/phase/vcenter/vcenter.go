@@ -20,7 +20,6 @@ package vcenter
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -29,7 +28,6 @@ import (
 	"github.com/jcpowermac/nested-provisioner/api/v1alpha1"
 	"github.com/jcpowermac/nested-provisioner/internal/controller"
 	"github.com/jcpowermac/nested-provisioner/internal/platform"
-	"github.com/jcpowermac/nested-provisioner/internal/vsphere"
 )
 
 const (
@@ -84,11 +82,6 @@ func (p *Phase) Reconcile(ctx context.Context, env *v1alpha1.NestedEnvironment, 
 	appliance, err := p.provisioner.EnsureVCenter(ctx, env, top)
 	done(err)
 	if err != nil {
-		// A lease that has not been fulfilled yet is the job's problem, not a
-		// provisioning failure: requeue exactly as the vms phase does.
-		if errors.Is(err, vsphere.ErrLeasePending) {
-			return controller.Result{RequeueAfter: p.requeue}, nil
-		}
 		return controller.Result{}, fmt.Errorf("vcenter: %w", err)
 	}
 

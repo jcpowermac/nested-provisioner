@@ -16,7 +16,8 @@ limitations under the License.
 
 // Package deploy holds tests for the deployment manifest. There is no code
 // here: deploy.yaml is the deliverable, and these assertions are what keep it
-// honest (pinned image, namespaced RBAC, no cluster-wide grants).
+// honest (pinned image, namespaced RBAC except for one read-only namespace
+// existence check, no other cluster-scoped grant).
 package deploy
 
 import (
@@ -78,15 +79,44 @@ func TestManifestHasTheRequiredObjects(t *testing.T) {
 	}
 }
 
-// A ClusterRole would give one CI component the ability to read every job's
-// Secrets and Leases; the controller must work inside its own namespace.
-func TestManifestGrantsNothingClusterWide(t *testing.T) {
-	for _, forbidden := range []string{"ClusterRole", "ClusterRoleBinding"} {
-		for _, d := range docs(t) {
-			if d["kind"] == forbidden {
-				t.Errorf("deploy.yaml contains a %s; the controller must be namespaced (design §13.6)", forbidden)
+// The only cluster-scoped grant is the sweep's read-only namespace existence
+// check: a ClusterRole for anything else would give one CI component the ability
+// to read every job's Secrets (design §13.6, §14.6).
+func TestManifestHasExactlyOneClusterReadGrant(t *testing.T) {
+	var clusterRoles, clusterRoleBindings int
+	for _, d := range docs(t) {
+		switch d["kind"] {
+		case "ClusterRole":
+			clusterRoles++
+			raw, err := sigsyaml.Marshal(d)
+			if err != nil {
+				t.Fatalf("marshal clusterrole: %v", err)
 			}
+			var r rbacv1.ClusterRole
+			if err := sigsyaml.Unmarshal(raw, &r); err != nil {
+				t.Fatalf("unmarshal clusterrole: %v", err)
+			}
+			if len(r.Rules) != 1 {
+				t.Errorf("ClusterRole has %d rules, want exactly 1", len(r.Rules))
+			}
+			for _, rule := range r.Rules {
+				if len(rule.APIGroups) != 1 || rule.APIGroups[0] != "" {
+					t.Errorf("ClusterRole API groups = %v, want [\"\"]", rule.APIGroups)
+				}
+				if len(rule.Resources) != 1 || rule.Resources[0] != "namespaces" {
+					t.Errorf("ClusterRole resources = %v, want [namespaces]", rule.Resources)
+				}
+				if len(rule.Verbs) != 1 || rule.Verbs[0] != "get" {
+					t.Errorf("ClusterRole verbs = %v, want [get]", rule.Verbs)
+				}
+			}
+		case "ClusterRoleBinding":
+			clusterRoleBindings++
 		}
+	}
+	if clusterRoles != 1 || clusterRoleBindings != 1 {
+		t.Fatalf("deploy.yaml has %d ClusterRole(s) and %d ClusterRoleBinding(s), want one of each",
+			clusterRoles, clusterRoleBindings)
 	}
 }
 
@@ -109,7 +139,6 @@ func TestRoleHasTheVerbsTheReconcilerNeeds(t *testing.T) {
 		"nestedenvironments":            {"get", "list", "watch", "update", "patch"},
 		"nestedenvironments/status":     {"update", "patch"},
 		"nestedenvironments/finalizers": {"update"},
-		"leases":                        {"get"},
 		"secrets":                       {"get"},
 		"events":                        {"create"},
 	}

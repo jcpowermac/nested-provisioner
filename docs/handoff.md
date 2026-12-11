@@ -36,14 +36,19 @@ Everything is reachable from the laptop: API server, OVA host, vCenter.
 ```sh
 NS=vsphere-infra-helpers
 oc get crd nestedenvironments.nested.openshift.io                    # our CRD
-oc get crd leases.vspherecapacitymanager.splat.io                    # VCM's, installed so we can read Leases
+oc get crd leases.vspherecapacitymanager.splat.io                    # VCM's, installed for the old lease path (no longer read)
 oc get secret nested-vcenter -n $NS                                  # username/password from kube-system/vsphere-creds
-oc get lease.vspherecapacitymanager.splat.io lease-nested-test -n $NS # spec 16 vCPU/64GiB, status = the hosting topology above
+oc get lease.vspherecapacitymanager.splat.io lease-nested-test -n $NS # historical fixture: the operator no longer reads leases
 oc get nestedenv np-test-1 -n $NS                                    # the run that is stuck
 ```
 
 The Lease's `status` was written by hand (`oc patch --subresource=status`), because no capacity manager
 runs here. It needs `name`, `region`, `zone`, `server` and `topology` or the CRD rejects it.
+
+**The operator no longer reads that Lease, or any Lease.** Placement is `spec.deploymentTarget` (required,
+every field), and `spec.lease` is now optional provenance copied to `status.leaseRef` and read by
+nothing. The RBAC on leases is gone with it. A CR for this environment needs `deploymentTarget` set to
+the topology in the table above and no `lease` at all.
 
 ### How to run the controller here (no image, no registry)
 
@@ -116,10 +121,16 @@ Expect the first success to take 10-20 minutes: the ESXi OVA is 864 MB, download
 
 - **M3 remainder**: NFS mounts. `docs/design.md` Appendix A marks each row's status.
 - **M4** guest-ops certificates (`phase/certs` does not exist).
-- **M5** the GC sweep for leaked environments: implemented (`controller.Sweeper`, `--sweep-interval`),
-  and it only reclaims VMs that carry the `nested.openshift.io/lease` annotation. VMs created before
-  that annotation existed are not sweepable until they are re-created, which is the safe direction: an
-  unknown lease is not an absent one.
+- **M5** the GC sweep for leaked environments: implemented (`controller.Sweeper`, `--sweep-interval`).
+  It gates on two things — no `NestedEnvironment` of the owner's name, **and** the
+  `nested.openshift.io/job-namespace` namespace recorded on the VMs is gone — and it reads no Lease.
+  Inventory comes from the sweep credential Secret (`--sweep-credentials-secret`): its
+  `<vcenter>.username` key set is which vCenters are scanned, one connect each, then every datacenter,
+  then the `nested` folder in each. A datacenter without that folder is skipped quietly; **any
+  unscannable vCenter, datacenter or Namespace means the pass destroys nothing** and reports it.
+  VMs created before the job-namespace annotation existed are not sweepable — the safe direction.
+  The Namespace check needs the one cluster-scoped grant in `deploy.yaml` (`get` on `namespaces`); with
+  it absent the sweep reclaims nothing and says so on every pass rather than looking healthy.
 - **M6** the CI step (the `commands.sh` that creates the CR and waits) — does not exist. Nothing in
   `openshift/release` has been touched.
 - **A real Lease**: the one here is hand-written. `vsphere-capacity-manager` is not deployed anywhere in

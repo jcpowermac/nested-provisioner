@@ -29,7 +29,6 @@ import (
 	"github.com/vmware/govmomi/simulator"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -205,9 +204,10 @@ func TestProbeFallsBackToOneByteGet(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	_, vcenterURL := startVCSim(t)
-	kube, cache := fakeHosting(t, lease(vcenterURL, "DC0", "DC0_C0", "", nil), creds(hostOf(t, vcenterURL)))
+	kube, cache := fakeHosting(t, creds(hostOf(t, vcenterURL)))
 	p := New(srv.Client(), kube, cache)
 	e := env(srv.URL+"/esxi.ova", srv.URL+"/vcsa.ova")
+	targetOn(e, vcenterURL, "DC0", "DC0_C0", "LocalDS_0", nil)
 
 	res, err := p.Reconcile(context.Background(), e, &platform.Topology{Environment: e.Name})
 	if err != nil || !res.Done {
@@ -360,34 +360,16 @@ func startVCSim(t *testing.T) (*simulator.Model, string) {
 	return m, srv.URL.String()
 }
 
-func lease(server, datacenter, cluster, datastore string, networks []string) *unstructured.Unstructured {
-	l := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "vspherecapacitymanager.splat.io/v1",
-		"kind":       "Lease",
-		"metadata":   map[string]any{"name": "lease-1", "namespace": "vsphere-infra-helpers"},
-		"spec":       map[string]any{"vcpus": int64(16), "memory": int64(64)},
-		"status": map[string]any{
-			"server": server,
-			"topology": map[string]any{
-				"datacenter":     datacenter,
-				"computeCluster": cluster,
-				"datastore":      datastore,
-				"networks":       toAny(networks),
-			},
-		},
-	}}
-	l.SetGroupVersionKind(vsphere.LeaseGVK)
-	l.SetName("lease-1")
-	l.SetNamespace("vsphere-infra-helpers")
-	return l
-}
-
-func toAny(in []string) []any {
-	out := make([]any, len(in))
-	for i, v := range in {
-		out[i] = v
+// targetOn points the environment at one vCenter and its inventory. It is the only
+// statement of placement, so no Lease object exists in any of these tests.
+func targetOn(e *v1alpha1.NestedEnvironment, server, datacenter, cluster, datastore string, networks []string) {
+	e.Spec.DeploymentTarget = v1alpha1.DeploymentTarget{
+		Server:         server,
+		Datacenter:     datacenter,
+		ComputeCluster: cluster,
+		Datastore:      datastore,
+		Networks:       networks,
 	}
-	return out
 }
 
 // fakeHosting returns the client and cache the vCenter checks need, with the
@@ -429,14 +411,16 @@ func creds(server string) *corev1.Secret {
 	}
 }
 
-// The vCenter answers, authenticates, and has everything the Lease names.
-func TestReconcilePassesWhenTheLeasePlacementExists(t *testing.T) {
+// The vCenter answers, authenticates, and holds everything spec.deploymentTarget
+// names. No Lease exists: an environment without one preflights normally.
+func TestReconcilePassesWhenTheDeploymentTargetExists(t *testing.T) {
 	_, url := startVCSim(t)
-	p, e := hostingPhase(t, lease(url, "DC0", "DC0_C0", "LocalDS_0", []string{"DC0_DVPG0"}), creds(hostOf(t, url)))
+	p, e := hostingPhase(t, creds(hostOf(t, url)))
+	targetOn(e, url, "DC0", "DC0_C0", "LocalDS_0", []string{"DC0_DVPG0"})
 
 	res, err := p.Reconcile(context.Background(), e, &platform.Topology{Environment: e.Name})
 	if err != nil || !res.Done {
-		t.Fatalf("Reconcile = %+v, %v, want Done with the lease's objects present", res, err)
+		t.Fatalf("Reconcile = %+v, %v, want Done with the target's objects present", res, err)
 	}
 }
 
@@ -445,16 +429,23 @@ func TestReconcilePassesWhenTheLeasePlacementExists(t *testing.T) {
 // dropped so the next pass reconnects with the current Secret (design §14.8).
 func TestReconcileReportsAFailedAuthentication(t *testing.T) {
 	_, url := startVCSim(t)
-	kube, cache := fakeHosting(t, lease(url, "DC0", "DC0_C0", "", nil), creds(hostOf(t, url)))
-	cfg := vsphere.Config{URL: url, Username: "user", Password: "pass", Insecure: true}
-	c, err := cache.Get(context.Background(), cfg)
+	srv := ovfServer(t, map[string]int{"/esxi.ova": 200, "/vcsa.ova": 200})
+	e := env(srv.URL+"/esxi.ova", srv.URL+"/vcsa.ova")
+	targetOn(e, url, "DC0", "DC0_C0", "LocalDS_0", nil)
+	kube, cache := fakeHosting(t, creds(hostOf(t, url)))
+
+	// Prime the cache with exactly the connection the phase will resolve, then log
+	// it out: the session behind the cached client is dead.
+	target, err := vsphere.ResolveFor(context.Background(), kube, e)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	c, err := cache.Get(context.Background(), target.Config)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
 	c.Logout(context.Background())
 
-	srv := ovfServer(t, map[string]int{"/esxi.ova": 200, "/vcsa.ova": 200})
-	e := env(srv.URL+"/esxi.ova", srv.URL+"/vcsa.ova")
 	res, err := New(srv.Client(), kube, cache).Reconcile(context.Background(), e, &platform.Topology{Environment: e.Name})
 	if err == nil {
 		t.Fatalf("Reconcile accepted a client with no session: %+v", res)
@@ -470,10 +461,11 @@ func TestReconcileReportsAFailedAuthentication(t *testing.T) {
 	}
 }
 
-// The leasing vCenter not answering is the failure design §14.5 is about: it must
+// The hosting vCenter not answering is the failure design §14.5 is about: it must
 // be named, in seconds, not left at Ready=False.
 func TestReconcileReportsAnUnreachableVCenter(t *testing.T) {
-	p, e := hostingPhase(t, lease("https://127.0.0.1:1/sdk", "DC0", "DC0_C0", "", nil), creds(hostOf(t, "https://127.0.0.1:1/sdk")))
+	p, e := hostingPhase(t, creds("127.0.0.1:1"))
+	targetOn(e, "https://127.0.0.1:1/sdk", "DC0", "DC0_C0", "LocalDS_0", []string{"DC0_DVPG0"})
 
 	res, err := p.Reconcile(context.Background(), e, &platform.Topology{Environment: e.Name})
 	if err == nil {
@@ -489,7 +481,8 @@ func TestReconcileReportsAnUnreachableVCenter(t *testing.T) {
 
 func TestReconcileReportsAMissingDatacenter(t *testing.T) {
 	_, url := startVCSim(t)
-	p, e := hostingPhase(t, lease(url, "nested-does-not-exist", "DC0_C0", "", nil), creds(hostOf(t, url)))
+	p, e := hostingPhase(t, creds(hostOf(t, url)))
+	targetOn(e, url, "nested-does-not-exist", "DC0_C0", "LocalDS_0", nil)
 
 	res, err := p.Reconcile(context.Background(), e, &platform.Topology{Environment: e.Name})
 	if err == nil {
@@ -505,7 +498,8 @@ func TestReconcileReportsAMissingDatacenter(t *testing.T) {
 
 func TestReconcileReportsAMissingCluster(t *testing.T) {
 	_, url := startVCSim(t)
-	p, e := hostingPhase(t, lease(url, "DC0", "nested-cluster-0", "", nil), creds(hostOf(t, url)))
+	p, e := hostingPhase(t, creds(hostOf(t, url)))
+	targetOn(e, url, "DC0", "nested-cluster-0", "LocalDS_0", nil)
 
 	res, err := p.Reconcile(context.Background(), e, &platform.Topology{Environment: e.Name})
 	if err == nil {
@@ -521,7 +515,8 @@ func TestReconcileReportsAMissingCluster(t *testing.T) {
 
 func TestReconcileReportsAMissingDatastore(t *testing.T) {
 	_, url := startVCSim(t)
-	p, e := hostingPhase(t, lease(url, "DC0", "DC0_C0", "nested-ds-0", nil), creds(hostOf(t, url)))
+	p, e := hostingPhase(t, creds(hostOf(t, url)))
+	targetOn(e, url, "DC0", "DC0_C0", "nested-ds-0", nil)
 
 	res, err := p.Reconcile(context.Background(), e, &platform.Topology{Environment: e.Name})
 	if err == nil {
@@ -537,7 +532,8 @@ func TestReconcileReportsAMissingDatastore(t *testing.T) {
 
 func TestReconcileReportsAMissingNetwork(t *testing.T) {
 	_, url := startVCSim(t)
-	p, e := hostingPhase(t, lease(url, "DC0", "DC0_C0", "", []string{"ci-vlan-981"}), creds(hostOf(t, url)))
+	p, e := hostingPhase(t, creds(hostOf(t, url)))
+	targetOn(e, url, "DC0", "DC0_C0", "LocalDS_0", []string{"ci-vlan-981"})
 
 	res, err := p.Reconcile(context.Background(), e, &platform.Topology{Environment: e.Name})
 	if err == nil {
@@ -551,34 +547,49 @@ func TestReconcileReportsAMissingNetwork(t *testing.T) {
 	}
 }
 
-// An unfulfilled Lease is not a broken environment: it is a named, retried wait.
-func TestReconcileWaitsForAnUnfulfilledLease(t *testing.T) {
-	p, e := hostingPhase(t, lease("pending", "DC0", "DC0_C0", "", nil), creds(hostOf(t, "pending")))
+// A Secret that is not there yet can appear, so it is a named, retried wait and
+// not a phase error. There is no lease to wait for: nothing else gates the target.
+func TestReconcileWaitsForAMissingSecret(t *testing.T) {
+	_, url := startVCSim(t)
+	p, e := hostingPhase(t)
+	targetOn(e, url, "DC0", "DC0_C0", "LocalDS_0", nil)
 
 	res, err := p.Reconcile(context.Background(), e, &platform.Topology{Environment: e.Name})
 	if err != nil {
-		t.Fatalf("an unfulfilled lease must not be a phase error: %v", err)
+		t.Fatalf("a missing Secret must not be a phase error: %v", err)
 	}
 	if res.Done || res.RequeueAfter <= 0 {
 		t.Fatalf("Result = %+v, want a requeue", res)
 	}
-	if res.Reason != ReasonLeasePending {
-		t.Errorf("Reason = %q, want %q", res.Reason, ReasonLeasePending)
+	if res.Reason != ReasonVCenterUnreachable {
+		t.Errorf("Reason = %q, want %q", res.Reason, ReasonVCenterUnreachable)
+	}
+	if !strings.Contains(res.Message, "nested-vcenter") {
+		t.Errorf("message %q does not name the Secret", res.Message)
 	}
 }
 
-func TestReconcileReportsAMissingLease(t *testing.T) {
-	p, e := hostingPhase(t, creds(hostOf(t, "pending")))
+// A Secret that exists but holds no pair for spec.deploymentTarget.server is
+// terminal: a misspelled server or a missing key is not fixed by waiting, and
+// retrying would sit Ready=False/VCenterUnreachable and then report Timeout.
+func TestReconcileReportsAMissingCredentialPair(t *testing.T) {
+	_, url := startVCSim(t)
+	// The Secret carries a pair, just not the one the target's server selects.
+	p, e := hostingPhase(t, creds("some-other-vcenter.example.com"))
+	targetOn(e, url, "DC0", "DC0_C0", "LocalDS_0", nil)
 
 	res, err := p.Reconcile(context.Background(), e, &platform.Topology{Environment: e.Name})
-	if err != nil {
-		t.Fatalf("a missing lease must not be a phase error: %v", err)
+	if err == nil {
+		t.Fatalf("a Secret without the target's pair must be a phase error (Degraded), got %+v", res)
 	}
-	if res.Reason != ReasonLeaseInvalid {
-		t.Errorf("Reason = %q, want %q", res.Reason, ReasonLeaseInvalid)
+	if res.Reason != ReasonCredentialsMissing {
+		t.Errorf("Reason = %q, want %q", res.Reason, ReasonCredentialsMissing)
 	}
-	if !strings.Contains(res.Message, "lease-1") {
-		t.Errorf("message %q does not name the lease", res.Message)
+	if res.RequeueAfter != 0 {
+		t.Errorf("RequeueAfter = %v: a missing credential pair cannot clear on its own", res.RequeueAfter)
+	}
+	if !strings.Contains(res.Message, hostOf(t, url)+".username") {
+		t.Errorf("message %q does not name the key the Secret is missing", res.Message)
 	}
 }
 
@@ -593,6 +604,7 @@ func TestReconcilerReportsTheCheckThatFailed(t *testing.T) {
 		t.Fatalf("scheme: %v", err)
 	}
 	e := env("http://127.0.0.1:1/esxi.ova", "http://127.0.0.1:1/vcsa.ova")
+	targetOn(e, "https://127.0.0.1:1/sdk", "DC0", "DC0_C0", "LocalDS_0", []string{"DC0_DVPG0"})
 	e.CreationTimestamp = metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 	e.Spec.Hosts = []v1alpha1.Host{{Name: "ci-op-abc-1-1", FailureDomain: "zone-1"}}
 	e.Spec.Sizing = v1alpha1.Sizing{CPUs: 8, MemoryMiB: 16384, DiskGiB: 1024}

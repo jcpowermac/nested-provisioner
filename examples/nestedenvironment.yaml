@@ -6,9 +6,9 @@
 #
 # Field-by-field reference: docs/api.md. Design rationale: docs/design.md §13.3.
 # Before this object can become Ready it needs:
-#   - the Lease it names (created by vsphere-capacity-manager, not by this file — see examples/README.md)
 #   - the credential Secret below (replace the placeholders, or create your own and point at it)
-#   - the CRD, the manager, and network access to the OVA host and the leased vCenter
+#   - the CRD, the manager, and network access to the OVA host and the hosting vCenter
+# No Lease is needed: spec.lease is optional provenance, and the operator reads it from nowhere.
 apiVersion: nested.openshift.io/v1alpha1
 kind: NestedEnvironment
 metadata:
@@ -16,21 +16,31 @@ metadata:
   # VM (<name>-vcenter) and is the value of the nested.openshift.io/owner label on every object this
   # creates. Host names are declared by you, not derived from this.
   name: my-cluster-abc123
-  namespace: vsphere-infra-helpers   # the persistent namespace; the Lease is read from here by default
+  namespace: vsphere-infra-helpers   # the persistent namespace, never a ci-op-* one
   labels:
     nested.openshift.io/owner: my-cluster-abc123        # what teardown sweeps by; set by the step in CI
-    nested.openshift.io/job-namespace: ci-op-abc123     # informational; the controller does not read it
+    nested.openshift.io/job-namespace: ci-op-abc123     # copied onto every VM; the sweep's second gate
 spec:
-  lease:
-    # The vspherecapacitymanager.splat.io/v1 Lease this environment is scoped to. Placement (datacenter,
-    # cluster, datastore, networks) comes from the Lease, never from this spec. It does NOT set CPU,
-    # memory or disk — that is spec.sizing and spec.hosts[]. Read-only for this operator.
-    name: my-cluster-abc123-lease
-    # namespace: vsphere-infra-helpers   # optional; omitted means "the same namespace as this object"
+  deploymentTarget:
+    # WHERE this environment is provisioned — required, and the whole truth about placement. Every field
+    # is required. Not to be confused with spec.failureDomains below, which names the inventory created
+    # INSIDE the nested vCenter. Paths are accepted and reduced to their basename.
+    server: vcenter-130.ci.ibmc.devcluster.openshift.com   # also selects the credentials: "<server>.username"
+    datacenter: wldn-130-DC
+    computeCluster: wldn-130-cl01
+    datastore: wldn-130-cl01-vsan01
+    networks: ["ci-vlan-981"]   # order is the NIC order the clone maps them onto
   credentialsSecret:
-    # Secret in this namespace with keys `username` and `password` for the HOSTING vCenter (the one the
-    # Lease places VMs in), not the nested vCenter this operator is about to create. Written by hand.
+    # Secret in this namespace with keys "<server>.username" and "<server>.password" for the HOSTING
+    # vCenter (the one spec.deploymentTarget names), not the nested vCenter this operator is about to
+    # create. Written by hand.
     name: nested-vcenter
+  # OPTIONAL, and provenance only: when set, it is copied to status.leaseRef so a human can trace which
+  # lease this environment was handed. Nothing reads it — not placement, not credentials, not capacity,
+  # not gating, not teardown, not the sweep. An environment without one provisions normally.
+  # lease:
+  #   name: my-cluster-abc123-lease
+  #   namespace: vsphere-infra-helpers
   media:
     esxi:
       # Must be http(s) with a host. A 4xx fails preflight outright; 5xx and transport errors retry.
@@ -92,5 +102,8 @@ metadata:
   namespace: vsphere-infra-helpers
 type: Opaque
 stringData:
-  username: REPLACE_ME       # key names are fixed: cloud-provider-vSphere's contract
-  password: REPLACE_ME
+  # One pair per vCenter, keyed by the server spec.deploymentTarget names above — the same shape the
+  # cluster's own kube-system/vsphere-creds uses. A flat username/password is rejected: with several
+  # vCenters in one Secret there is no way to tell which pair is meant.
+  vcenter-130.ci.ibmc.devcluster.openshift.com.username: REPLACE_ME
+  vcenter-130.ci.ibmc.devcluster.openshift.com.password: REPLACE_ME

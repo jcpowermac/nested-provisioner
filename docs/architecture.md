@@ -239,33 +239,43 @@ flowchart TD
     T[Timer fires every sweep-interval] --> G0{interval and namespace both set?}
     G0 -->|no| OFF[The sweep stays off: the gates need one namespace]
     G0 -->|yes| L1[List NestedEnvironments in the namespace]
-    L1 --> L2[List Leases and collect the inventories they name]
-    L2 --> SEC[Get the hosting vCenter Secret from configuration]
-    SEC --> SCAN[For each lease-named inventory, list VMs in the nested folder]
-    SCAN --> A{The VM carries an owner annotation?}
+    L1 --> SEC[Get the sweep credential Secret from configuration]
+    SEC --> L2[Its key set is the inventory: one entry per vCenter to scan]
+    L2 --> SCAN[Connect per vCenter, list datacenters, list VMs in each nested folder]
+    SCAN --> OK{Every target scannable?}
+    OK -->|no| K0[Destroy nothing this pass and report what could not be read]
+    OK -->|yes| A{The VM carries an owner annotation?}
     A -->|no| K1[Leave it alone: nothing proves we created it]
     A -->|yes| G1{An environment in this namespace has that owner name?}
     G1 -->|yes| K2[Leave it: the environment is live]
-    G1 -->|no| G2{Do all that owner's VMs name one lease?}
-    G2 -->|no| K3[Skip the owner: an unknown lease is not an absent one]
-    G2 -->|yes| G3{Is that Lease still in the namespace?}
-    G3 -->|yes| K4[Leave it: the scope is still held]
+    G1 -->|no| G2{Do all that owner's VMs record one job namespace?}
+    G2 -->|no| K3[Skip the owner: an unknown namespace is not an absent one]
+    G2 -->|yes| G3{Does that Namespace still exist?}
+    G3 -->|yes| K4[Leave it: the job is still running]
     G3 -->|no| DESTROY[Power off and destroy each of that owner's VMs]
 ```
 
 Both gates have to fail before anything is destroyed, and **every uncertain answer fails closed**:
-no annotation, no lease annotation, two VMs disagreeing on the lease, or a lease that cannot be read
-all mean "leave it alone". The lease name is read from the VM, never inferred from the environment
-name — in CI a `Lease` is named from `LEASED_RESOURCE`, so the owner name says nothing about whether
-the scope is still held. Gate decisions are made once per owner, before any destroy, so a four-host
-environment is one decision rather than four.
+no owner annotation, no `nested.openshift.io/job-namespace` annotation, two VMs disagreeing on the
+namespace, or a Namespace that cannot be read all mean "leave it alone". The namespace is read from
+the VM, never inferred from the environment name — the owner name says nothing about which CI job
+owns it. Gate decisions are made once per owner, before any destroy, so a four-host environment is
+one decision rather than four. The capacity-manager `Lease` is not consulted: it is provenance, not a
+gate.
 
-There is a gate before the gates: the pass only scans the inventories named by *live* leases. A VM
-sitting in an inventory no lease names is never listed, let alone destroyed.
+There is a gate before the gates, and it is the strict one: **the pass destroys nothing unless every
+scan target was read**. Inventory comes from the sweep credential Secret — its
+`<vcenter>.username` key set is the blast radius, one connect per vCenter, then every datacenter, then
+the `nested` folder in each (a datacenter without that folder is inventory we never touched, skipped
+quietly). A credential gap, an unreachable vCenter, an unreadable datacenter list or a Namespace that
+cannot be read is recorded in `Swept.Unreachable` and aborts the destruction phase: a skipped target
+hides half of a split-owner's VMs, and destroying the visible half takes down an environment still in
+use. The Namespace check is the one cluster-scoped RBAC grant this operator holds (`get` on
+`namespaces`), so without that grant the sweep reclaims nothing and reports it on every pass instead
+of looking healthy.
 
-**What this does not do:** the sweep never touches fabric objects, only VMs. A failure to reach one
-vCenter is recorded in `Swept.Unreachable` and the pass continues, so one dead endpoint cannot stop
-another leak from being reclaimed.
+**What this does not do:** the sweep never touches fabric objects, only VMs. A VM created before the
+job-namespace annotation existed records nothing, so it is never swept — it needs a human.
 
 ## 6. Ownership model
 
@@ -273,9 +283,9 @@ another leak from being reclaimed.
 
 ```mermaid
 flowchart TD
-    C[Clone of a host, or the appliance OVF deploy] --> ANN["VM config.annotation lines: nested.openshift.io/owner=NAME and nested.openshift.io/lease=LEASE"]
+    C[Clone of a host, or the appliance OVF deploy] --> ANN["VM config.annotation lines: nested.openshift.io/owner=NAME, nested.openshift.io/job-namespace=NS (and the lease name, as provenance)"]
     ANN --> REQ[RequireOwner at teardown: owner must equal metadata.name or the VM is not destroyed]
-    ANN --> SWP[Sweep reads both: owner names the environment, lease names the scope to check]
+    ANN --> SWP[Sweep reads owner and job namespace: the environment and the job that made it]
     ANN --> COL[Clone onto an existing name: a different owner is a collision, not an adoption]
     N[Names derived from spec and metadata.name] --> FAB[Fabric teardown deletes datacenters, clusters, hosts, dvswitch, portgroups and host groups by name]
     FAB --> GAP[No owner annotation is written or read on fabric objects]
@@ -286,8 +296,8 @@ The two channels exist for two different questions:
 | Marker | Written on | Read by | Answers |
 |---|---|---|---|
 | `nested.openshift.io/owner` | the VM's `config.annotation`, one `key=value` line | `RequireOwner` (hosts, appliance), `OwnershipOf` (sweep), `CloneFromTemplate` (collision check) | "did this environment create this VM?" |
-| `nested.openshift.io/lease` | the same annotation, second line | `OwnershipOf` (sweep only) | "which `Lease` was this scoped to, and is it still held?" |
-| `nested.openshift.io/job-namespace` | the CR's metadata, set by the CI step | nothing | informational |
+| `nested.openshift.io/job-namespace` | the same annotation, from the CR's `nested.openshift.io/job-namespace` label | `OwnershipOf` (sweep only) | "which CI job made this, and is its namespace still there?" |
+| `nested.openshift.io/lease` | the same annotation, from `spec.lease.name` | nothing | provenance: which lease was handed over |
 
 **A name match is not proof of ownership.** The VM name is caller-supplied (`spec.hosts[].name`), CI
 reuses `CLUSTER_NAME` between jobs, and an unannotated VM in the same folder may belong to another

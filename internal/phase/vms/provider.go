@@ -37,17 +37,10 @@ import (
 	"github.com/jcpowermac/nested-provisioner/internal/vsphere/vm"
 )
 
-// LeaseGVK is re-exported for tests and callers.
-var LeaseGVK = vsphere.LeaseGVK
-
-// ErrLeasePending means the Lease exists but has not been fulfilled yet. It is
-// transient: the phase requeues instead of failing the job.
-var ErrLeasePending = vsphere.ErrLeasePending
-
-// VSphereProvisioner is the real Provisioner: it resolves the lease and the
-// credential Secret, then drives ensure/ and vm/ over a cached connection.
+// VSphereProvisioner is the real Provisioner: it resolves the credential Secret
+// and drives ensure/ and vm/ over a cached connection.
 type VSphereProvisioner struct {
-	// Client reads the Lease and the Secret.
+	// Client reads the credential Secret.
 	Client client.Client
 	// Cache holds one vCenter connection per endpoint.
 	Cache *vsphere.Cache
@@ -62,23 +55,20 @@ func NewVSphereProvisioner(c client.Client, cache *vsphere.Cache) *VSphereProvis
 
 // CloneSpecFor builds the clone for one host.
 //
-// Placement comes from the **lease** (target), not from the spec: the spec's
+// Placement comes from spec.deploymentTarget (target): the spec's failureDomain
 // datacenter and cluster are the ones this operator creates *inside* the nested
-// vCenter, which does not exist when the hosts are cloned. Using the spec's names
-// here would ask the hosting vCenter for a datacenter that is not there yet.
-// Hardware comes from spec.sizing and spec.hosts[].sizing: the lease says where
-// the host goes, never how big it is.
+// vCenter, which does not exist when the hosts are cloned. Using those names here
+// would ask the hosting vCenter for a datacenter that is not there yet. Hardware
+// comes from spec.sizing and spec.hosts[].sizing: the deployment target says
+// where the host goes, never how big it is.
 func CloneSpecFor(env *v1alpha1.NestedEnvironment, top *platform.Topology, target vsphere.Target, host string, folder string) (vm.CloneSpec, error) {
 	if target.Datacenter == "" {
-		return vm.CloneSpec{}, fmt.Errorf("vms: lease names no datacenter to place host %q in", host)
+		return vm.CloneSpec{}, fmt.Errorf("vms: deploymentTarget names no datacenter to place host %q in", host)
 	}
 	if target.Cluster == "" {
-		return vm.CloneSpec{}, fmt.Errorf("vms: lease names no cluster to place host %q in", host)
+		return vm.CloneSpec{}, fmt.Errorf("vms: deploymentTarget names no cluster to place host %q in", host)
 	}
 	networks := target.Networks
-	if len(networks) == 0 {
-		networks = top.Networks
-	}
 	sizing := top.SizingFor(host)
 	return vm.CloneSpec{
 		Name:           host,
@@ -88,6 +78,7 @@ func CloneSpecFor(env *v1alpha1.NestedEnvironment, top *platform.Topology, targe
 		Datastore:      target.Datastore,
 		Owner:          env.Name,
 		Lease:          env.Spec.Lease.Name,
+		JobNamespace:   env.Labels[controller.JobNamespaceLabel],
 		Folder:         folder,
 		CPUs:           sizing.CPUs,
 		CoresPerSocket: sizing.CPUs,
@@ -99,7 +90,7 @@ func CloneSpecFor(env *v1alpha1.NestedEnvironment, top *platform.Topology, targe
 	}, nil
 }
 
-// EnsureFolder creates the VM folder if it is missing, under the leased datacenter.
+// EnsureFolder creates the VM folder if it is missing, under the hosting datacenter.
 func (p *VSphereProvisioner) EnsureFolder(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) error {
 	c, err := p.connect(ctx, env)
 	if err != nil {
@@ -111,7 +102,7 @@ func (p *VSphereProvisioner) EnsureFolder(ctx context.Context, env *v1alpha1.Nes
 	}
 	datacenter := target.Datacenter
 	if datacenter == "" {
-		return fmt.Errorf("vms: the lease names no datacenter")
+		return fmt.Errorf("vms: deploymentTarget names no datacenter")
 	}
 	if _, err := ensure.EnsureFolder(ctx, c.Client, c.Finder(), datacenter, platform.FolderName); err != nil {
 		return err
@@ -193,15 +184,16 @@ func (p *VSphereProvisioner) deployHost(ctx context.Context, rt *vim25.Client, f
 		return nil, false, err
 	}
 	ovfSpec := vm.OVFSpec{
-		Name:       spec.Name,
-		OVFURL:     env.Spec.Media.ESXi.OVFURL,
-		Datacenter: spec.Datacenter,
-		Cluster:    spec.Cluster,
-		Folder:     spec.Folder,
-		Datastore:  spec.Datastore,
-		Networks:   spec.Networks,
-		Owner:      spec.Owner,
-		Lease:      env.Spec.Lease.Name,
+		Name:         spec.Name,
+		OVFURL:       env.Spec.Media.ESXi.OVFURL,
+		Datacenter:   spec.Datacenter,
+		Cluster:      spec.Cluster,
+		Folder:       spec.Folder,
+		Datastore:    spec.Datastore,
+		Networks:     spec.Networks,
+		Owner:        spec.Owner,
+		Lease:        env.Spec.Lease.Name,
+		JobNamespace: env.Labels[controller.JobNamespaceLabel],
 		Properties: map[string]string{
 			// The ESXi appliance takes its root password from a vApp property, which
 			// only a deploy can set.
@@ -218,7 +210,7 @@ func (p *VSphereProvisioner) DeleteHost(ctx context.Context, env *v1alpha1.Neste
 	if err != nil {
 		return err
 	}
-	// Pinned to the leased datacenter: the shared finder's datacenter is whatever
+	// Pinned to the hosting datacenter: the shared finder's datacenter is whatever
 	// the last caller set, and a name lookup without one fails with "please
 	// specify a datacenter" (which reads like a missing VM).
 	target, err := p.target(ctx, env)
@@ -251,14 +243,9 @@ func (p *VSphereProvisioner) DeleteHost(ctx context.Context, env *v1alpha1.Neste
 	return nil
 }
 
-// target resolves the lease and Secret once, for every call that needs them.
+// target resolves the credential Secret once, for every call that needs it.
 func (p *VSphereProvisioner) target(ctx context.Context, env *v1alpha1.NestedEnvironment) (vsphere.Target, error) {
-	leaseNS := env.Spec.Lease.Namespace
-	if leaseNS == "" {
-		leaseNS = env.Namespace
-	}
-	return vsphere.Resolve(ctx, p.Client, env.Spec.Lease.Name, leaseNS,
-		env.Spec.CredentialsSecret.Name, env.Namespace)
+	return vsphere.ResolveFor(ctx, p.Client, env)
 }
 
 func (p *VSphereProvisioner) endpoint(ctx context.Context, env *v1alpha1.NestedEnvironment) (string, error) {

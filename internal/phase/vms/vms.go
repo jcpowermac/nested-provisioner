@@ -20,7 +20,6 @@ package vms
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -91,9 +90,6 @@ func (p *Phase) Reconcile(ctx context.Context, env *v1alpha1.NestedEnvironment, 
 	err := p.provisioner.EnsureFolder(ctx, env, top)
 	done(err)
 	if err != nil {
-		if errors.Is(err, ErrLeasePending) {
-			return controller.Result{RequeueAfter: retryInterval}, nil
-		}
 		return controller.Result{}, fmt.Errorf("vms: folder: %w", err)
 	}
 
@@ -118,9 +114,6 @@ func (p *Phase) Reconcile(ctx context.Context, env *v1alpha1.NestedEnvironment, 
 	if err := g.Wait(); err != nil {
 		// Report what did converge before failing: the controller folds these in
 		// even on the error path, so a stuck host does not hide its siblings.
-		if errors.Is(err, ErrLeasePending) {
-			return controller.Result{Objects: observedObjects(results), RequeueAfter: retryInterval}, nil
-		}
 		return controller.Result{Objects: observedObjects(results)}, err
 	}
 

@@ -97,17 +97,19 @@ func main() {
 			"or new environments queue behind a 20-40 minute OVF deploy (design §14.1).")
 	var sweepInterval time.Duration
 	flag.DurationVar(&sweepInterval, "sweep-interval", 30*time.Minute,
-		"How often to reclaim nested VMs whose NestedEnvironment and Lease are both gone. "+
+		"How often to reclaim nested VMs whose NestedEnvironment and ci-op namespace are both gone. "+
 			"0 disables the sweep (design §14.6).")
 	var sweepCredentialsSecret string
 	flag.StringVar(&sweepCredentialsSecret, "sweep-credentials-secret", "nested-vcenter",
-		"Secret in --namespace holding the hosting vCenter username and password for the sweep. "+
-			"It is configuration because the environment that named it may be gone.")
+		"Secret in --namespace holding one \"<vcenter>.username\"/\"<vcenter>.password\" pair per "+
+			"hosting vCenter, for the sweep. It is configuration because the environments that named "+
+			"it may be gone, and its key set is also which vCenters the sweep scans (design §14.6).")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
-	// The environment and its Lease live in the controller's own namespace, and the
-	// deployed RBAC is a Role, not a ClusterRole (design §13.6), so the watch has to
-	// be namespaced too. Empty keeps the cluster-wide watch the laptop uses.
+	// The environments live in the controller's own namespace, and the
+	// deployed RBAC is a Role apart from one read-only namespace existence check
+	// (design §13.6), so the watch has to be namespaced too. Empty keeps the
+	// cluster-wide watch the laptop uses.
 	watchNamespace := flag.String("namespace", os.Getenv("WATCH_NAMESPACE"),
 		"Namespace to watch; empty watches every namespace.")
 	// -v is what people type (the klog habit), so it lands on the same knob as

@@ -86,6 +86,7 @@ func specFor(template string) CloneSpec {
 		Networks:       []string{"DC0_DVPG0"},
 		Owner:          "ci-op-abc-12345",
 		Lease:          "lease-abc-12345",
+		JobNamespace:   "ci-op-abc123",
 		DiskUnit:       0,
 		DiskBytes:      1024 * 1024 * 1024 * 1024, // 1 TiB, the unit-2 data disk
 	}
@@ -144,10 +145,10 @@ func TestCloneFromTemplateCreates(t *testing.T) {
 	if !strings.Contains(props.Config.Annotation, OwnerAnnotation+"="+spec.Owner) {
 		t.Errorf("annotation = %q, want it to carry %s=%s", props.Config.Annotation, OwnerAnnotation, spec.Owner)
 	}
-	// The lease annotation is what lets the GC sweep prove the scope is gone
-	// without guessing the lease name from the environment name.
-	if !strings.Contains(props.Config.Annotation, LeaseAnnotation+"="+spec.Lease) {
-		t.Errorf("annotation = %q, want it to carry %s=%s", props.Config.Annotation, LeaseAnnotation, spec.Lease)
+	// The job-namespace annotation is what lets the GC sweep prove the job is
+	// gone without guessing a namespace from the environment name.
+	if !strings.Contains(props.Config.Annotation, JobNamespaceAnnotation+"="+spec.JobNamespace) {
+		t.Errorf("annotation = %q, want it to carry %s=%s", props.Config.Annotation, JobNamespaceAnnotation, spec.JobNamespace)
 	}
 }
 
@@ -307,7 +308,7 @@ func TestConfigSpec(t *testing.T) {
 
 // ApplyHardware is what makes an OVF deploy usable as a nested host: the OVF's own
 // hardware spec wins at deploy time, so nested virtualisation, hardware version and
-// the CPU/memory the lease allows have to be applied afterwards.
+// the CPU/memory the deployment target allows have to be applied afterwards.
 func TestApplyHardwareReconfigures(t *testing.T) {
 	_, f, templates := startVCSim(t)
 	ctx := context.Background()

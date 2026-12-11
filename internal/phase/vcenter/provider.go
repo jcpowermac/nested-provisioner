@@ -46,7 +46,7 @@ const apiProbeTimeout = 60 * time.Second
 // VSphereProvisioner deploys the nested vCenter from its OVF and reports when
 // its API answers.
 type VSphereProvisioner struct {
-	// Client reads the Lease and the credential Secret.
+	// Client reads the credential Secret.
 	Client client.Client
 	// Cache holds the connection to the hosting vCenter.
 	Cache *vsphere.Cache
@@ -133,14 +133,12 @@ func (p *VSphereProvisioner) observeAPI(ctx context.Context, appliance Appliance
 
 // OVFSpecFor builds the appliance deploy.
 //
-// Like the host clone, the appliance is deployed into the *leased* datacenter and
-// cluster (target), because the nested ones do not exist until this appliance
-// creates them. The networks are the lease's portgroups for the same reason.
+// Like the host clone, the appliance is deployed into the datacenter and cluster
+// spec.deploymentTarget names (target), because the nested ones do not exist until
+// this appliance creates them. The networks come from the target for the same
+// reason: spec.deploymentTarget.networks is required, so there is no fallback to
+// the nested inventory's portgroup names (the first deployment's mistake).
 func OVFSpecFor(env *v1alpha1.NestedEnvironment, top *platform.Topology, target vsphere.Target, name, folder string) vm.OVFSpec {
-	networks := target.Networks
-	if len(networks) == 0 {
-		networks = deploymentNetwork(top)
-	}
 	return vm.OVFSpec{
 		Name:             name,
 		OVFURL:           env.Spec.Media.VCenter.OVFURL,
@@ -150,9 +148,10 @@ func OVFSpecFor(env *v1alpha1.NestedEnvironment, top *platform.Topology, target 
 		Datastore:        target.Datastore,
 		DeploymentOption: deploymentOption(env),
 		Properties:       VAppProperties(env, target.Config.Password),
-		Networks:         networks,
+		Networks:         target.Networks,
 		Owner:            env.Name,
 		Lease:            env.Spec.Lease.Name,
+		JobNamespace:     env.Labels[controller.JobNamespaceLabel],
 	}
 }
 
@@ -228,12 +227,7 @@ func (p *VSphereProvisioner) target(ctx context.Context, env *v1alpha1.NestedEnv
 	if p.Cache == nil {
 		return vsphere.Target{}, fmt.Errorf("vcenter: no vCenter cache configured")
 	}
-	leaseNS := env.Spec.Lease.Namespace
-	if leaseNS == "" {
-		leaseNS = env.Namespace
-	}
-	return vsphere.Resolve(ctx, p.Client, env.Spec.Lease.Name, leaseNS,
-		env.Spec.CredentialsSecret.Name, env.Namespace)
+	return vsphere.ResolveFor(ctx, p.Client, env)
 }
 
 // probeAPI makes an authenticated call to the appliance. A TCP dial is not
@@ -276,15 +270,6 @@ func (p *VSphereProvisioner) certificate(ctx context.Context, address string) (s
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // the bundle is what becomes trusted
 	}}
 	return certs.FetchCABundle(ctx, baseURL, client)
-}
-
-// deploymentNetwork is the first portgroup: both ESXi adapters and the appliance
-// attach to the lease's deployment network (esxinested.yml:69-74).
-func deploymentNetwork(top *platform.Topology) []string {
-	if top == nil || len(top.Networks) == 0 {
-		return nil
-	}
-	return top.Networks[:1]
 }
 
 var _ Provisioner = (*VSphereProvisioner)(nil)

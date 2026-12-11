@@ -25,38 +25,20 @@ import (
 	"github.com/vmware/govmomi/find"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/jcpowermac/nested-provisioner/api/v1alpha1"
+	"github.com/jcpowermac/nested-provisioner/internal/controller"
 	"github.com/jcpowermac/nested-provisioner/internal/platform"
 	"github.com/jcpowermac/nested-provisioner/internal/vsphere"
 )
 
-func leaseObject(vcpus, memoryGiB int64, server string) *unstructured.Unstructured {
-	l := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "vspherecapacitymanager.splat.io/v1",
-		"kind":       "Lease",
-		"metadata":   map[string]any{"name": "lease-1", "namespace": "vsphere-infra-helpers"},
-		"spec":       map[string]any{"vcpus": vcpus, "memory": memoryGiB},
-		"status":     map[string]any{},
-	}}
-	l.SetGroupVersionKind(LeaseGVK)
-	l.SetName("lease-1")
-	l.SetNamespace("vsphere-infra-helpers")
-	if server != "" {
-		_ = unstructured.SetNestedField(l.Object, server, "status", "server")
-	}
-	return l
-}
-
 // secretObject is the cloud-provider shape: one credential pair per vCenter,
-// keyed by the name the lease reports, for every server these fixtures name.
+// keyed by the vCenter's name.
 func secretObject(user, password string) *corev1.Secret {
 	data := map[string][]byte{}
-	for _, server := range []string{"127.0.0.1:1", "https://vc/sdk", "pending", "vc", "pool-vc"} {
-		key := vsphere.CredentialKey(server)
+	for _, key := range []string{"vc", "127.0.0.1:1"} {
 		data[key+".username"] = []byte(user)
 		data[key+".password"] = []byte(password)
 	}
@@ -98,23 +80,24 @@ func TestTemplateName(t *testing.T) {
 	}
 }
 
-// An unfulfilled lease is transient, not a failure: the step would otherwise
-// fail a job whose lease simply had not been allocated yet.
-func TestEndpointReportsAPendingLeaseAsTransient(t *testing.T) {
-	p, e, _ := providerWith(t, leaseObject(1, 1, "pending"), secretObject("u", "p"))
-	_, err := p.endpoint(context.Background(), e)
-	if !errors.Is(err, ErrLeasePending) {
-		t.Fatalf("endpoint error = %v, want ErrLeasePending", err)
+// The vCenter comes from the deployment target, and no Lease object is needed for
+// that: an environment without one provisions normally.
+func TestEndpointUsesTheDeploymentTargetServer(t *testing.T) {
+	p, e, _ := providerWith(t, secretObject("u", "p"))
+	got, err := p.endpoint(context.Background(), e)
+	if err != nil {
+		t.Fatalf("endpoint: %v", err)
+	}
+	if got != "https://vc/sdk" {
+		t.Errorf("endpoint = %q, want the deployment target's server", got)
 	}
 }
 
-// A datastore pinned by the lease is used for the clone, as the Ansible does.
-func TestDatastoreComesFromTheLease(t *testing.T) {
-	lease := leaseObject(1, 1, "https://vc/sdk")
-	if err := unstructured.SetNestedField(lease.Object, "/DC0/datastore/dsnested", "status", "topology", "datastore"); err != nil {
-		t.Fatalf("set datastore: %v", err)
-	}
-	p, e, _ := providerWith(t, lease, secretObject("u", "p"))
+// A datastore named by path in the spec is used for the clone by basename, as the
+// Ansible does.
+func TestDatastoreComesFromTheDeploymentTarget(t *testing.T) {
+	p, e, _ := providerWith(t, secretObject("u", "p"))
+	e.Spec.DeploymentTarget.Datastore = "/DC0/datastore/dsnested"
 	ds, err := p.datastore(context.Background(), e)
 	if err != nil {
 		t.Fatalf("datastore: %v", err)
@@ -124,47 +107,22 @@ func TestDatastoreComesFromTheLease(t *testing.T) {
 	}
 }
 
-// The Lease no longer sizes anything, but it is still required: it decides
-// placement, so a missing one is an error rather than a default.
-func TestTargetReportsAMissingLease(t *testing.T) {
+// A Secret without credentials for the target's server cannot self-heal into a
+// working connection, so it is an error and not a connection with no user.
+func TestTargetReportsAMissingSecret(t *testing.T) {
 	p, e, _ := providerWith(t)
 	if _, err := p.target(context.Background(), e); err == nil {
-		t.Fatal("target succeeded without a lease")
-	}
-}
-
-func TestEndpointFallsBackToPoolInfo(t *testing.T) {
-	lease := leaseObject(1, 1, "")
-	if err := unstructured.SetNestedSlice(lease.Object, []any{
-		map[string]any{"server": "https://pool-vc/sdk"},
-	}, "status", "poolInfo"); err != nil {
-		t.Fatalf("set poolInfo: %v", err)
-	}
-	p, e, _ := providerWith(t, lease, secretObject("u", "p"))
-
-	got, err := p.endpoint(context.Background(), e)
-	if err != nil {
-		t.Fatalf("endpoint: %v", err)
-	}
-	if got != "https://pool-vc/sdk" {
-		t.Errorf("endpoint = %q, want the first pool's server", got)
-	}
-}
-
-func TestEndpointReportsALeaseWithoutAServer(t *testing.T) {
-	p, e, _ := providerWith(t, leaseObject(1, 1, ""), secretObject("u", "p"))
-	if _, err := p.endpoint(context.Background(), e); err == nil {
-		t.Fatal("endpoint succeeded for a lease with no server")
+		t.Fatal("target succeeded without a Secret")
 	}
 }
 
 func TestCredentialsRequiresBothKeys(t *testing.T) {
-	p, e, _ := providerWith(t, secretObject("administrator@vsphere.local", ""), leaseObject(1, 1, "https://vc/sdk"))
+	p, e, _ := providerWith(t, secretObject("administrator@vsphere.local", ""))
 	if _, _, err := p.credentials(context.Background(), e); err == nil {
 		t.Fatal("credentials accepted a secret without a password")
 	}
 
-	p2, e2, _ := providerWith(t, secretObject("administrator@vsphere.local", "hunter2"), leaseObject(1, 1, "https://vc/sdk"))
+	p2, e2, _ := providerWith(t, secretObject("administrator@vsphere.local", "hunter2"))
 	user, password, err := p2.credentials(context.Background(), e2)
 	if err != nil || user != "administrator@vsphere.local" || password != "hunter2" {
 		t.Fatalf("credentials = %q/%q err=%v", user, password, err)
@@ -172,7 +130,7 @@ func TestCredentialsRequiresBothKeys(t *testing.T) {
 }
 
 func TestEnsureHostNeedsAConnection(t *testing.T) {
-	p, e, top := providerWith(t, leaseObject(28, 112, "https://vc/sdk"), secretObject("u", "p"))
+	p, e, top := providerWith(t, secretObject("u", "p"))
 	// No cache configured: the phase must fail with a clear message rather than
 	// panic, and the controller turns it into Degraded.
 	if _, err := p.EnsureHost(context.Background(), e, top, top.Hosts[0]); err == nil {
@@ -191,11 +149,12 @@ func TestVMIsNotFoundDistinguishesFailures(t *testing.T) {
 	}
 }
 
-// The hosts are cloned into the *leased* vCenter, so their placement comes from
-// the Lease. The datacenter and cluster in the spec are the ones this operator
-// creates inside the nested vCenter, which does not exist yet at clone time; using
-// those names here asks the hosting vCenter for something that is not there.
-func TestCloneSpecForUsesHostingPlacementFromTheLease(t *testing.T) {
+// The hosts are cloned into the vCenter spec.deploymentTarget names, so their
+// placement comes from there. The datacenter and cluster in the spec's failure
+// domains are the ones this operator creates inside the nested vCenter, which does
+// not exist yet at clone time; using those names here asks the hosting vCenter for
+// something that is not there.
+func TestCloneSpecForUsesHostingPlacementFromTheDeploymentTarget(t *testing.T) {
 	e, top := env()
 	e.Spec.FailureDomains[0].Datacenter = "cidatacenter-nested-0"
 	e.Spec.FailureDomains[0].Cluster = "cicluster-nested-0"
@@ -211,21 +170,21 @@ func TestCloneSpecForUsesHostingPlacementFromTheLease(t *testing.T) {
 		t.Fatalf("CloneSpecFor: %v", err)
 	}
 	if spec.Datacenter != "wldn-130-DC" {
-		t.Errorf("Datacenter = %q, want the lease's datacenter", spec.Datacenter)
+		t.Errorf("Datacenter = %q, want the deployment target's", spec.Datacenter)
 	}
 	if spec.Cluster != "wldn-130-cl01" {
-		t.Errorf("Cluster = %q, want the lease's cluster", spec.Cluster)
+		t.Errorf("Cluster = %q, want the deployment target's", spec.Cluster)
 	}
 	if spec.Datastore != "wldn-130-cl01-vsan01" {
-		t.Errorf("Datastore = %q, want the lease's datastore", spec.Datastore)
+		t.Errorf("Datastore = %q, want the deployment target's", spec.Datastore)
 	}
 	if len(spec.Networks) != 1 || spec.Networks[0] != "ci-vlan-981" {
-		t.Errorf("Networks = %v, want the lease's portgroups", spec.Networks)
+		t.Errorf("Networks = %v, want the deployment target's portgroups", spec.Networks)
 	}
-	// The template lives beside the leased cluster, so its name carries that
+	// The template lives beside the hosting cluster, so its name carries that
 	// cluster, not the nested one.
 	if !strings.Contains(spec.TemplatePath, "wldn-130-cl01") {
-		t.Errorf("TemplatePath = %q, want the leased cluster in the name", spec.TemplatePath)
+		t.Errorf("TemplatePath = %q, want the hosting cluster in the name", spec.TemplatePath)
 	}
 	for _, nested := range []string{"cidatacenter-nested-0", "cicluster-nested-0"} {
 		if strings.Contains(spec.Datacenter, nested) || strings.Contains(spec.Cluster, nested) || strings.Contains(spec.TemplatePath, nested) {
@@ -236,7 +195,7 @@ func TestCloneSpecForUsesHostingPlacementFromTheLease(t *testing.T) {
 
 // Each host is cloned at its own sizing from the CR: an override on one host
 // must not be averaged with, or leak into, its siblings in the same failure
-// domain. The Lease decides placement only.
+// domain. The deployment target decides placement only.
 func TestCloneSpecForUsesEachHostsSizing(t *testing.T) {
 	e, _ := env()
 	e.Spec.Hosts[1].Sizing = &v1alpha1.Sizing{CPUs: 16, MemoryMiB: 65536, DiskGiB: 2048}
@@ -269,23 +228,27 @@ func TestCloneSpecForUsesEachHostsSizing(t *testing.T) {
 	}
 }
 
-func TestCloneSpecForRequiresALeasePlacement(t *testing.T) {
+func TestCloneSpecForRequiresAPlacement(t *testing.T) {
 	e, top := env()
 	if _, err := CloneSpecFor(e, top, vsphere.Target{Cluster: "c"}, top.Hosts[0], "vm/nested"); err == nil {
-		t.Error("CloneSpecFor accepted a lease with no datacenter")
+		t.Error("CloneSpecFor accepted a target with no datacenter")
 	}
 	if _, err := CloneSpecFor(e, top, vsphere.Target{Datacenter: "d"}, top.Hosts[0], "vm/nested"); err == nil {
-		t.Error("CloneSpecFor accepted a lease with no cluster")
+		t.Error("CloneSpecFor accepted a target with no cluster")
 	}
 }
 
-// serverOf is the vCenter the lease names, which is the key the credential secret
-// uses for that vCenter's pair.
-func serverOf(t *testing.T, lease *unstructured.Unstructured) string {
-	t.Helper()
-	server, _, _ := unstructured.NestedString(lease.Object, "status", "server")
-	if server == "" {
-		t.Fatal("the lease fixture names no server")
+// The job namespace is copied from the CR's label onto every host, because it is
+// the sweep's second gate: a VM that does not record it can never be reclaimed.
+func TestCloneSpecForRecordsTheJobNamespace(t *testing.T) {
+	e, top := env()
+	e.Labels = map[string]string{controller.JobNamespaceLabel: "ci-op-abc123"}
+
+	spec, err := CloneSpecFor(e, top, vsphere.Target{Datacenter: "d", Cluster: "c"}, top.Hosts[0], "vm/nested")
+	if err != nil {
+		t.Fatalf("CloneSpecFor: %v", err)
 	}
-	return server
+	if spec.JobNamespace != "ci-op-abc123" {
+		t.Errorf("JobNamespace = %q, want the CR's label", spec.JobNamespace)
+	}
 }

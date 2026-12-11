@@ -129,18 +129,9 @@ func TestDeploymentOptionDefaults(t *testing.T) {
 	}
 }
 
-// The appliance attaches to one network: the lease deployment network.
-func TestDeploymentNetworkIsTheFirst(t *testing.T) {
-	_, top := env()
-	got := deploymentNetwork(top)
-	if len(got) != 1 || got[0] != "VM Network" {
-		t.Fatalf("deploymentNetwork = %v, want [VM Network]", got)
-	}
-}
-
-// The appliance is deployed into the leased vCenter, so its placement comes from
-// the Lease, not from the nested names in the spec.
-func TestOVFSpecForUsesHostingPlacementFromTheLease(t *testing.T) {
+// The appliance is deployed into the vCenter spec.deploymentTarget names, so its
+// placement comes from there, not from the nested names in the spec.
+func TestOVFSpecForUsesHostingPlacementFromTheDeploymentTarget(t *testing.T) {
 	e, top := env()
 	target := vsphere.Target{
 		Datacenter: "wldn-130-DC",
@@ -152,13 +143,13 @@ func TestOVFSpecForUsesHostingPlacementFromTheLease(t *testing.T) {
 	spec := OVFSpecFor(e, top, target, "nested-vcenter", "vm/nested")
 
 	if spec.Datacenter != "wldn-130-DC" || spec.Cluster != "wldn-130-cl01" {
-		t.Errorf("placement = %s/%s, want the lease's", spec.Datacenter, spec.Cluster)
+		t.Errorf("placement = %s/%s, want the deployment target's", spec.Datacenter, spec.Cluster)
 	}
 	if spec.Datastore != "wldn-130-cl01-vsan01" {
 		t.Errorf("Datastore = %q", spec.Datastore)
 	}
 	if len(spec.Networks) != 1 || spec.Networks[0] != "ci-vlan-981" {
-		t.Errorf("Networks = %v, want the lease's portgroups", spec.Networks)
+		t.Errorf("Networks = %v, want the deployment target's portgroups", spec.Networks)
 	}
 	if spec.Properties["guestinfo.cis.vmdir.password"] != "hunter2" {
 		t.Error("the appliance password did not come from the credential")

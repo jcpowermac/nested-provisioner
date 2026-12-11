@@ -32,7 +32,7 @@ import (
 //
 // This is the one part of the fabric that vcsim cannot exercise (it has no VMFS
 // handler), so the selection and idempotency logic is tested through the
-// VMFSCreator fake and only the calls below need the leased run.
+// VMFSCreator fake and only the calls below need the live run.
 type HostVMFSCreator struct {
 	host      *object.HostSystem
 	storage   *object.HostStorageSystem

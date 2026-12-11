@@ -43,7 +43,7 @@ const DefaultDeviceCTD = "vmhba0:C0:T2:L0"
 // The nested vCenter's address and credentials come from status.vcenter, which
 // the vcenter phase wrote after the appliance answered its API.
 type VSphereFabric struct {
-	// Client reads the Lease and the credential Secret.
+	// Client reads the credential Secret.
 	Client client.Client
 	// Cache holds the connection to the hosted (nested) vCenter.
 	Cache *vsphere.Cache
@@ -541,8 +541,7 @@ func (f *VSphereFabric) connect(ctx context.Context, env *v1alpha1.NestedEnviron
 	}
 	// The nested vCenter authenticates with the same administrator credential the
 	// appliance was configured with, which comes from the same Secret.
-	target, err := vsphere.Resolve(ctx, f.Client, env.Spec.Lease.Name, env.Spec.Lease.Namespace,
-		env.Spec.CredentialsSecret.Name, env.Namespace)
+	target, err := vsphere.ResolveFor(ctx, f.Client, env)
 	if err != nil {
 		return nil, err
 	}
@@ -570,12 +569,7 @@ func (f *VSphereFabric) hostPassword(ctx context.Context, env *v1alpha1.NestedEn
 	if f.HostPassword != "" {
 		return f.HostPassword, nil
 	}
-	leaseNamespace := env.Spec.Lease.Namespace
-	if leaseNamespace == "" {
-		leaseNamespace = env.Namespace
-	}
-	target, err := vsphere.Resolve(ctx, f.Client, env.Spec.Lease.Name, leaseNamespace,
-		env.Spec.CredentialsSecret.Name, env.Namespace)
+	target, err := vsphere.ResolveFor(ctx, f.Client, env)
 	if err != nil {
 		return "", err
 	}

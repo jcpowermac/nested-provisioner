@@ -39,7 +39,6 @@ const (
 	ReasonWaitingForGuestIP    = "WaitingForGuestIP"
 	ReasonWaitingForVCenterAPI = "WaitingForVCenterAPI"
 	ReasonAuthFailed           = "AuthFailed"
-	ReasonLeaseInvalid         = "LeaseInvalid"
 	ReasonTimeout              = "Timeout"
 	ReasonDeletingBlocked      = "DeletingBlocked"
 )
@@ -49,17 +48,26 @@ const (
 // The spec is immutable: an environment is replaced, never resized.
 // +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec is immutable; delete and recreate the NestedEnvironment"
 type NestedEnvironmentSpec struct {
-	// lease names the vsphere-capacity-manager Lease this environment is
-	// scoped to. The controller reads the Lease and refuses to touch anything
-	// outside it; it does not trust this spec for scope.
-	// +required
-	Lease LeaseReference `json:"lease"`
+	// lease is the vsphere-capacity-manager Lease this environment was handed.
+	// It is provenance only: recorded in status so a human can see which lease
+	// this environment came from, and read by nothing. Placement comes from
+	// deploymentTarget alone (design §13.3).
+	// +optional
+	Lease LeaseReference `json:"lease,omitempty"`
 
 	// credentialsSecret is a Secret in this object's namespace holding the
-	// vCenter credentials under the keys `username` and `password`, the same
-	// contract cloud-provider-vSphere uses.
+	// hosting vCenter credentials under the keys `<server>.username` and
+	// `<server>.password`, the same contract cloud-provider-vSphere uses. The
+	// server is spec.deploymentTarget.server, compared through
+	// vsphere.CredentialKey.
 	// +required
 	CredentialsSecret corev1.LocalObjectReference `json:"credentialsSecret"`
+
+	// deploymentTarget is where the appliances and hosts are deployed. It is the
+	// whole truth about placement and every field in it is required (design
+	// §13.3).
+	// +required
+	DeploymentTarget DeploymentTarget `json:"deploymentTarget"`
 
 	// media selects the vSphere builds to deploy. The version -> URL mapping is
 	// the release step's business; the spec records what actually runs.
@@ -148,6 +156,45 @@ type VCenterOptions struct {
 	DeploymentOption string `json:"deploymentOption,omitempty"`
 }
 
+// DeploymentTarget is where this environment is provisioned: the hosting
+// vCenter and the objects inside it the appliances and hosts are deployed into.
+//
+// It is the whole truth about placement. Nothing else — not a Lease, not a
+// default — chooses or narrows it. The field names follow the VCSA installer's
+// deployment target and openshift/api's VSpherePlatformTopology. failureDomains
+// is not this: those describe the inventory created *inside* the nested vCenter,
+// which does not exist yet at deploy time.
+type DeploymentTarget struct {
+	// server is the vCenter to provision into. Credentials are keyed per
+	// vCenter, so this also selects them (design §13.3).
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	Server string `json:"server"`
+
+	// datacenter is the datacenter basename to place appliances in.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	Datacenter string `json:"datacenter"`
+
+	// computeCluster is the compute cluster basename to place appliances in.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	ComputeCluster string `json:"computeCluster"`
+
+	// datastore is the datastore basename to place appliances in.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	Datastore string `json:"datastore"`
+
+	// networks are the portgroup basenames the appliances and hosts attach to.
+	// The clone maps them onto the appliance's NICs in order, so the order
+	// matters.
+	// +required
+	// +kubebuilder:validation:MinItems=1
+	// +listType=set
+	Networks []string `json:"networks"`
+}
+
 // FailureDomain is one nested failure domain.
 //
 // Datacenter and cluster are explicit rather than derived: production specs
@@ -223,15 +270,16 @@ type Host struct {
 	Sizing *Sizing `json:"sizing,omitempty"`
 }
 
-// LeaseReference refers to a vspherecapacitymanager.splat.io/v1 Lease.
+// LeaseReference refers to a vspherecapacitymanager.splat.io/v1 Lease. In this
+// spec it is provenance: a record of what was handed over, not an input.
 type LeaseReference struct {
 	// name is the Lease's name.
 	// +required
 	// +kubebuilder:validation:MinLength=1
 	Name string `json:"name"`
 
-	// namespace is the Lease's namespace. When omitted, the Lease is assumed
-	// to be in this object's namespace.
+	// namespace is the Lease's namespace, recorded as given. Nothing resolves
+	// it: this type is provenance, not a lookup.
 	// +optional
 	Namespace string `json:"namespace,omitempty"`
 }
@@ -272,9 +320,11 @@ type NestedEnvironmentStatus struct {
 	// +optional
 	VCenter *ObservedVCenter `json:"vcenter,omitempty"`
 
-	// leaseExpiry is the referenced Lease's expiry, copied for convenience.
+	// leaseRef records the Lease this environment was handed, so the provenance
+	// survives for a human even when the Lease itself is gone. Nothing reads it
+	// (design §13.3).
 	// +optional
-	LeaseExpiry *metav1.Time `json:"leaseExpiry,omitempty"`
+	LeaseRef *LeaseReference `json:"leaseRef,omitempty"`
 }
 
 // ObservedTopology is the observed shape of the nested environment.

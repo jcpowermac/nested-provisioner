@@ -40,6 +40,11 @@ const FinalizerName = "nested.openshift.io/finalizer"
 // the only thing teardown trusts.
 const OwnerLabel = "nested.openshift.io/owner"
 
+// JobNamespaceLabel is the ci-op namespace the submitting step sets on the CR. It
+// is copied onto every VM so the sweep can prove that namespace is gone
+// (design §14.6).
+const JobNamespaceLabel = "nested.openshift.io/job-namespace"
+
 // TeardownDeadlineAnnotation is stamped on the object the first time teardown is
 // blocked. Past it the finalizer is released and the label sweep takes over, so
 // an unreachable vCenter can never wedge a namespace (design §14.5).
@@ -47,7 +52,7 @@ const TeardownDeadlineAnnotation = "nested.openshift.io/teardown-deadline"
 
 const (
 	// pollInterval is how often a Ready environment is re-checked. Without it a
-	// controller has no way to notice drift, a deleted VM or an expired lease.
+	// controller has no way to notice drift or a deleted VM.
 	pollInterval = 5 * time.Minute
 	// blockRequeue is how long a failed or blocked environment waits.
 	blockRequeue = 2 * time.Minute

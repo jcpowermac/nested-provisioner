@@ -46,7 +46,7 @@ type Config struct {
 	// Username and Password are the vCenter credentials.
 	Username string
 	Password string
-	// Insecure skips TLS verification. The leased vCenters use self-signed
+	// Insecure skips TLS verification. The hosting vCenters use self-signed
 	// certificates, so this is the normal case in CI.
 	Insecure bool
 }
