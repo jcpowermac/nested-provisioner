@@ -225,14 +225,11 @@ func (r *Reconciler) finalize(ctx context.Context, env *v1alpha1.NestedEnvironme
 	statusBase := env.DeepCopy()
 	scope := &DeleteScope{Environment: env.Name, OwnerLabel: OwnerLabel, Topology: top}
 
-	var blocked error
-	var skipped []string
+	var failures, skipped []string
+	vmsReclaimed := false
 	for i := len(r.Phases) - 1; i >= 0; i-- {
 		phase := r.Phases[i]
 		err := phase.Delete(ctx, env, scope)
-		if err == nil {
-			continue
-		}
 		var skip *Skipped
 		if errors.As(err, &skip) {
 			// Not a failure: a phase that cannot locate its objects must not stop
@@ -242,20 +239,28 @@ func (r *Reconciler) finalize(ctx context.Context, env *v1alpha1.NestedEnvironme
 			skipped = append(skipped, fmt.Sprintf("%s skipped: %s", phase.Name(), skip.Reason))
 			continue
 		}
-		// INFO for the same reason: vSphere refusing a delete is a condition the
-		// status names, not a bug.
-		log.Info("teardown blocked", "phase", phase.Name(), "error", err.Error())
-		blocked = fmt.Errorf("%s: %w", phase.Name(), err)
-		break
+		if err != nil {
+			// INFO for the same reason: vSphere refusing a delete is a condition the
+			// status names, not a bug.
+			log.Info("teardown blocked", "phase", phase.Name(), "error", err.Error())
+			failures = append(failures, fmt.Sprintf("%s: %v", phase.Name(), err))
+			continue
+		}
+		if phase.Name() == vmPhaseName {
+			vmsReclaimed = true
+		}
 	}
 
-	remainder := strings.Join(skipped, "; ")
-	if blocked != nil {
-		if remainder != "" {
-			remainder += "; "
-		}
-		remainder += blocked.Error()
+	// The phases are ordered fabric, then vcenter, then vms, so the nested
+	// objects go before the appliance that serves them; every phase runs anyway,
+	// because deleting the VMs through the hosting vCenter is what actually
+	// reclaims the capacity (design §8). One refused fabric step must not leave the
+	// appliance powered on and the lease held for nothing.
+	parts := append(append([]string{}, skipped...), failures...)
+	if vmsReclaimed && len(parts) > 0 {
+		parts = append(parts, "the VMs were reclaimed through the hosting vCenter")
 	}
+	remainder := strings.Join(parts, "; ")
 
 	if remainder != "" {
 		// Name what teardown left behind, so a human can act on it: the object goes

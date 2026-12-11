@@ -474,6 +474,43 @@ func TestReconcileDeletionBlockedKeepsFinalizer(t *testing.T) {
 	}
 }
 
+// Design §8: deleting the VMs through the hosting vCenter is what reclaims the
+// capacity, so a refusal from a phase before them must not skip it — the failure is
+// collected, every remaining phase still runs, and the condition names both what
+// failed and what came back.
+func TestReconcileDeletionKeepsReclaimingAfterAFabricFailure(t *testing.T) {
+	env := newEnv()
+	env.Finalizers = []string{FinalizerName}
+	now := metav1.Now()
+	env.DeletionTimestamp = &now
+	reclaimed := &stubPhase{name: "vms", done: true}
+	stuck := &stubPhase{name: "fabric", delErr: errors.New("delete hosts: wait for host 10.93.60.167: The operation is not allowed in the current state")}
+	r, c := newReconciler(t, []Phase{reclaimed, stuck}, env)
+
+	res := reconcile(t, r, env.Name)
+	got := get(t, c, env.Name)
+
+	if reclaimed.deletes != 1 {
+		t.Errorf("vms deletes = %d, want 1: a failed fabric delete must not skip the reclaim", reclaimed.deletes)
+	}
+	if len(got.Finalizers) == 0 {
+		t.Fatal("finalizer was removed while a phase failed")
+	}
+	cond := condition(got, v1alpha1.ConditionDegraded)
+	if cond == nil || cond.Reason != v1alpha1.ReasonDeletingBlocked {
+		t.Fatalf("Degraded = %+v, want reason %q", cond, v1alpha1.ReasonDeletingBlocked)
+	}
+	if !strings.Contains(cond.Message, "fabric: delete hosts: wait for host 10.93.60.167") {
+		t.Errorf("Degraded message %q does not name what failed", cond.Message)
+	}
+	if !strings.Contains(cond.Message, "the VMs were reclaimed through the hosting vCenter") {
+		t.Errorf("Degraded message %q does not say what was reclaimed", cond.Message)
+	}
+	if res.RequeueAfter == 0 {
+		t.Error("a failed teardown did not ask for a requeue")
+	}
+}
+
 // A teardown that could not run every phase must not release the finalizer as
 // though the environment were clean. A skipped phase is not a failure — the VMs are
 // still reclaimed — but the condition names what was skipped and where the rest

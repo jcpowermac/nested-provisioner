@@ -46,6 +46,11 @@ const OwnerLabel = "nested.openshift.io/owner"
 // (design §14.6).
 const JobNamespaceLabel = "nested.openshift.io/job-namespace"
 
+// vmPhaseName is the phase whose delete is the capacity reclaim: it destroys the
+// VMs through the hosting vCenter (design §8). It is named here rather than
+// imported because the vms package imports this one.
+const vmPhaseName = "vms"
+
 // TeardownDeadlineAnnotation is stamped on the object the first time teardown is
 // blocked. Past it the finalizer is released and the label sweep takes over, so
 // an unreachable vCenter can never wedge a namespace (design §14.5).

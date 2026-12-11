@@ -19,6 +19,11 @@ package ensure
 import (
 	"context"
 	"testing"
+
+	"github.com/vmware/govmomi"
+	"github.com/vmware/govmomi/property"
+	"github.com/vmware/govmomi/vim25/mo"
+	vimtypes "github.com/vmware/govmomi/vim25/types"
 )
 
 // Teardown is retried after a blocked pass, so every Delete* must treat an object
@@ -66,6 +71,101 @@ func TestDeleteDatacenterCompletesAgainstVCSim(t *testing.T) {
 	// A second delete must still be a no-op.
 	if err := DeleteDatacenter(ctx, c.Client, f, "cdatacenter-nested-0"); err != nil {
 		t.Fatalf("second DeleteDatacenter: %v", err)
+	}
+}
+
+// taskLog lists the tasks vcsim recorded against obj, in the order they ran. The
+// mode a host was in when it left the inventory is no longer readable, so this is
+// how a test sees which vSphere operations teardown actually issued.
+func taskLog(t *testing.T, c *govmomi.Client, obj vimtypes.ManagedObjectReference) []string {
+	t.Helper()
+	ctx := context.Background()
+	pc := property.DefaultCollector(c.Client)
+	var tm mo.TaskManager
+	if err := pc.RetrieveOne(ctx, *c.ServiceContent.TaskManager, []string{"recentTask"}, &tm); err != nil {
+		t.Fatalf("task manager: %v", err)
+	}
+	if len(tm.RecentTask) == 0 {
+		return nil
+	}
+	var tasks []mo.Task
+	if err := pc.Retrieve(ctx, tm.RecentTask, []string{"info"}, &tasks); err != nil {
+		t.Fatalf("recent tasks: %v", err)
+	}
+	var names []string
+	for _, task := range tasks {
+		if task.Info.Entity != nil && *task.Info.Entity == obj {
+			names = append(names, task.Info.Name)
+		}
+	}
+	return names
+}
+
+// vSphere refuses to remove a host that is still in service, so the removal has to
+// enter maintenance mode first and only then destroy the host.
+func TestDeleteHostEntersMaintenanceModeBeforeRemoving(t *testing.T) {
+	c, f := startVCSim(t)
+	ctx := context.Background()
+	dc, err := f.Datacenter(ctx, "DC0")
+	if err != nil {
+		t.Fatalf("datacenter: %v", err)
+	}
+	f.SetDatacenter(dc)
+	host, err := f.HostSystem(ctx, "DC0_C0_H0")
+	if err != nil {
+		t.Fatalf("host: %v", err)
+	}
+
+	if err := DeleteHost(ctx, c.Client, f, "DC0_C0_H0"); err != nil {
+		t.Fatalf("DeleteHost: %v", err)
+	}
+	if _, err := f.HostSystem(ctx, "DC0_C0_H0"); !IsNotFound(err) {
+		t.Fatalf("host is still in the inventory after its removal: %v", err)
+	}
+	got := taskLog(t, c, host.Reference())
+	want := []string{"EnterMaintenanceMode", "Destroy"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("tasks for the host = %v, want %v: the host was not put into maintenance mode before it was removed", got, want)
+	}
+}
+
+// A host already in maintenance is where the removal wants it: entering again is a
+// move vSphere would have to refuse.
+func TestDeleteHostDoesNotReenterMaintenanceMode(t *testing.T) {
+	c, f := startVCSim(t)
+	ctx := context.Background()
+	dc, err := f.Datacenter(ctx, "DC0")
+	if err != nil {
+		t.Fatalf("datacenter: %v", err)
+	}
+	f.SetDatacenter(dc)
+	host, err := f.HostSystem(ctx, "DC0_C0_H1")
+	if err != nil {
+		t.Fatalf("host: %v", err)
+	}
+	task, err := host.EnterMaintenanceMode(ctx, 60, false, nil)
+	if err != nil {
+		t.Fatalf("EnterMaintenanceMode: %v", err)
+	}
+	if err := task.Wait(ctx); err != nil {
+		t.Fatalf("wait for maintenance mode: %v", err)
+	}
+
+	if err := DeleteHost(ctx, c.Client, f, "DC0_C0_H1"); err != nil {
+		t.Fatalf("DeleteHost: %v", err)
+	}
+	if _, err := f.HostSystem(ctx, "DC0_C0_H1"); !IsNotFound(err) {
+		t.Fatalf("host is still in the inventory after its removal: %v", err)
+	}
+	// The one enter is this test's; teardown must not have added another.
+	enters := 0
+	for _, name := range taskLog(t, c, host.Reference()) {
+		if name == "EnterMaintenanceMode" {
+			enters++
+		}
+	}
+	if enters != 1 {
+		t.Fatalf("EnterMaintenanceMode ran %d times, want 1: a host already in maintenance was re-entered", enters)
 	}
 }
 

@@ -23,6 +23,7 @@ import (
 
 	"github.com/vmware/govmomi/find"
 	"github.com/vmware/govmomi/object"
+	"github.com/vmware/govmomi/vim25/mo"
 	"github.com/vmware/govmomi/vim25/soap"
 	vimtypes "github.com/vmware/govmomi/vim25/types"
 )
@@ -80,7 +81,17 @@ func DeleteCluster(ctx context.Context, rt soap.RoundTripper, f *find.Finder, da
 	return waitOrGone(ctx, task, "cluster "+name)
 }
 
+// maintenanceTimeoutSeconds bounds how long a host may take to reach maintenance
+// mode before teardown reports it. A host still running the installer's VMs
+// cannot be evacuated in a reconcile, and teardown converges over retries instead
+// of holding a worker for longer.
+const maintenanceTimeoutSeconds = 300
+
 // DeleteHost removes a nested ESXi host from its cluster.
+//
+// vSphere refuses to remove a host that is in service ("The operation is not
+// allowed in the current state"), so the host is put into maintenance mode first,
+// waited for, and only then removed from its cluster.
 func DeleteHost(ctx context.Context, rt soap.RoundTripper, f *find.Finder, address string) error {
 	host, err := f.HostSystem(ctx, address)
 	if err != nil {
@@ -88,6 +99,9 @@ func DeleteHost(ctx context.Context, rt soap.RoundTripper, f *find.Finder, addre
 			return nil
 		}
 		return fmt.Errorf("ensure: look up host %q: %w", address, err)
+	}
+	if err := enterMaintenanceForRemoval(ctx, host); err != nil {
+		return err
 	}
 	task, err := host.Destroy(ctx)
 	if err != nil {
@@ -97,6 +111,37 @@ func DeleteHost(ctx context.Context, rt soap.RoundTripper, f *find.Finder, addre
 		return fmt.Errorf("ensure: destroy host %q: %w", address, err)
 	}
 	return waitOrGone(ctx, task, "host "+address)
+}
+
+// enterMaintenanceForRemoval puts a host into maintenance mode unless it is
+// already there, and waits for the move. A host that is already in maintenance, or
+// no longer connected (vSphere allows a disconnected host to be removed), is where
+// the removal wants it: no second enter, no error.
+func enterMaintenanceForRemoval(ctx context.Context, host *object.HostSystem) error {
+	var props mo.HostSystem
+	if err := host.Properties(ctx, host.Reference(), []string{"runtime.inMaintenanceMode", "runtime.connectionState"}, &props); err != nil {
+		if IsNotFound(err) || isAlreadyGone(err) {
+			return nil
+		}
+		return fmt.Errorf("ensure: state of host %q: %w", host.Name(), err)
+	}
+	if props.Runtime.InMaintenanceMode || props.Runtime.ConnectionState != vimtypes.HostSystemConnectionStateConnected {
+		return nil
+	}
+	task, err := host.EnterMaintenanceMode(ctx, maintenanceTimeoutSeconds, false, nil)
+	if err != nil {
+		if IsNotFound(err) || isAlreadyGone(err) {
+			return nil
+		}
+		return fmt.Errorf("ensure: put host %q into maintenance mode: %w", host.Name(), err)
+	}
+	if err := task.Wait(ctx); err != nil {
+		if IsNotFound(err) || isAlreadyGone(err) {
+			return nil
+		}
+		return fmt.Errorf("ensure: wait for host %q to enter maintenance mode: %w", host.Name(), err)
+	}
+	return nil
 }
 
 // DeleteDvs removes a distributed switch and its portgroups.
