@@ -94,12 +94,8 @@ func DeployFromOvf(ctx context.Context, c *vim25.Client, f *find.Finder, spec OV
 	}
 
 	if existing, err := f.VirtualMachine(ctx, spec.Name); err == nil {
-		owner, err := ownershipOf(ctx, existing)
-		if err != nil {
-			return nil, false, err
-		}
-		if spec.Owner != "" && owner.Owner != spec.Owner {
-			return nil, false, fmt.Errorf("ovf: %q exists and is owned by %q, not %q", spec.Name, owner.Owner, spec.Owner)
+		if err := adoptExisting(ctx, existing, spec.Owner, spec.Lease, spec.JobNamespace); err != nil {
+			return nil, false, fmt.Errorf("ovf: %w", err)
 		}
 		// A deploy that finished the import but died before its properties were
 		// applied leaves an appliance that boots unconfigured, so a retry has to
@@ -233,19 +229,8 @@ func DeployFromOvf(ctx context.Context, c *vim25.Client, f *find.Finder, spec OV
 	// The import carries the annotations through, but teardown and the sweep
 	// depend on them, so repair them if the appliance came out unowned rather
 	// than leaving a VM nobody can delete.
-	if spec.Owner != "" {
-		if got, ownerErr := ownershipOf(ctx, deployed); ownerErr == nil &&
-			(got.Owner != spec.Owner || got.Lease != spec.Lease || got.JobNamespace != spec.JobNamespace) {
-			task, err := deployed.Reconfigure(ctx, vimtypes.VirtualMachineConfigSpec{
-				Annotation: annotations(spec.Owner, spec.Lease, spec.JobNamespace),
-			})
-			if err != nil {
-				return nil, false, fmt.Errorf("ovf: set owner annotation on %q: %w", spec.Name, err)
-			}
-			if err := task.Wait(ctx); err != nil {
-				return nil, false, fmt.Errorf("ovf: wait for owner annotation on %q: %w", spec.Name, err)
-			}
-		}
+	if err := adoptExisting(ctx, deployed, spec.Owner, spec.Lease, spec.JobNamespace); err != nil {
+		return nil, false, fmt.Errorf("ovf: %w", err)
 	}
 	return deployed, true, nil
 }

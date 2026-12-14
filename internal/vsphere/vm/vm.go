@@ -141,15 +141,8 @@ func CloneFromTemplate(ctx context.Context, f *find.Finder, spec CloneSpec) (*ob
 	}
 
 	if existing, err := f.VirtualMachine(ctx, spec.Name); err == nil {
-		// An existing VM is only ours if it carries our owner annotation.
-		// Anything else is a collision, not an adoption: two environments must
-		// never share a VM name (design §5.3).
-		owner, err := ownershipOf(ctx, existing)
-		if err != nil {
+		if err := adoptExisting(ctx, existing, spec.Owner, spec.Lease, spec.JobNamespace); err != nil {
 			return nil, false, err
-		}
-		if spec.Owner != "" && owner.Owner != spec.Owner {
-			return nil, false, fmt.Errorf("vm: %q exists and is owned by %q, not %q", spec.Name, owner.Owner, spec.Owner)
 		}
 		return existing, false, nil
 	} else if !isNotFound(err) {
@@ -176,13 +169,11 @@ func CloneFromTemplate(ctx context.Context, f *find.Finder, spec CloneSpec) (*ob
 		// Two reconciles can race on the same name (a retried job). The loser
 		// re-reads and adopts, which is the same rule as the check above.
 		if existing, lookupErr := f.VirtualMachine(ctx, spec.Name); lookupErr == nil {
-			owner, ownerErr := ownershipOf(ctx, existing)
-			if ownerErr != nil {
-				return nil, false, ownerErr
-			}
-			if spec.Owner == "" || owner.Owner == spec.Owner {
+			adoptErr := adoptExisting(ctx, existing, spec.Owner, spec.Lease, spec.JobNamespace)
+			if adoptErr == nil {
 				return existing, false, nil
 			}
+			return nil, false, adoptErr
 		}
 		return nil, false, fmt.Errorf("vm: clone %q: %w", spec.Name, err)
 	}
@@ -197,16 +188,8 @@ func CloneFromTemplate(ctx context.Context, f *find.Finder, spec CloneSpec) (*ob
 
 	// The clone does not reliably carry the annotation (vcsim drops it, and an
 	// older vCenter can too), and teardown depends on it, so set it explicitly.
-	if a := annotations(spec.Owner, spec.Lease, spec.JobNamespace); a != "" {
-		task, err := created.Reconfigure(ctx, vimtypes.VirtualMachineConfigSpec{
-			Annotation: a,
-		})
-		if err != nil {
-			return nil, false, fmt.Errorf("vm: set owner annotation on %q: %w", spec.Name, err)
-		}
-		if err := task.Wait(ctx); err != nil {
-			return nil, false, fmt.Errorf("vm: wait for owner annotation on %q: %w", spec.Name, err)
-		}
+	if err := adoptExisting(ctx, created, spec.Owner, spec.Lease, spec.JobNamespace); err != nil {
+		return nil, false, err
 	}
 	return created, true, nil
 }
@@ -377,6 +360,38 @@ func OwnerOf(ctx context.Context, vmObj *object.VirtualMachine) (string, error) 
 // namespace the VMs record, not only which environment claimed them.
 func OwnershipOf(ctx context.Context, vmObj *object.VirtualMachine) (Ownership, error) {
 	return ownershipOf(ctx, vmObj)
+}
+
+// adoptExisting converges the ownership annotations on a VM a deploy found
+// under its own name. A VM carrying a foreign owner annotation is a collision,
+// not an adoption: two environments must never share a VM name (design §5.3).
+// A VM with no owner annotation, or a partial set, is the crash window between
+// the clone or import and its annotation reconfigure: the retry finishes it
+// rather than leaving a VM no reconcile can adopt and no teardown can delete.
+func adoptExisting(ctx context.Context, vmObj *object.VirtualMachine, owner, lease, jobNamespace string) error {
+	if owner == "" {
+		return nil
+	}
+	got, err := ownershipOf(ctx, vmObj)
+	if err != nil {
+		return err
+	}
+	if got.Owner != "" && got.Owner != owner {
+		return fmt.Errorf("vm: %q exists and is owned by %q, not %q", vmObj.Name(), got.Owner, owner)
+	}
+	if got.Owner == owner && got.Lease == lease && got.JobNamespace == jobNamespace {
+		return nil
+	}
+	task, err := vmObj.Reconfigure(ctx, vimtypes.VirtualMachineConfigSpec{
+		Annotation: annotations(owner, lease, jobNamespace),
+	})
+	if err != nil {
+		return fmt.Errorf("vm: set owner annotation on %q: %w", vmObj.Name(), err)
+	}
+	if err := task.Wait(ctx); err != nil {
+		return fmt.Errorf("vm: wait for owner annotation on %q: %w", vmObj.Name(), err)
+	}
+	return nil
 }
 
 // RequireOwner refuses a VM whose owner annotation is not this environment.

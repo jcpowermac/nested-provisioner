@@ -173,6 +173,69 @@ func TestCloneFromTemplateIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestCloneFromTemplateAdoptsAnUnownedClone(t *testing.T) {
+	_, f, templates := startVCSim(t)
+	ctx := context.Background()
+	spec := specFor(templates[0].Name())
+
+	// The crash window is a VM that exists with no owner annotation: build it
+	// by cloning with no Owner, then retry with one, as the interrupted run
+	// would have been retried after it set the annotations in its spec.
+	naked := specFor(templates[0].Name())
+	naked.Owner = ""
+	naked.Lease = ""
+	naked.JobNamespace = ""
+	if _, _, err := CloneFromTemplate(ctx, f, naked); err != nil {
+		t.Fatalf("first clone: %v", err)
+	}
+
+	adopted, created, err := CloneFromTemplate(ctx, f, spec)
+	if err != nil {
+		t.Fatalf("retry over an unowned VM: %v", err)
+	}
+	if created {
+		t.Fatal("retry reported created=true for an existing VM")
+	}
+	got, err := OwnershipOf(ctx, adopted)
+	if err != nil {
+		t.Fatalf("read ownership: %v", err)
+	}
+	if got.Owner != spec.Owner {
+		t.Errorf("owner annotation = %q, want %q", got.Owner, spec.Owner)
+	}
+	if got.JobNamespace != spec.JobNamespace {
+		t.Errorf("job-namespace annotation = %q, want %q", got.JobNamespace, spec.JobNamespace)
+	}
+}
+
+func TestCloneFromTemplateRefusesAForeignOwner(t *testing.T) {
+	_, f, templates := startVCSim(t)
+	ctx := context.Background()
+	spec := specFor(templates[0].Name())
+
+	cloned, _, err := CloneFromTemplate(ctx, f, spec)
+	if err != nil {
+		t.Fatalf("first clone: %v", err)
+	}
+	task, err := cloned.Reconfigure(ctx, vimtypes.VirtualMachineConfigSpec{
+		Annotation: OwnerAnnotation + "=ci-op-someone-else",
+	})
+	if err != nil {
+		t.Fatalf("re-annotate: %v", err)
+	}
+	if err := task.Wait(ctx); err != nil {
+		t.Fatalf("wait for re-annotate: %v", err)
+	}
+
+	_, _, err = CloneFromTemplate(ctx, f, spec)
+	if err == nil {
+		t.Fatal("CloneFromTemplate adopted a VM owned by another environment")
+	}
+	if !strings.Contains(err.Error(), "owned by") {
+		t.Errorf("error %q does not name the owner", err)
+	}
+}
+
 func TestCloneFromTemplateRequiresAName(t *testing.T) {
 	_, f, _ := startVCSim(t)
 	if _, _, err := CloneFromTemplate(context.Background(), f, CloneSpec{}); err == nil {

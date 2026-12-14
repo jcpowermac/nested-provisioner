@@ -172,6 +172,48 @@ func TestDeployFromOvfIsIdempotent(t *testing.T) {
 	_ = c
 }
 
+func TestDeployFromOvfAdoptsAnUnownedVM(t *testing.T) {
+	c, f := startVCSimWithFolder(t)
+	ctx := context.Background()
+	descriptor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(minimalOVF))
+	}))
+	t.Cleanup(descriptor.Close)
+
+	spec := OVFSpec{
+		Name: "esxi-template", OVFURL: descriptor.URL + "/esxi.ovf",
+		Folder: "vm/nested", Datacenter: "DC0", Cluster: "DC0_C0",
+		Owner:        "ci-op-abc-1",
+		Lease:        "lease-1",
+		JobNamespace: "ci-op-abc123",
+	}
+	// The crash window is a VM that exists with no owner annotation: deploy with
+	// no Owner first, then retry with one, as the interrupted run would have been
+	// retried after it set the annotations in its spec.
+	naked := spec
+	naked.Owner = ""
+	naked.Lease = ""
+	naked.JobNamespace = ""
+	if _, _, err := DeployFromOvf(ctx, c.Client, f, naked); err != nil {
+		t.Fatalf("first deploy: %v", err)
+	}
+
+	adopted, created, err := DeployFromOvf(ctx, c.Client, f, spec)
+	if err != nil {
+		t.Fatalf("retry over an unowned VM: %v", err)
+	}
+	if created {
+		t.Fatal("retry reported created=true for an existing VM")
+	}
+	got, err := OwnershipOf(ctx, adopted)
+	if err != nil {
+		t.Fatalf("read ownership: %v", err)
+	}
+	if got.Owner != spec.Owner {
+		t.Errorf("owner annotation = %q, want %q", got.Owner, spec.Owner)
+	}
+}
+
 func TestDeployFromOvfRequiresAName(t *testing.T) {
 	c, f := startVCSimWithFolder(t)
 	if _, _, err := DeployFromOvf(context.Background(), c.Client, f, OVFSpec{}); err == nil {
