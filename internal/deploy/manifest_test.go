@@ -22,6 +22,7 @@ package deploy
 
 import (
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -249,5 +250,21 @@ func TestNamespaceMatchesTheLeaseNamespace(t *testing.T) {
 		if got, _ := meta["name"].(string); got != "vsphere-infra-helpers" {
 			t.Errorf("Namespace name = %q", got)
 		}
+	}
+}
+
+// The install script is a deliverable like deploy.yaml: this keeps it present,
+// executable and syntactically valid without a cluster.
+func TestInstallScriptIsValid(t *testing.T) {
+	info, err := os.Stat("../../deploy/install.sh")
+	if err != nil {
+		t.Fatalf("deploy/install.sh: %v", err)
+	}
+	if info.Mode()&0o111 == 0 {
+		t.Error("deploy/install.sh is not executable")
+	}
+	cmd := exec.Command("bash", "-n", "../../deploy/install.sh")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("bash -n deploy/install.sh: %v: %s", err, out)
 	}
 }
