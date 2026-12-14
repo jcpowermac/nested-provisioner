@@ -24,13 +24,15 @@ CRD=config/crd/bases/nested.openshift.io_nestedenvironments.yaml
 IMAGE="${IMAGE:-}"
 
 oc apply -f "$CRD"
-oc apply -f deploy.yaml
 
-# The deployment's image is whatever deploy.yaml carries; an override points it
-# elsewhere (the internal registry build on the test cluster, quay in
-# production) without editing the manifest.
+# With an IMAGE override, substitute it into the streamed manifest so a re-run
+# with the same IMAGE is a no-op: oc set image after the apply would round-trip
+# through deploy.yaml's pinned ref and restart the pod on every GitOps apply.
+# Without one, deploy.yaml's pinned ref is the truth.
 if [[ -n "$IMAGE" ]]; then
-	oc set image deploy/nested-provisioner manager="$IMAGE" -n "$NS"
+	oc apply -f <(sed "s|^[[:space:]]*image: .*|          image: ${IMAGE}|" deploy.yaml)
+else
+	oc apply -f deploy.yaml
 fi
 
 # Wait for the CRD to be Established before touching any CR or starting checks.
