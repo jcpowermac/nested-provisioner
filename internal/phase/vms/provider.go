@@ -134,14 +134,17 @@ func (p *VSphereProvisioner) EnsureHost(ctx context.Context, env *v1alpha1.Neste
 	}
 
 	// The cluster is the only thing that knows which hardware versions its ESXi
-	// hosts support, so ask it instead of pinning a constant.
+	// hosts support, so ask it instead of pinning a constant — but the guest
+	// ESXi is the ceiling: a vCenter 9 cluster defaults to vmx-22, which only an
+	// ESXi 9.0 guest can run, and an over-versioned nested host fails VMFS
+	// creation with a blank "host configuration" fault (found live).
 	version, err := ensure.ClusterHardwareVersion(ctx, c.Finder(), target.Cluster)
 	if err != nil {
 		return Host{}, err
 	}
-	spec.Version = version
-	logf.FromContext(ctx).V(1).Info("resolved the cluster's hardware version",
-		"cluster", target.Cluster, "version", version)
+	spec.Version = ensure.HardwareVersionAtMost(version, env.Spec.Media.ESXi.Version)
+	logf.FromContext(ctx).V(1).Info("resolved the host hardware version",
+		"cluster", target.Cluster, "clusterDefault", version, "version", spec.Version)
 
 	cloned, _, err := p.deployHost(ctx, c.Client, c.Finder(), env, target, spec)
 	if err != nil {

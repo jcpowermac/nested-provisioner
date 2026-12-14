@@ -93,3 +93,35 @@ func TestPickHardwareVersion(t *testing.T) {
 		})
 	}
 }
+
+// The live finding that drove this: a vCenter 9 cluster defaults its hosts to
+// vmx-22, which only an ESXi 9.0 guest can run; the 8.0u2 nested guest
+// deployed at 22 failed VMFS creation with nothing but "An error occurred
+// during host configuration" (vmkernel: "type [vmfs6] => Not supported"). The
+// guest's own build is the ceiling, and the cluster's default is only a wish.
+func TestHardwareVersionAtMost(t *testing.T) {
+	cases := []struct {
+		want, esxi, expect string
+	}{
+		// The live case: cluster 22, guest 8.0u2c -> 21, its maximum.
+		{"vmx-22", "8.0u2c", "vmx-21"},
+		{"vmx-21", "8.0u2c", "vmx-21"},
+		{"vmx-20", "8.0", "vmx-20"},
+		{"vmx-22", "8.0u1", "vmx-20"},
+		{"vmx-22", "9.0.1", "vmx-22"},
+		{"vmx-22", "7.0u3q", "vmx-19"},
+		{"vmx-19", "7.0", "vmx-17"},
+		{"vmx-22", "6.7u2", "vmx-15"},
+		// An unparseable or empty version is advisory, as preflight already
+		// treats it: it caps nothing.
+		{"vmx-22", "", "vmx-22"},
+		{"vmx-22", "banana", "vmx-22"},
+		// Build metadata is ignored.
+		{"vmx-22", "8.0u2c-23825572", "vmx-21"},
+	}
+	for _, c := range cases {
+		if got := HardwareVersionAtMost(c.want, c.esxi); got != c.expect {
+			t.Errorf("HardwareVersionAtMost(%q, %q) = %q, want %q", c.want, c.esxi, got, c.expect)
+		}
+	}
+}
