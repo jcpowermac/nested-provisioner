@@ -55,6 +55,8 @@ type VSphereFabric struct {
 	DeviceCTD string
 	// DatastoreCreator builds a VMFSCreator for a host.
 	DatastoreCreator func(ctx context.Context, f *find.Finder, hostAddress string) (ensure.VMFSCreator, error)
+	// NasCreator builds a NasCreator for a host.
+	NasCreator func(ctx context.Context, f *find.Finder, hostAddress string) (ensure.NasCreator, error)
 	// TagAPI builds the vAPI tag surface for the nested vCenter; nil builds a
 	// real one from the connection's REST client.
 	TagAPI func(ctx context.Context, c *vsphere.Client) (ensure.TagAPI, error)
@@ -238,6 +240,36 @@ func (f *VSphereFabric) EnsureDatastores(ctx context.Context, env *v1alpha1.Nest
 		objects = append(objects, Object("Datastore", plan.Name))
 	}
 	return objects, nil
+}
+
+// EnsureSharedDatastore mounts the shared NFS export on every host. One
+// ObservedObject for the whole environment, not one per host: status.objects
+// is a map keyed by kind+name, and every host mounts the same name.
+func (f *VSphereFabric) EnsureSharedDatastore(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error) {
+	c, err := f.connect(ctx, env)
+	if err != nil {
+		return nil, err
+	}
+	if f.NasCreator == nil {
+		return nil, fmt.Errorf("fabric: no nas creator configured")
+	}
+	plans := SharedDatastorePlans(top, HostAddresses(env), env)
+	if len(plans) == 0 {
+		return nil, nil
+	}
+	for _, plan := range plans {
+		if plan.Address == "" {
+			return nil, fmt.Errorf("%w: host %q has no address yet", ensure.ErrNotReady, plan.Host)
+		}
+		creator, err := f.NasCreator(ctx, c.Finder(), plan.Address)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := ensure.EnsureNfsDatastore(ctx, creator, plan.Mount); err != nil {
+			return nil, err
+		}
+	}
+	return []v1alpha1.ObservedObject{Object("Datastore", plans[0].Mount.Name)}, nil
 }
 
 // EnsureDvs creates the distributed switches.
@@ -495,6 +527,10 @@ func (f *VSphereFabric) DeleteStep(ctx context.Context, env *v1alpha1.NestedEnvi
 				return err
 			}
 		}
+	case "shared datastore":
+		// The mount lives on the hosts, so removing the hosts removes it; the
+		// export itself is never touched (design §8).
+		return nil
 	case "datastores":
 		// Datastores live on the hosts, so removing the hosts removes them.
 		return nil

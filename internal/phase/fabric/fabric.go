@@ -47,6 +47,9 @@ type Fabric interface {
 	EnsureHostConfig(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error)
 	// EnsureDatastores creates the per-host VMFS datastores.
 	EnsureDatastores(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error)
+	// EnsureSharedDatastore mounts the shared datastore on every host; nil
+	// plans mean it is a no-op.
+	EnsureSharedDatastore(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error)
 	// EnsureDvs creates the distributed switch.
 	EnsureDvs(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error)
 	// EnsureDvsHosts joins the hosts to the distributed switch.
@@ -96,6 +99,7 @@ func (p *Phase) steps() []step {
 		{"hosts", p.fabric.EnsureHosts},
 		{"host config", p.fabric.EnsureHostConfig},
 		{"datastores", p.fabric.EnsureDatastores},
+		{"shared datastore", p.fabric.EnsureSharedDatastore},
 		{"dvswitch", p.fabric.EnsureDvs},
 		{"dvs host", p.fabric.EnsureDvsHosts},
 		{"portgroups", p.fabric.EnsurePortGroups},

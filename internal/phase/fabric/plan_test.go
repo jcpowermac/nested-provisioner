@@ -195,3 +195,53 @@ func TestZoneRegionTags(t *testing.T) {
 		t.Fatalf("zone/region = %q/%q", zone, region)
 	}
 }
+
+// The shared datastore is one mount per host of the same export, derived from
+// the spec; nothing to share, no plans (Appendix A row 16).
+func TestSharedDatastorePlans(t *testing.T) {
+	e, top := env()
+	addresses := map[string]string{"np-live-1": "10.0.0.1", "np-live-2": "10.0.0.2"}
+	e.Spec.DatastoreSharing = "Shared"
+	e.Spec.SharedDatastore = &v1alpha1.SharedDatastoreSpec{NFS: &v1alpha1.NFSSpec{
+		Server: "fsf-dal1003h-fz.adn.networklayer.com",
+		Path:   "/DSW02SEV2284482_22/data01",
+	}}
+
+	plans := SharedDatastorePlans(top, addresses, e)
+	if len(plans) != len(top.Hosts) {
+		t.Fatalf("plans = %d, want one per host (%d)", len(plans), len(top.Hosts))
+	}
+	for i, plan := range plans {
+		if plan.Host != top.Hosts[i] || plan.Address != addresses[plan.Host] {
+			t.Errorf("plan %d = %+v, want host %q with its address", i, plan, top.Hosts[i])
+		}
+		m := plan.Mount
+		if m.Name != "data01" {
+			t.Errorf("mount name = %q, want the export path's last component", m.Name)
+		}
+		if m.RemoteServer != "fsf-dal1003h-fz.adn.networklayer.com" || m.RemotePath != "/DSW02SEV2284482_22/data01" {
+			t.Errorf("mount = %+v", m)
+		}
+		if m.Type != "" {
+			t.Errorf("the plan should not default the protocol; EnsureNfsDatastore does: %+v", m)
+		}
+		if m.AccessMode != "readwrite" {
+			t.Errorf("default access mode = %q, want readwrite", m.AccessMode)
+		}
+	}
+
+	e.Spec.SharedDatastore.NFS.Access = "ReadOnly"
+	if m := SharedDatastorePlans(top, addresses, e)[0].Mount; m.AccessMode != "read" {
+		t.Errorf("ReadOnly became %q", m.AccessMode)
+	}
+
+	e.Spec.DatastoreSharing = "Dedicated"
+	if plans := SharedDatastorePlans(top, addresses, e); plans != nil {
+		t.Error("Dedicated still produced shared datastore plans")
+	}
+	e.Spec.DatastoreSharing = "Shared"
+	e.Spec.SharedDatastore = nil
+	if plans := SharedDatastorePlans(top, addresses, e); plans != nil {
+		t.Error("no spec.sharedDatastore still produced plans")
+	}
+}

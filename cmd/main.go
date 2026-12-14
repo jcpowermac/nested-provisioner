@@ -269,10 +269,13 @@ func main() {
 		// (addhosts_vcenter.yml:109).
 		HostUsername: "root",
 		HostPassword: os.Getenv("NESTED_HOST_PASSWORD"),
-		// VMFS is the one fabric step vcsim cannot model, so its adapter is the
-		// only place a real disk is touched.
+		// VMFS and the NFS mount are the fabric steps vcsim cannot model, so their
+		// adapters are the only places a real disk or export is touched.
 		DatastoreCreator: func(ctx context.Context, f *find.Finder, hostAddress string) (ensure.VMFSCreator, error) {
 			return ensure.NewHostVMFSCreator(ctx, f, hostAddress)
+		},
+		NasCreator: func(ctx context.Context, f *find.Finder, hostAddress string) (ensure.NasCreator, error) {
+			return ensure.NewHostNasCreator(ctx, f, hostAddress)
 		},
 	}
 	phases := []controller.Phase{

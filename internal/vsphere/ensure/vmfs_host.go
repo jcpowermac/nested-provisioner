@@ -58,7 +58,7 @@ func NewHostVMFSCreator(ctx context.Context, f *find.Finder, hostAddress string)
 
 // Datastores lists the datastore names mounted on this host.
 func (c *HostVMFSCreator) Datastores(ctx context.Context) ([]string, error) {
-	datastores, err := c.hostDatastores(ctx)
+	datastores, err := hostDatastores(ctx, c.host)
 	if err != nil {
 		return nil, err
 	}
@@ -110,7 +110,7 @@ func (c *HostVMFSCreator) CandidateDisks(ctx context.Context) ([]VMFSDevice, err
 // DatastoreOnDevice returns the datastore already using this device, so a shared
 // or reused LUN is never formatted twice.
 func (c *HostVMFSCreator) DatastoreOnDevice(ctx context.Context, canonicalName string) (string, error) {
-	datastores, err := c.hostDatastores(ctx)
+	datastores, err := hostDatastores(ctx, c.host)
 	if err != nil {
 		return "", err
 	}
@@ -138,6 +138,71 @@ func (c *HostVMFSCreator) DatastoreOnDevice(ctx context.Context, canonicalName s
 		}
 	}
 	return "", nil
+}
+
+// HostNasCreator is the real NasCreator for one host: it mounts an NFS
+// export through the host's datastore system, which is what the Ansible's
+// vmware_host_datastore does (create_datastore.yml:55-64).
+type HostNasCreator struct {
+	host      *object.HostSystem
+	datastore *object.HostDatastoreSystem
+}
+
+// NewHostNasCreator resolves a host by address and returns its creator.
+func NewHostNasCreator(ctx context.Context, f *find.Finder, hostAddress string) (*HostNasCreator, error) {
+	host, err := f.HostSystem(ctx, hostAddress)
+	if err != nil {
+		return nil, fmt.Errorf("ensure: host %q: %w", hostAddress, err)
+	}
+	datastoreSystem, err := host.ConfigManager().DatastoreSystem(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("ensure: datastore system of %q: %w", hostAddress, err)
+	}
+	return &HostNasCreator{host: host, datastore: datastoreSystem}, nil
+}
+
+// Datastores lists the datastore names mounted on this host.
+func (c *HostNasCreator) Datastores(ctx context.Context) ([]string, error) {
+	return datastoreNames(ctx, c.host)
+}
+
+// CreateNas mounts the export as a datastore. LocalPath names the datastore,
+// which is the field that makes the name deterministic; the v3 wire type is
+// "nfs" while 4.1 is "nfs41".
+func (c *HostNasCreator) CreateNas(ctx context.Context, spec NasMountSpec) error {
+	kind := spec.Type
+	if kind == "nfs3" {
+		kind = "nfs"
+	}
+	_, err := c.datastore.CreateNasDatastore(ctx, vimtypes.HostNasVolumeSpec{
+		LocalPath:  spec.Name,
+		RemoteHost: spec.RemoteServer,
+		RemotePath: spec.RemotePath,
+		Type:       kind,
+		AccessMode: spec.AccessMode,
+	})
+	if err != nil {
+		return fmt.Errorf("ensure: mount nfs datastore %q: %w", spec.Name, err)
+	}
+	return nil
+}
+
+// datastoreNames lists the names of the datastores mounted on a host, which
+// is how both creators answer "is it already mounted".
+func datastoreNames(ctx context.Context, host *object.HostSystem) ([]string, error) {
+	datastores, err := hostDatastores(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(datastores))
+	for _, ds := range datastores {
+		name, err := ds.ObjectName(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("ensure: name of a datastore on %q: %w", host.Name(), err)
+		}
+		names = append(names, name)
+	}
+	return names, nil
 }
 
 // CreateVMFS formats the device as VMFS and creates the datastore. The device is
@@ -175,16 +240,16 @@ func (c *HostVMFSCreator) CreateVMFS(ctx context.Context, name, devicePath strin
 	return nil
 }
 
-// hostDatastores resolves the datastores mounted on this host. v0.56 has no
+// hostDatastores resolves the datastores mounted on a host. v0.56 has no
 // HostSystem.Datastores helper, so it reads the host's property.
-func (c *HostVMFSCreator) hostDatastores(ctx context.Context) ([]*object.Datastore, error) {
+func hostDatastores(ctx context.Context, host *object.HostSystem) ([]*object.Datastore, error) {
 	var props mo.HostSystem
-	if err := c.host.Properties(ctx, c.host.Reference(), []string{"datastore"}, &props); err != nil {
-		return nil, fmt.Errorf("ensure: datastores of %q: %w", c.host.Name(), err)
+	if err := host.Properties(ctx, host.Reference(), []string{"datastore"}, &props); err != nil {
+		return nil, fmt.Errorf("ensure: datastores of %q: %w", host.Name(), err)
 	}
 	out := make([]*object.Datastore, 0, len(props.Datastore))
 	for _, ref := range props.Datastore {
-		out = append(out, object.NewDatastore(c.host.Client(), ref))
+		out = append(out, object.NewDatastore(host.Client(), ref))
 	}
 	return out, nil
 }

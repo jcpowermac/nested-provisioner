@@ -220,3 +220,115 @@ func TestEnsureVmfsDatastoreUsesTheDevicePath(t *testing.T) {
 		t.Errorf("created = %v, want the device path", f.created)
 	}
 }
+
+type fakeNasCreator struct {
+	datastores []string
+	mounted    []NasMountSpec
+	listErr    error
+	mountErr   error
+}
+
+func (f *fakeNasCreator) Datastores(context.Context) ([]string, error) {
+	return f.datastores, f.listErr
+}
+
+func (f *fakeNasCreator) CreateNas(_ context.Context, spec NasMountSpec) error {
+	if f.mountErr != nil {
+		return f.mountErr
+	}
+	f.mounted = append(f.mounted, spec)
+	return nil
+}
+
+func nasMount() NasMountSpec {
+	return NasMountSpec{
+		Name:         "data01",
+		RemoteServer: "fsf-dal1003h-fz.adn.networklayer.com",
+		RemotePath:   "/DSW02SEV2284482_22/data01",
+		Type:         "nfs41",
+		AccessMode:   "readwrite",
+	}
+}
+
+// The shared datastore is mounted on every host, idempotently: a name match is
+// done no matter who mounted it, and the defaults are applied when the spec
+// leaves them out (Appendix A row 16).
+func TestEnsureNfsDatastore(t *testing.T) {
+	cases := []struct {
+		name     string
+		existing []string
+		spec     NasMountSpec
+		created  bool
+		want     NasMountSpec
+	}{
+		{
+			name:    "missing is created",
+			spec:    nasMount(),
+			created: true,
+			want:    nasMount(),
+		},
+		{
+			name:     "mounted by that name is done",
+			existing: []string{"OSDATA", "data01"},
+			spec:     nasMount(),
+			created:  false,
+		},
+		{
+			name: "nfs41 and read-write are the defaults",
+			spec: NasMountSpec{
+				Name:         "data01",
+				RemoteServer: "nfs.example.com",
+				RemotePath:   "/export/data01",
+			},
+			created: true,
+			want: NasMountSpec{
+				Name:         "data01",
+				RemoteServer: "nfs.example.com",
+				RemotePath:   "/export/data01",
+				Type:         "nfs41",
+				AccessMode:   "readwrite",
+			},
+		},
+		{
+			name: "the read-only mode is passed through",
+			spec: NasMountSpec{Name: "data01", RemoteServer: "s", RemotePath: "/p/data01",
+				Type: "nfs3", AccessMode: "read"},
+			created: true,
+			want: NasMountSpec{Name: "data01", RemoteServer: "s", RemotePath: "/p/data01",
+				Type: "nfs3", AccessMode: "read"},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := &fakeNasCreator{datastores: c.existing}
+			created, err := EnsureNfsDatastore(context.Background(), f, c.spec)
+			if err != nil {
+				t.Fatalf("EnsureNfsDatastore: %v", err)
+			}
+			if created != c.created {
+				t.Errorf("created = %v, want %v", created, c.created)
+			}
+			if !c.created {
+				if len(f.mounted) != 0 {
+					t.Error("a mounted datastore was mounted again")
+				}
+				return
+			}
+			if len(f.mounted) != 1 || f.mounted[0] != c.want {
+				t.Errorf("mounted %+v, want %+v", f.mounted, c.want)
+			}
+		})
+	}
+}
+
+func TestEnsureNfsDatastoreRejectsAnIncompleteSpec(t *testing.T) {
+	for _, spec := range []NasMountSpec{
+		{RemoteServer: "s", RemotePath: "/p"},
+		{Name: "n", RemotePath: "/p"},
+		{Name: "n", RemoteServer: "s", RemotePath: "relative"},
+	} {
+		if _, err := EnsureNfsDatastore(context.Background(), &fakeNasCreator{}, spec); err == nil {
+			t.Errorf("EnsureNfsDatastore accepted %+v", spec)
+		}
+	}
+}

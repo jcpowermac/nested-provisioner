@@ -253,3 +253,40 @@ func SortedKeys(m map[string]string) []string {
 func (p ClusterPlan) String() string {
 	return fmt.Sprintf("%s/%s", p.Datacenter, p.Name)
 }
+
+// NasPlan is one host's mount of the shared datastore.
+type NasPlan struct {
+	Host    string
+	Address string
+	Mount   ensure.NasMountSpec
+}
+
+// SharedDatastorePlans lists one mount per host of the shared NFS export.
+// Nil when there is nothing to share: no spec.sharedDatastore, or
+// datastoreSharing is "Dedicated" — in both cases the per-host VMFS
+// datastores are the storage (design Appendix A row 16).
+func SharedDatastorePlans(top *platform.Topology, addresses map[string]string, env *v1alpha1.NestedEnvironment) []NasPlan {
+	if env.Spec.DatastoreSharing == "Dedicated" || env.Spec.SharedDatastore == nil || env.Spec.SharedDatastore.NFS == nil {
+		return nil
+	}
+	nfs := env.Spec.SharedDatastore.NFS
+	mount := ensure.NasMountSpec{
+		// The datastore name is the export path's last component: the name
+		// ESXi would give the mount anyway, and what install-config references.
+		Name:         path.Base(strings.TrimSuffix(nfs.Path, "/")),
+		RemoteServer: nfs.Server,
+		RemotePath:   nfs.Path,
+		Type:         nfs.Type,
+	}
+	switch nfs.Access {
+	case "ReadOnly":
+		mount.AccessMode = "read"
+	default:
+		mount.AccessMode = "readwrite"
+	}
+	out := make([]NasPlan, 0, len(top.Hosts))
+	for _, host := range top.Hosts {
+		out = append(out, NasPlan{Host: host, Address: addresses[host], Mount: mount})
+	}
+	return out
+}
