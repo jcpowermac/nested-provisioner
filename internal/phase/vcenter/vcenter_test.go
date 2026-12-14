@@ -114,6 +114,9 @@ func TestReconcileRequeuesWhileTheApplianceIsBooting(t *testing.T) {
 // because the CI step copies both into SHARED_DIR.
 func TestReconcileSetsVCenterStatusOnlyWhenComplete(t *testing.T) {
 	e, top := env()
+	// The confirming read from an earlier pass, already folded into status by
+	// the controller: with the bundle unchanged, this pass finishes.
+	e.Status.VCenter = &v1alpha1.ObservedVCenter{Address: "10.0.0.9", CACert: "PEM"}
 	f := &fakeProvisioner{state: Appliance{
 		Name: "ci-op-abc-1-vcenter", PoweredOn: true, Ready: true,
 		Address: "10.0.0.9", CACert: "PEM",
@@ -237,5 +240,56 @@ func TestNewDefaultsTheRequeue(t *testing.T) {
 	}
 	if time.Duration(p.requeue) <= 0 {
 		t.Error("requeue must be positive or a blocked appliance is never retried")
+	}
+}
+
+// The appliance can regenerate its certificate during first boot, so the first
+// read can be the pre-regeneration bundle (design Appendix A row 11): the phase
+// publishes what it read but reports Done only once a second pass reads the
+// same bundle, and a later regeneration is picked up the same way.
+func TestReconcileRequiresAStableCertificate(t *testing.T) {
+	e, top := env()
+	f := &fakeProvisioner{state: Appliance{
+		Name: "ci-op-abc-1-vcenter", PoweredOn: true, Ready: true,
+		Address: "10.0.0.9", CACert: "PEM",
+	}}
+	p := New(f)
+
+	res, err := p.Reconcile(context.Background(), e, top)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if res.Done {
+		t.Fatal("Done = true on the first certificate read")
+	}
+	if res.VCenter == nil || res.VCenter.CACert != "PEM" {
+		t.Fatalf("the first read was not published: %+v", res.VCenter)
+	}
+	if res.RequeueAfter <= 0 {
+		t.Error("no requeue requested for the confirming read")
+	}
+
+	// The controller folds the observation into status; the next pass reads the
+	// same bundle and finishes.
+	e.Status.VCenter = res.VCenter
+	res, err = p.Reconcile(context.Background(), e, top)
+	if err != nil {
+		t.Fatalf("second Reconcile: %v", err)
+	}
+	if !res.Done {
+		t.Fatal("Done = false after two identical reads")
+	}
+
+	// A regenerated certificate: published, and Done withdrawn until it holds.
+	f.state.CACert = "PEM-REGENERATED"
+	res, err = p.Reconcile(context.Background(), e, top)
+	if err != nil {
+		t.Fatalf("Reconcile after regeneration: %v", err)
+	}
+	if res.Done {
+		t.Fatal("Done = true on a changed certificate")
+	}
+	if res.VCenter == nil || res.VCenter.CACert != "PEM-REGENERATED" {
+		t.Fatalf("the regenerated certificate was not published: %+v", res.VCenter)
 	}
 }

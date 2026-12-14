@@ -115,13 +115,23 @@ func (p *Phase) Reconcile(ctx context.Context, env *v1alpha1.NestedEnvironment, 
 		return result, nil
 	}
 
-	result.Done = true
 	result.VCenter = &v1alpha1.ObservedVCenter{
 		// The installer dials the address; the step converts it to a PTR record.
 		Server:  appliance.Address,
 		Address: appliance.Address,
 		CACert:  appliance.CACert,
 	}
+
+	// The appliance can regenerate its certificate during first boot, so a read
+	// can be the pre-regeneration bundle (design Appendix A row 11): publish what
+	// was read, but report Done only once a second pass reads the same bundle. A
+	// later regeneration is picked up the same way, one requeue later.
+	if env.Status.VCenter == nil || env.Status.VCenter.CACert != appliance.CACert {
+		result.RequeueAfter = p.requeue
+		return result, nil
+	}
+
+	result.Done = true
 	return result, nil
 }
 
