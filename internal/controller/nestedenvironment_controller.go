@@ -28,6 +28,8 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -35,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	"github.com/jcpowermac/nested-provisioner/api/v1alpha1"
 	"github.com/jcpowermac/nested-provisioner/internal/platform"
@@ -160,6 +163,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			// and a stale object from an earlier pass is how a host keeps an address
 			// it no longer has and blocks the phases behind it.
 			env.Status.Objects = mergeObjects(env.Status.Objects, append(observed, res.Objects...), false)
+			setObjectDeadlines(env.Status.Objects, r.now().Add(blockRequeue))
 			if res.VCenter != nil {
 				env.Status.VCenter = res.VCenter
 			}
@@ -183,9 +187,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			setCondition(&env, metav1.Condition{Type: v1alpha1.ConditionReady, Status: metav1.ConditionFalse, Reason: reason, Message: msg})
 			meta.RemoveStatusCondition(&env.Status.Conditions, v1alpha1.ConditionDegraded)
 			env.Status.Objects = mergeObjects(env.Status.Objects, observed, false)
+			after := minimumRequeue(results, blockRequeue)
+			setObjectDeadlines(env.Status.Objects, r.now().Add(after))
 			env.Status.ObservedGeneration = env.Generation
 			env.Status.LastSyncTime = &metav1.Time{Time: r.now()}
-			return r.requeueAfter(ctx, minimumRequeue(results, blockRequeue), &env, statusBase)
+			return r.requeueAfter(ctx, after, &env, statusBase)
 		}
 	}
 
@@ -194,6 +200,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	setCondition(&env, metav1.Condition{Type: v1alpha1.ConditionProgressing, Status: metav1.ConditionFalse, Reason: v1alpha1.ReasonProvisioned, Message: "all phases converged"})
 	meta.RemoveStatusCondition(&env.Status.Conditions, v1alpha1.ConditionDegraded)
 	env.Status.Objects = mergeObjects(env.Status.Objects, observed, true)
+	setObjectDeadlines(env.Status.Objects, time.Time{})
 	env.Status.ObservedGeneration = env.Generation
 	env.Status.LastSyncTime = &metav1.Time{Time: r.now()}
 
@@ -360,6 +367,45 @@ func (r *Reconciler) requeueAfter(ctx context.Context, after time.Duration, env,
 	return ctrl.Result{RequeueAfter: after}, nil
 }
 
+// setObjectDeadlines records when the next pass looks at each object. The
+// in-memory requeue dies with the pod; this is what survives a restart and
+// lets the startup re-list (and a human) see that a wait was interrupted
+// (design §14.3). A zero at clears: a converged environment waits on nothing.
+func setObjectDeadlines(objects []v1alpha1.ObservedObject, at time.Time) {
+	for i := range objects {
+		if at.IsZero() {
+			objects[i].Deadline = nil
+			continue
+		}
+		objects[i].Deadline = &metav1.Time{Time: at}
+	}
+}
+
+// startupRelist enqueues every environment that has not finished converging.
+// A restart loses every in-memory RequeueAfter (design §14.3): without this, a
+// controller that comes back mid-wait leaves its Progressing environments
+// sitting untouched until the resync. Ready environments are left alone — one
+// missed 5-minute drift poll is cheap — and deleting ones already have an
+// event in the queue.
+func (r *Reconciler) startupRelist(ctx context.Context, q workqueue.TypedRateLimitingInterface[ctrl.Request]) error {
+	var envs v1alpha1.NestedEnvironmentList
+	if err := r.List(ctx, &envs); err != nil {
+		return fmt.Errorf("re-list environments: %w", err)
+	}
+	for i := range envs.Items {
+		env := &envs.Items[i]
+		if !env.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if meta.IsStatusConditionTrue(env.Status.Conditions, v1alpha1.ConditionReady) {
+			continue
+		}
+		logf.FromContext(ctx).Info("requeueing an unfinished environment after restart", "environment", env.Name)
+		q.Add(ctrl.Request{NamespacedName: types.NamespacedName{Namespace: env.Namespace, Name: env.Name}})
+	}
+	return nil
+}
+
 // SetupWithManager registers the controller. maxConcurrent must cover peak
 // concurrent environments: a reconcile never blocks on a 20-40 minute OVF
 // deploy, but it still occupies a worker while it runs (design §14.1).
@@ -376,6 +422,9 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager, maxConcurrent int) error
 		// promises; deletion still reaches the reconciler, GenerationChanged
 		// passes Create and Delete through.
 		For(&v1alpha1.NestedEnvironment{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		// The startup re-list (design §14.3): it runs once when the source starts,
+		// after the cache has synced, so the List it does sees the world.
+		WatchesRawSource(source.Func(r.startupRelist)).
 		Named("nestedenvironment").
 		WithOptions(controller.Options{MaxConcurrentReconciles: maxConcurrent}).
 		Complete(r)

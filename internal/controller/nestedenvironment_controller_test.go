@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -917,5 +918,97 @@ func TestReconcileFailedPhaseKeepsEarlierObservations(t *testing.T) {
 	}
 	if cond := condition(got, "Degraded"); cond == nil || cond.Status != metav1.ConditionTrue {
 		t.Error("a failing phase did not degrade the environment")
+	}
+}
+
+// A restart must not strand a Progressing environment: the in-memory
+// RequeueAfter dies with the pod, so the next poll time is persisted on each
+// object and cleared when the environment converges (design §14.3).
+func TestReconcilePersistsTheNextPollDeadline(t *testing.T) {
+	env := newEnv()
+	p := &stubPhase{name: "vm", done: false, requeue: 30 * time.Second, objects: []v1alpha1.ObservedObject{
+		{Kind: "VirtualMachine", Name: "ci-op-abc-1-1"},
+	}}
+	r, c := newReconciler(t, []Phase{p}, env)
+
+	reconcile(t, r, env.Name)
+	got := get(t, c, env.Name)
+	if len(got.Status.Objects) != 1 {
+		t.Fatalf("objects = %+v, want the one the phase reported", got.Status.Objects)
+	}
+	d := got.Status.Objects[0].Deadline
+	if d == nil {
+		t.Fatal("a waiting object carries no next-poll deadline")
+	}
+	// The reconciler clock is fixed at 2026-01-01T00:00:00Z; 30s requeue.
+	want := time.Date(2026, 1, 1, 0, 0, 30, 0, time.UTC)
+	if !d.Time.Equal(want) {
+		t.Errorf("deadline = %s, want %s", d.Time.Format(time.RFC3339), want.Format(time.RFC3339))
+	}
+
+	// A converged pass waits on nothing, so the deadline is cleared.
+	p.mu.Lock()
+	p.done = true
+	p.mu.Unlock()
+	reconcile(t, r, env.Name)
+	got = get(t, c, env.Name)
+	for i, o := range got.Status.Objects {
+		if o.Deadline != nil {
+			t.Errorf("object %d still carries a deadline after the environment converged", i)
+		}
+	}
+}
+
+// A degraded environment requeues too, so its objects carry the deadline of
+// that retry; after a restart the re-list must be able to see it (design §14.3).
+func TestReconcileDegradedPersistsTheRetryDeadline(t *testing.T) {
+	env := newEnv()
+	p := &stubPhase{name: "vm", done: true, err: errors.New("vCenter unreachable"), objects: []v1alpha1.ObservedObject{
+		{Kind: "VirtualMachine", Name: "ci-op-abc-1-1"},
+	}}
+	r, c := newReconciler(t, []Phase{p}, env)
+
+	reconcile(t, r, env.Name)
+	got := get(t, c, env.Name)
+	d := got.Status.Objects[0].Deadline
+	if d == nil {
+		t.Fatal("a degraded environment's object carries no retry deadline")
+	}
+	want := time.Date(2026, 1, 1, 0, 2, 0, 0, time.UTC) // fixed clock + blockRequeue (2m)
+	if !d.Time.Equal(want) {
+		t.Errorf("deadline = %s, want %s", d.Time.Format(time.RFC3339), want.Format(time.RFC3339))
+	}
+}
+
+// The startup re-list enqueues every environment that has not finished
+// converging, and leaves Ready and deleting ones alone: a restart loses every
+// in-memory requeue, and without this the Progressing ones sit untouched until
+// the resync (design §14.3).
+func TestStartupRelistEnqueuesUnfinishedEnvironments(t *testing.T) {
+	progressing := newEnv()
+	ready := newEnv()
+	ready.Name = "ready-env"
+	ready.Status.Conditions = []metav1.Condition{{
+		Type: v1alpha1.ConditionReady, Status: metav1.ConditionTrue,
+		Reason: v1alpha1.ReasonProvisioned, LastTransitionTime: metav1.Now(),
+	}}
+	deleting := newEnv()
+	deleting.Name = "deleting-env"
+	now := metav1.Now()
+	deleting.DeletionTimestamp = &now
+	deleting.Finalizers = []string{FinalizerName}
+
+	r, _ := newReconciler(t, []Phase{&stubPhase{name: "p", done: true}}, progressing, ready, deleting)
+	q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[ctrl.Request]())
+
+	if err := r.startupRelist(context.Background(), q); err != nil {
+		t.Fatalf("startupRelist: %v", err)
+	}
+	if got := q.Len(); got != 1 {
+		t.Fatalf("queue holds %d requests, want exactly the progressing one", got)
+	}
+	item, _ := q.Get()
+	if item.Name != progressing.Name {
+		t.Errorf("enqueued %q, want %q", item.Name, progressing.Name)
 	}
 }

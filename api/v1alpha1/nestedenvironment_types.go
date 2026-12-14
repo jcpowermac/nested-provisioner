@@ -373,7 +373,9 @@ type ObservedObject struct {
 	// +optional
 	Address string `json:"address,omitempty"`
 
-	// deadline is when the current wait on this object gives up.
+	// deadline is when the controller next looks at this object: the in-memory
+	// requeue dies with a controller restart, and this is what survives it
+	// (design §14.3).
 	// +optional
 	Deadline *metav1.Time `json:"deadline,omitempty"`
 
