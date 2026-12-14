@@ -312,12 +312,17 @@ has been observed, with `AddressKnown` telling you whether it is usable yet.
 Both `address` and `caCert` must be non-empty before the vcenter phase reports done; neither alone is
 sufficient. `status.vcenter` is absent until the appliance's API answers.
 
-## Not implemented
+## Known limits
 
-Listed so nobody codes against them: `datastoreSharing` (validated, no effect — one VMFS datastore per
-host; the shared NFS datastore is planned in `docs/plans/2026-12-14-nfs-shared-datastore.md`), and
-OVF import from a content-library path — `media.*.ovfURL` must be an `http`/`https` URL with a host,
-which its godoc now says outright.
+- `datastoreSharing: "Shared"` now means something: `spec.sharedDatastore.nfs` is mounted on every
+  host, named after the export path's last component. Without it, Shared behaves as Dedicated — one
+  VMFS datastore per host.
+- **The data disk must not live on a vSAN-backed datastore**: vSAN rejects the SCSI-2 reservations
+  VMFS creation needs, and the failure surfaces as a blank "An error occurred during host
+  configuration" (vmkernel: `FSS: type [vmfs6] => Not supported`). Place the environment on
+  non-vSAN storage, or set `/VSAN/FakeSCSIReservations=1` on the hosting hosts.
+- OVF import from a content-library path is not supported — `media.*.ovfURL` must be an `http`/`https`
+  URL with a host, which its godoc says outright.
 
 ## Credentials
 

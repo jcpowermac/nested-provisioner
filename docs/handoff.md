@@ -200,3 +200,50 @@ oc logs deploy/nested-provisioner -n $NS 2>&1 | grep -E "not sweeping|destroyed 
   `oc set image` again, then `oc rollout restart`.
 - The hosting vCenter's DNS name does not resolve from the laptop any more; use `10.93.76.50`, or
   resolve it from inside the cluster (`oc debug node/... -- chroot /host getent hosts <name>`).
+
+## Update — 2026-12-14, the live-test session
+
+Everything from the audit-fixes session was verified live on the leased lab (`wldn-130`, vCenter
+9.0.1), and the NFS plan (rows 16) was implemented and verified end to end. `main` is at `bc4bef4`;
+the build-farm runs build `nested-provisioner-52` from it.
+
+**The restart/deletion/teardown defences all work.** The startup re-list requeues Ready *and*
+Progressing environments (the mid-provision restart of `np-live-3` resumed in ~30s); the deletion
+predicate starts teardown within a second; `np-live-4` and `np-live-5` teardowns blocked on an
+unreachable nested vCenter, retried through the 30-minute grace, and released the finalizer with the
+VMs reclaimed through the hosting vCenter — §14.5 under real failures. `status.objects[].deadline`
+is written while converging and cleared at Ready.
+
+**`np-live-9` is the new live proof, and it exercises the NFS flow.** Ready with
+`Datastore/data01` — the export `fsf-dal1003h-fz.adn.networklayer.com:/DSW02SEV2284482_22/data01`
+mounted read-write on the nested host, verified with `esxcli storage nfs list`. The CRD on the
+build farm had to be re-applied first (`config/crd/bases/`); the GitOps copy is now behind local
+and must catch up.
+
+**Two live bugs found and fixed:**
+
+- The nested host's hardware version must be capped at what the *guest* ESXi supports
+  (`HardwareVersionAtMost`, `c4c2b39`): a vCenter 9 cluster defaults to vmx-22, which only an ESXi
+  9.0 guest can run. `media.esxi.version` is the ceiling source (8.0u2 → vmx-21).
+- The NFS access mode is the `HostMountMode` enum, `readWrite`/`readOnly` — the lowercase form is
+  rejected with "A specified parameter was not correct: accessMode" (`bc4bef4`).
+
+**The VMFS failure that dominated the session is a storage-backing property, not an operator bug.**
+vSAN-backed virtual disks reject the SCSI-2 reservations VMFS creation needs; the nested host's
+vmkernel says `FSS: type [vmfs6] => Not supported` and vCenter relays a blank fault. Hardware
+version (14/21/22), VMFS version (5/6) and thin/thick were all ruled out experimentally. Per the
+ruling "we don't need vSAN", the working placement is a non-vSAN datastore — the tests below use
+`datastore1 (3)` with `diskGiB: 200`. Any CI lease handing a vSAN datastore will hit this; the
+hosting-side alternative is `/VSAN/FakeSCSIReservations=1` on every hosting host.
+
+**Spec-writing lessons recorded for the step:** `spec.failureDomains[].networks` must not be the
+example's `VM Network` (it collides with the ESXi host's built-in standard portgroup; the leased
+network basename is the name); the release step now writes `spec.sharedDatastore.nfs` from
+`NFS_SERVER`/`NFS_PATH`/`NFS_TYPE` and defaults `USING_NESTED_SHARED_DATASTORE` back to true
+(`../release-nested-operator`, branch `nested-provisioner-operator-step`, `a7c9a0ba002`, still
+local-only).
+
+Leftovers: `np-live-7` (Ready, no NFS) and `np-live-9` (Ready, NFS) are both running on the lab;
+delete them with `oc delete nestedenv` when done. The rehearsal wiring for the release steps, the
+GitOps CRD/manifest update, and `make validate-step-registry` (needs podman) are the remaining M6
+work.
