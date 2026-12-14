@@ -715,7 +715,7 @@ spec:                                # +kubebuilder:validation:XValidation:rule=
     datacenter: <datacenter>         # +required
     computeCluster: <cluster>        # +required
     datastore: <datastore>           # +required
-    networks: [<portgroup>]          # +required, MinItems=1, +listType=set: order is the NIC order
+    networks: [<portgroup>]          # +required, MinItems=1, +listType=atomic: order is the NIC order
   credentialsSecret: nested-vcenter  # LocalObjectReference, same namespace; keys "<server>.username", "<server>.password"
   lease:                             # +optional, LeaseReference{name, namespace}: PROVENANCE ONLY, read by nothing
     name: <lease>
@@ -749,7 +749,7 @@ spec:                                # +kubebuilder:validation:XValidation:rule=
   - name: zone-1                     # placement inside the nested inventory, not a datacenter of its own
     datacenter: cidatacenter-nested-0
     cluster: cicluster-nested-0
-    networks: ["VM Network"]         # []string, MinItems=1, +listType=set
+    networks: ["VM Network"]         # []string, MinItems=1, +listType=atomic
   - name: zone-2                     # may share zone-1's datacenter and cluster
     datacenter: cidatacenter-nested-0
     cluster: cicluster-nested-0
@@ -760,7 +760,7 @@ status:                              # +kubebuilder:subresource:status
   conditions:                        # []metav1.Condition, +listType=map +listMapKey=type
   - type: Ready                      # Ready | Progressing | Degraded
     status: "True"
-    reason: Provisioned              # WaitingForGuestIP, WaitingForVCenterAPI, AuthFailed, Timeout, …
+    reason: Provisioned              # Provisioned, Timeout, DeletingBlocked, or <phase>[/<check>]
     lastTransitionTime: "2026-01-01T00:00:00Z"
   topology: {datacenters: 2, clusters: 2, hosts: 2}   # observed totals; derived, never sent in spec
   objects:                           # +listType=map +listMapKey=kind +listMapKey=name
@@ -1001,7 +1001,7 @@ reconcile time and expensive to retrofit after a CI outage.
 |---|---|---|---|
 | 1 | A reconcile blocks for 20–40 min on one OVA deploy or guest-IP wait | controller worker pool starves; every other CR queues behind one slow vCenter | never block: `RequeueAfter` + status patch, `MaxConcurrentReconciles` ≥ peak concurrent jobs (§5.5) |
 | 2 | 15 CRs hit the same leased vCenter at once | govmomi `TooManyTasks`, session throttling, synchronised retries | one client per vCenter, cached, with singleflight so concurrent reconciles cannot open fifteen sessions. **No per-vCenter semaphore or jitter yet**: `TooManyTasks` is retried by requeue, not throttled ahead of time |
-| 3 | Controller restarts mid-wait (rollout, OOM) | in-memory requeue interval is lost; the CR sits in `Progressing` until the next resync | persist the next-poll time in `status.objects[].deadline`; re-list all non-`Ready` environments at `SetupWithManager` |
+| 3 | Controller restarts mid-wait (rollout, OOM) | in-memory requeue interval is lost; the CR sits in `Progressing` until the next resync | persist the next-poll time in `status.objects[].deadline`; re-list **all** environments at `SetupWithManager` — a `Ready` one's drift poll (§14.9) is lost to a restart too, and a deleting one has no event left to wake it |
 | 4 | The step's `oc wait --timeout` expires first | job fails while the CR keeps provisioning an orphan; the next job reuses `CLUSTER_NAME` and collides | not left to step discipline: the step computes its wait from the CR itself — `oc get nestedenv -o jsonpath='{.spec.timeoutSeconds}'` + 10 min slack — and on expiry reports without deleting; the controller independently sets `Degraded`/`Timeout` at its own deadline, so the two cannot disagree |
 | 5 | Finalizer held while vCenter is unreachable | `oc delete` hangs, `ci-op-*` namespace wedges in `Terminating` | finalizer deadline → `Degraded`/`DeletingBlocked`, then release and hand the remainder to the sweep. Abandonment is *recoverable*, not lost: the sweep selects by the `nested.openshift.io/owner` label on the vSphere objects, so it needs no CR — which is the only reason releasing the finalizer is safe |
 | 6 | GC sweep deletes an environment another job is using | live nested vCenter torn down under a running installer | GC only when **both** gates pass: no `NestedEnvironment` of the owner's name exists **and** the `ci-op` namespace the VMs record as `nested.openshift.io/job-namespace` is gone. Never by label alone, and a VM that records no namespace is never swept. Inventory comes from the sweep credential Secret (its `<vcenter>.username` key set), and **any unscannable vCenter or datacenter means the pass destroys nothing** and says so. The namespace existence check is the one cluster-scoped RBAC grant (§13.6) |

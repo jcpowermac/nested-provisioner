@@ -9,7 +9,7 @@
 step currently ships.
 
 **Why a CRD change is unavoidable:** the Ansible hard-codes the export (`group_vars/all.yml`
-`vc_nfs_shares`: server `161.26.99.159`, path `/DSW02SEV2284484_22/data01`, type `nfs41`) and mounts it
+`vc_nfs_shares`: server `161.26.99.159`, path `/DSW02SEV2284482_22/data01`, type `nfs41`) and mounts it
 on every host (`create_datastore.yml:55-64`). The operator has nowhere to learn the server and path
 from — the CR must name them. `spec.datastoreSharing` already exists but is validated only; this gives
 it something to point at.
@@ -116,10 +116,13 @@ if datastores are not unmounted yet.
 
 - `SharedDatastorePlans(top, addresses, spec.SharedDatastore)` — one plan per host, all pointing at
   the same export; empty (no step) when the spec is absent or `datastoreSharing` is `"Dedicated"`.
-- A `"shared datastore"` step after `"datastores"` in `steps()`, converging per host, reporting one
-  `ObservedObject{Kind: "Datastore", Name: "dsnested"}` per host that has it mounted; a host still
-  connecting is `ErrNotReady`, not a failure.
-- Delete: unmount by name where the owner matches, host by host. The export is never modified.
+- A `"shared datastore"` step after `"datastores"` in `steps()`, converging per host, and reporting
+  one `ObservedObject{Kind: "Datastore", Name: "<the export's datastore name>"}` only once every
+  host has it mounted — `status.objects` is a map keyed by kind+name, so per-host entries would
+  collide; a host still connecting is `ErrNotReady`, not a failure.
+- Delete: unmount by name on every host. A datastore carries no owner annotation to check, so the
+  name is what proves ownership: it is derived from the spec, which is immutable. The export itself
+  is never touched (design §8: nothing outside this environment's own objects is ever modified).
 - [ ] failing phase tests (plan derivation, step order, teardown unmount), [ ] implement,
       [ ] `go test ./internal/phase/fabric/ -count=1`.
 

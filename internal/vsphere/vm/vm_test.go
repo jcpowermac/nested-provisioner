@@ -541,3 +541,41 @@ func TestRequireOwnerGatesDestruction(t *testing.T) {
 		t.Errorf("%q still exists after Destroy", spec.Name)
 	}
 }
+
+// The other half of the crash window: the owner line was written but the lease
+// and job-namespace lines were not. The retry must complete the set, because
+// the sweep's second gate reads the job namespace off the VM.
+func TestCloneFromTemplateRepairsAPartialAnnotationSet(t *testing.T) {
+	_, f, templates := startVCSim(t)
+	ctx := context.Background()
+	spec := specFor(templates[0].Name())
+
+	cloned, _, err := CloneFromTemplate(ctx, f, spec)
+	if err != nil {
+		t.Fatalf("first clone: %v", err)
+	}
+	task, err := cloned.Reconfigure(ctx, vimtypes.VirtualMachineConfigSpec{
+		Annotation: OwnerAnnotation + "=" + spec.Owner,
+	})
+	if err != nil {
+		t.Fatalf("partial re-annotate: %v", err)
+	}
+	if err := task.Wait(ctx); err != nil {
+		t.Fatalf("wait for partial re-annotate: %v", err)
+	}
+
+	adopted, created, err := CloneFromTemplate(ctx, f, spec)
+	if err != nil {
+		t.Fatalf("retry over a partial annotation set: %v", err)
+	}
+	if created {
+		t.Fatal("retry reported created=true for an existing VM")
+	}
+	got, err := OwnershipOf(ctx, adopted)
+	if err != nil {
+		t.Fatalf("read ownership: %v", err)
+	}
+	if got.Owner != spec.Owner || got.Lease != spec.Lease || got.JobNamespace != spec.JobNamespace {
+		t.Errorf("annotations after repair = %+v, want the complete set", got)
+	}
+}

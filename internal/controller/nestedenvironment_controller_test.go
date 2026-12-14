@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	"github.com/jcpowermac/nested-provisioner/api/v1alpha1"
 	"github.com/jcpowermac/nested-provisioner/internal/platform"
@@ -980,11 +981,12 @@ func TestReconcileDegradedPersistsTheRetryDeadline(t *testing.T) {
 	}
 }
 
-// The startup re-list enqueues every environment that has not finished
-// converging, and leaves Ready and deleting ones alone: a restart loses every
-// in-memory requeue, and without this the Progressing ones sit untouched until
-// the resync (design §14.3).
-func TestStartupRelistEnqueuesUnfinishedEnvironments(t *testing.T) {
+// The startup re-list enqueues every environment, whatever its state: a
+// restart loses every in-memory requeue, so Progressing ones would sit
+// untouched until the resync, a deleting one would never be finalized (its
+// deletion event was consumed by the previous pod), and a Ready one would
+// never re-arm its drift poll (design §14.3, §14.9).
+func TestStartupRelistRequeuesEveryEnvironment(t *testing.T) {
 	progressing := newEnv()
 	ready := newEnv()
 	ready.Name = "ready-env"
@@ -1004,11 +1006,36 @@ func TestStartupRelistEnqueuesUnfinishedEnvironments(t *testing.T) {
 	if err := r.startupRelist(context.Background(), q); err != nil {
 		t.Fatalf("startupRelist: %v", err)
 	}
-	if got := q.Len(); got != 1 {
-		t.Fatalf("queue holds %d requests, want exactly the progressing one", got)
+	if got := q.Len(); got != 3 {
+		t.Fatalf("queue holds %d requests, want all three environments", got)
 	}
-	item, _ := q.Get()
-	if item.Name != progressing.Name {
-		t.Errorf("enqueued %q, want %q", item.Name, progressing.Name)
+	seen := map[string]bool{}
+	for range 3 {
+		item, _ := q.Get()
+		seen[item.Name] = true
+	}
+	for _, name := range []string{progressing.Name, ready.Name, deleting.Name} {
+		if !seen[name] {
+			t.Errorf("%q was not requeued after restart", name)
+		}
+	}
+}
+
+// The flip that starts deletion must reach the reconciler at once:
+// GenerationChangedPredicate drops it (deletionTimestamp is not a generation
+// change), which is what made teardown wait on the next requeue.
+func TestDeletionStartedPredicate(t *testing.T) {
+	now := metav1.Now()
+	deleting := newEnv()
+	deleting.DeletionTimestamp = &now
+
+	if !deletionStarted(event.UpdateEvent{ObjectOld: newEnv(), ObjectNew: deleting}) {
+		t.Error("the deletionTimestamp flip did not pass the predicate")
+	}
+	if deletionStarted(event.UpdateEvent{ObjectOld: newEnv(), ObjectNew: newEnv()}) {
+		t.Error("an ordinary update passed the deletion predicate")
+	}
+	if deletionStarted(event.UpdateEvent{ObjectOld: deleting, ObjectNew: deleting}) {
+		t.Error("a deletion already in progress passed again")
 	}
 }

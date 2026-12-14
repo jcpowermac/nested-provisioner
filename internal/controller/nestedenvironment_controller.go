@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/source"
@@ -381,12 +382,14 @@ func setObjectDeadlines(objects []v1alpha1.ObservedObject, at time.Time) {
 	}
 }
 
-// startupRelist enqueues every environment that has not finished converging.
-// A restart loses every in-memory RequeueAfter (design §14.3): without this, a
-// controller that comes back mid-wait leaves its Progressing environments
-// sitting untouched until the resync. Ready environments are left alone — one
-// missed 5-minute drift poll is cheap — and deleting ones already have an
-// event in the queue.
+// startupRelist enqueues every environment in the namespace. A restart loses
+// every in-memory RequeueAfter (design §14.3): without this, a controller that
+// comes back mid-wait leaves its Progressing environments sitting untouched
+// until the resync, a deleting one is never finalized (its deletion event was
+// consumed by the previous pod), and a Ready one never re-arms its 5-minute
+// drift poll (§14.9). The source starts after the controller's cache has
+// synced, so this List sees the world; a reconcile is idempotent and cheap,
+// which is what makes re-arming all three states safe.
 func (r *Reconciler) startupRelist(ctx context.Context, q workqueue.TypedRateLimitingInterface[ctrl.Request]) error {
 	var envs v1alpha1.NestedEnvironmentList
 	if err := r.List(ctx, &envs); err != nil {
@@ -394,16 +397,17 @@ func (r *Reconciler) startupRelist(ctx context.Context, q workqueue.TypedRateLim
 	}
 	for i := range envs.Items {
 		env := &envs.Items[i]
-		if !env.DeletionTimestamp.IsZero() {
-			continue
-		}
-		if meta.IsStatusConditionTrue(env.Status.Conditions, v1alpha1.ConditionReady) {
-			continue
-		}
-		logf.FromContext(ctx).Info("requeueing an unfinished environment after restart", "environment", env.Name)
+		logf.FromContext(ctx).Info("requeueing an environment after restart", "environment", env.Name)
 		q.Add(ctrl.Request{NamespacedName: types.NamespacedName{Namespace: env.Namespace, Name: env.Name}})
 	}
 	return nil
+}
+
+// deletionStarted reports the Update that flips metadata.deletionTimestamp:
+// it is not a generation change, so GenerationChangedPredicate drops it, and
+// without it teardown waits for the next requeue instead of starting at once.
+func deletionStarted(e event.UpdateEvent) bool {
+	return e.ObjectNew.GetDeletionTimestamp() != nil && e.ObjectOld.GetDeletionTimestamp() == nil
 }
 
 // SetupWithManager registers the controller. maxConcurrent must cover peak
@@ -414,14 +418,22 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager, maxConcurrent int) error
 		maxConcurrent = 1
 	}
 	return ctrl.NewControllerManagedBy(mgr).
-		// Spec changes only. Every pass stamps status.lastSyncTime, and a status
-		// write is an update on the watched object: without this predicate the
-		// controller wakes itself, and a Ready environment re-converged every ~10s
-		// instead of the 5 minute pollInterval — a full vSphere sweep six times a
-		// minute. Drift is still corrected, by that requeue, which is what §5.4
-		// promises; deletion still reaches the reconciler, GenerationChanged
-		// passes Create and Delete through.
-		For(&v1alpha1.NestedEnvironment{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		// Spec changes, and the flip that starts deletion. GenerationChanged
+		// alone drops the deletionTimestamp update — it is not a generation
+		// change — so teardown would wait for the next requeue (up to 5 minutes
+		// on a Ready environment, or forever after a restart, which is what the
+		// startup re-list exists to repair). Every pass stamps status.lastSyncTime,
+		// and a status write is an update on the watched object: without the
+		// generation gate the controller wakes itself, and a Ready environment
+		// re-converged every ~10s instead of the 5 minute pollInterval — a full
+		// vSphere sweep six times a minute. Drift is still corrected, by that
+		// requeue, which is what §5.4 promises.
+		For(&v1alpha1.NestedEnvironment{}, builder.WithPredicates(
+			predicate.Or(
+				predicate.GenerationChangedPredicate{},
+				predicate.Funcs{UpdateFunc: deletionStarted},
+			),
+		)).
 		// The startup re-list (design §14.3): it runs once when the source starts,
 		// after the cache has synced, so the List it does sees the world.
 		WatchesRawSource(source.Func(r.startupRelist)).
