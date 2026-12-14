@@ -34,13 +34,9 @@ const (
 // intentionally narrow: a reason says which wait or which class of failure,
 // never which object instance (that is status.objects).
 const (
-	ReasonProvisioned          = "Provisioned"
-	ReasonProvisioning         = "Provisioning"
-	ReasonWaitingForGuestIP    = "WaitingForGuestIP"
-	ReasonWaitingForVCenterAPI = "WaitingForVCenterAPI"
-	ReasonAuthFailed           = "AuthFailed"
-	ReasonTimeout              = "Timeout"
-	ReasonDeletingBlocked      = "DeletingBlocked"
+	ReasonProvisioned     = "Provisioned"
+	ReasonTimeout         = "Timeout"
+	ReasonDeletingBlocked = "DeletingBlocked"
 )
 
 // NestedEnvironmentSpec is the desired state of one nested environment.
@@ -86,8 +82,9 @@ type NestedEnvironmentSpec struct {
 	// +required
 	Sizing Sizing `json:"sizing"`
 
-	// hosts declares the nested ESXi hosts by name, in the order they are
-	// deployed. Every failure domain needs at least one host.
+	// hosts declares the nested ESXi hosts by name. Hosts deploy concurrently,
+	// so there is no deployment order to promise; every failure domain needs
+	// at least one host.
 	// +required
 	// +kubebuilder:validation:MinItems=1
 	// +listType=map
@@ -130,8 +127,9 @@ type MediaSpec struct {
 
 // OVFSource locates one OVF/OVA.
 type OVFSource struct {
-	// ovfURL is where the controller imports the OVF from, over HTTP(S) or as a
-	// content library item path.
+	// ovfURL is where the controller imports the OVF from: an http:// or
+	// https:// URL with a host. A content-library item path is not accepted;
+	// preflight fails a 4xx outright and retries 5xx and transport errors.
 	// +required
 	// +kubebuilder:validation:MinLength=1
 	OVFURL string `json:"ovfURL"`
@@ -190,10 +188,10 @@ type DeploymentTarget struct {
 
 	// networks are the portgroup basenames the appliances and hosts attach to.
 	// The clone maps them onto the appliance's NICs in order, so the order
-	// matters.
+	// matters — hence atomic, not set: a set is unordered on the wire.
 	// +required
 	// +kubebuilder:validation:MinItems=1
-	// +listType=set
+	// +listType=atomic
 	Networks []string `json:"networks"`
 }
 
@@ -224,7 +222,7 @@ type FailureDomain struct {
 	// networks are the portgroups the nested hosts attach to, in order.
 	// +required
 	// +kubebuilder:validation:MinItems=1
-	// +listType=set
+	// +listType=atomic
 	Networks []string `json:"networks"`
 }
 
@@ -343,7 +341,8 @@ type ObservedTopology struct {
 	// +optional
 	Datacenters int32 `json:"datacenters,omitempty"`
 
-	// clusters is the number of nested clusters.
+	// clusters is the number of nested clusters: one per failure domain, so
+	// domains that share a cluster are each counted.
 	// +optional
 	Clusters int32 `json:"clusters,omitempty"`
 

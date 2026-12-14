@@ -106,12 +106,12 @@ spec:
                     description: |-
                       networks are the portgroup basenames the appliances and hosts attach to.
                       The clone maps them onto the appliance's NICs in order, so the order
-                      matters.
+                      matters — hence atomic, not set: a set is unordered on the wire.
                     items:
                       type: string
                     minItems: 1
                     type: array
-                    x-kubernetes-list-type: set
+                    x-kubernetes-list-type: atomic
                   server:
                     description: |-
                       server is the vCenter to provision into. Credentials are keyed per
@@ -162,7 +162,7 @@ spec:
                         type: string
                       minItems: 1
                       type: array
-                      x-kubernetes-list-type: set
+                      x-kubernetes-list-type: atomic
                   required:
                   - cluster
                   - datacenter
@@ -176,8 +176,9 @@ spec:
                 x-kubernetes-list-type: map
               hosts:
                 description: |-
-                  hosts declares the nested ESXi hosts by name, in the order they are
-                  deployed. Every failure domain needs at least one host.
+                  hosts declares the nested ESXi hosts by name. Hosts deploy concurrently,
+                  so there is no deployment order to promise; every failure domain needs
+                  at least one host.
                 items:
                   description: Host is one nested ESXi host.
                   properties:
@@ -262,8 +263,9 @@ spec:
                     properties:
                       ovfURL:
                         description: |-
-                          ovfURL is where the controller imports the OVF from, over HTTP(S) or as a
-                          content library item path.
+                          ovfURL is where the controller imports the OVF from: an http:// or
+                          https:// URL with a host. A content-library item path is not accepted;
+                          preflight fails a 4xx outright and retries 5xx and transport errors.
                         minLength: 1
                         type: string
                       version:
@@ -280,8 +282,9 @@ spec:
                     properties:
                       ovfURL:
                         description: |-
-                          ovfURL is where the controller imports the OVF from, over HTTP(S) or as a
-                          content library item path.
+                          ovfURL is where the controller imports the OVF from: an http:// or
+                          https:// URL with a host. A content-library item path is not accepted;
+                          preflight fails a 4xx outright and retries 5xx and transport errors.
                         minLength: 1
                         type: string
                       version:
@@ -459,12 +462,12 @@ spec:
                     description: |-
                       networks are the portgroup basenames the appliances and hosts attach to.
                       The clone maps them onto the appliance's NICs in order, so the order
-                      matters.
+                      matters — hence atomic, not set: a set is unordered on the wire.
                     items:
                       type: string
                     minItems: 1
                     type: array
-                    x-kubernetes-list-type: set
+                    x-kubernetes-list-type: atomic
                   server:
                     description: |-
                       server is the vCenter to provision into. Credentials are keyed per
@@ -579,8 +582,10 @@ spec:
                       - type
                       x-kubernetes-list-type: map
                     deadline:
-                      description: deadline is when the current wait on this object
-                        gives up.
+                      description: |-
+                        deadline is when the controller next looks at this object: the in-memory
+                        requeue dies with a controller restart, and this is what survives it
+                        (design §14.3).
                       format: date-time
                       type: string
                     kind:
@@ -626,7 +631,9 @@ spec:
                   reported here rather than configured there.
                 properties:
                   clusters:
-                    description: clusters is the number of nested clusters.
+                    description: |-
+                      clusters is the number of nested clusters: one per failure domain, so
+                      domains that share a cluster are each counted.
                     format: int32
                     type: integer
                   datacenters:

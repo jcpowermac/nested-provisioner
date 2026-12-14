@@ -37,6 +37,28 @@ Two things this session saw but did not fix: a host's hardware version is never 
 powered on (by design, above), and deleting a CR mid-provisioning waits for the in-flight OVF transfer
 to finish (~10 minutes) before teardown starts.
 
+## Update — 2026-12-14, the idempotency audit session
+
+`main` was at `4872665`; this session branched `adopt-unowned-clone` (an unowned clone left by a crash
+is now adopted and re-annotated instead of wedging the environment) and `audit-fixes` (everything
+below). Build, vet, `go test ./...`, gofmt and `api_lint_types api/v1alpha1` clean; CRD regenerated.
+
+- **Restart no longer strands a Progressing environment** (§14.3): `status.objects[].deadline` is
+  now written every waiting pass and cleared on convergence, and `SetupWithManager` attaches a startup
+  source that re-lists and enqueues every non-Ready environment once the cache syncs.
+- **The CA bundle must hold still across two passes before Ready** (row 11): a certificate regenerated
+  during first boot can no longer be published as final. Costs one extra 30s poll per provision.
+- **Row 13 was already done** — `configureCluster` sets everything the Ansible set; it was untested,
+  which is what the appendix read as "not tuned". `TestClusterConfigSpecMatchesTheAnsible` now pins it.
+- **Row 19 was already done** — `8b4a206` fixed the DVS host join; the appendix said "disabled". Both
+  rows, the `ovfURL` content-library claim, the `networks` order promises (`listType: set` → `atomic`,
+  because the NIC mapping is positional) and the four never-produced reason constants are corrected.
+- **NFS is planned** (`docs/plans/2026-12-14-nfs-shared-datastore.md`): the CRD change is Task 1. The
+  release step ships `USING_NESTED_SHARED_DATASTORE=false` until it lands.
+- **The CI step exists**: `../release` worktree `../release-nested-operator`, branch
+  `nested-provisioner-operator-step`, commits `4bfb965b12c` — conf + deprovision steps on
+  `upi-installer` (no splat-maintained image), not executed anywhere yet.
+
 ## Where the code is
 
 `main` at `5aceae3`, pushed. Build, `go vet`, `go test ./... -count=1`, `gofmt` and

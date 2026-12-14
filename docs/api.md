@@ -90,7 +90,7 @@ The CRD schema makes `name` optional (`default: ""`) because that is how Kuberne
 | `datacenter` | `string` | yes | — | `minLength: 1` | the datacenter basename to place the appliances in |
 | `computeCluster` | `string` | yes | — | `minLength: 1` | the compute cluster basename |
 | `datastore` | `string` | yes | — | `minLength: 1` | the datastore basename |
-| `networks` | `[]string` | yes | — | `minItems: 1`, `listType: set` | portgroup basenames to attach to, in NIC order |
+| `networks` | `[]string` | yes | — | `minItems: 1`, `listType: atomic` | portgroup basenames to attach to, in NIC order |
 
 It is the **whole truth about placement**, and there is nothing to narrow it: the CR names the vCenter,
 datacenter, cluster, datastore and portgroups, and `vsphere.ResolveFor` builds the connection target
@@ -167,17 +167,16 @@ Nothing in the controller depends on host order.
 | `name` | `string` | yes | — | `minLength: 1` | the failure domain's name; becomes a zone label and a DRS host group name |
 | `datacenter` | `string` | yes | — | `minLength: 1` | the **nested** datacenter this domain lives in (not the leased one) |
 | `cluster` | `string` | yes | — | `minLength: 1` | the **nested** cluster, as a name or an inventory path; the last path element is the name |
-| `networks` | `[]string` | yes | — | `minItems: 1`, `listType: set`, elements non-empty | portgroups the nested hosts attach to, in order |
+| `networks` | `[]string` | yes | — | `minItems: 1`, `listType: atomic`, elements non-empty | portgroups the nested hosts attach to, in order — the NIC order the clone maps |
 
 `datacenter` and `cluster` are explicit rather than derived because production specs point several
 failure domains at one datacenter and cluster (`cidatacenter-nested-0`/`cicluster-nested-0`). One nested
 datacenter and cluster is created per *distinct* value, and the object counts are reported in
 `status.topology`.
 
-`networks` is declared `listType: set`, but the code uses it positionally: the Nth entry is attached to
-the OVF's Nth network (wrapping if there are fewer entries than networks). Duplicates are removed and
-order is not guaranteed across merges, so list each portgroup once and do not rely on the position
-meaning anything more than an index.
+`networks` is `listType: atomic` because the code uses it positionally: the Nth entry is attached to
+the OVF's Nth network (wrapping if there are fewer entries than networks). Order survives merges; list
+each portgroup once, because duplicates are what the mapping cannot resolve.
 
 ## Rules the schema cannot express
 
@@ -269,11 +268,11 @@ environment.
 | `Timeout` | Degraded | `spec.timeoutSeconds` elapsed since `metadata.creationTimestamp` |
 | `DeletingBlocked` | Degraded, and also on `Ready`/`Progressing` during teardown | teardown cannot reach vSphere; retried for 30 minutes, then the finalizer is released and the label sweep takes over |
 
-Declared in `api/v1alpha1` but **not produced by any code path**: `Provisioning`, `WaitingForGuestIP`,
-`WaitingForVCenterAPI`, `AuthFailed`. They read like a richer vocabulary than the controller actually
-emits; do not match on them. Design §13.3 sketches a per-object vocabulary (`Created`, `GuestIP`,
-`Tools`, `AddedAsHost`, reason `GuestReportedAddress`) that the implementation also does not use — the
-per-object types below are the real ones.
+The vocabulary above is exactly what `api/v1alpha1` declares: the four aspirational reasons an earlier
+revision carried (`Provisioning`, `WaitingForGuestIP`, `WaitingForVCenterAPI`, `AuthFailed`) were never
+produced by any code path and have been deleted. Design §13.3 sketches a per-object vocabulary
+(`Created`, `GuestIP`, `Tools`, `AddedAsHost`, reason `GuestReportedAddress`) that the implementation
+also does not use — the per-object types below are the real ones.
 
 ### `objects[]` (`ObservedObject`)
 
@@ -286,7 +285,7 @@ partial pass earlier entries are kept, because the phases that did not run still
 | `name` | `string` | the object's name in the nested inventory. Hosts are reported as `HostSystem` **by IP address**, because that is how they are added to the nested vCenter; datastores are `Datastore-<host IP>`; the switch is `dvSwitch-nested-<datacenter>`; portgroups carry the `spec.failureDomains[].networks` name; the resource pool is `ipi-ci-clusters`; tags are the zone and region; host groups are the failure domain names; the vCenter and each host VM are `<metadata.name>-vcenter` / `<host name>` |
 | `managedObjectID` | `string` | the vSphere MoID, once it exists. Populated for the ESXi host VMs only; the vCenter appliance is reported by name |
 | `address` | `string` | the object's IP where it has one — the field `fabric` reads to know where to add a host, and what makes `Datastore-<IP>` verifiable rather than assumed. A link-local address is ignored: it means "no DHCP lease", not "this host is reachable" |
-| `deadline` | `*metav1.Time` | declared as the deadline of the current wait on this object; **not populated** by the implementation. The only deadlines enforced are `spec.timeoutSeconds` and the teardown grace period |
+| `deadline` | `*metav1.Time` | when the controller next looks at this object: the in-memory requeue dies with a controller restart, and this is what survives it (design §14.3). Stamped while a phase is converging and on the degraded retry; cleared when the environment converges. The enforced deadlines remain `spec.timeoutSeconds` and the teardown grace period |
 | `conditions` | `[]metav1.Condition` | per-object progress; the types depend on `kind` |
 
 Per-object condition types, as implemented:
@@ -316,9 +315,9 @@ sufficient. `status.vcenter` is absent until the appliance's API answers.
 ## Not implemented
 
 Listed so nobody codes against them: `datastoreSharing` (validated, no effect — one VMFS datastore per
-host), `status.objects[].deadline`, non-ESXi datastores (no NFS anywhere in the code, despite the
-Ansible's NFS options), and OVF import from a content-library path — `media.*.ovfURL` must be
-`http`/`https`, so the godoc's "or as a content library item path" is wider than the code.
+host; the shared NFS datastore is planned in `docs/plans/2026-12-14-nfs-shared-datastore.md`), and
+OVF import from a content-library path — `media.*.ovfURL` must be an `http`/`https` URL with a host,
+which its godoc now says outright.
 
 ## Credentials
 
