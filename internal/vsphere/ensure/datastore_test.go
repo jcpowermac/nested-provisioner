@@ -246,7 +246,7 @@ func nasMount() NasMountSpec {
 		RemoteServer: "fsf-dal1003h-fz.adn.networklayer.com",
 		RemotePath:   "/DSW02SEV2284482_22/data01",
 		Type:         "nfs41",
-		AccessMode:   "readwrite",
+		AccessMode:   "readWrite",
 	}
 }
 
@@ -286,7 +286,7 @@ func TestEnsureNfsDatastore(t *testing.T) {
 				RemoteServer: "nfs.example.com",
 				RemotePath:   "/export/data01",
 				Type:         "nfs41",
-				AccessMode:   "readwrite",
+				AccessMode:   "readWrite",
 			},
 		},
 		{

@@ -225,13 +225,13 @@ func TestSharedDatastorePlans(t *testing.T) {
 		if m.Type != "" {
 			t.Errorf("the plan should not default the protocol; EnsureNfsDatastore does: %+v", m)
 		}
-		if m.AccessMode != "readwrite" {
+		if m.AccessMode != "readWrite" {
 			t.Errorf("default access mode = %q, want readwrite", m.AccessMode)
 		}
 	}
 
 	e.Spec.SharedDatastore.NFS.Access = "ReadOnly"
-	if m := SharedDatastorePlans(top, addresses, e)[0].Mount; m.AccessMode != "read" {
+	if m := SharedDatastorePlans(top, addresses, e)[0].Mount; m.AccessMode != "readOnly" {
 		t.Errorf("ReadOnly became %q", m.AccessMode)
 	}
 

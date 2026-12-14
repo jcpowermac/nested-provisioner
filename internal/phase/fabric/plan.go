@@ -26,6 +26,7 @@ import (
 	"github.com/jcpowermac/nested-provisioner/api/v1alpha1"
 	"github.com/jcpowermac/nested-provisioner/internal/platform"
 	"github.com/jcpowermac/nested-provisioner/internal/vsphere/ensure"
+	vimtypes "github.com/vmware/govmomi/vim25/types"
 )
 
 // HostAddresses reads the nested host addresses out of status. The vms phase
@@ -280,9 +281,9 @@ func SharedDatastorePlans(top *platform.Topology, addresses map[string]string, e
 	}
 	switch nfs.Access {
 	case "ReadOnly":
-		mount.AccessMode = "read"
+		mount.AccessMode = string(vimtypes.HostMountModeReadOnly)
 	default:
-		mount.AccessMode = "readwrite"
+		mount.AccessMode = string(vimtypes.HostMountModeReadWrite)
 	}
 	out := make([]NasPlan, 0, len(top.Hosts))
 	for _, host := range top.Hosts {

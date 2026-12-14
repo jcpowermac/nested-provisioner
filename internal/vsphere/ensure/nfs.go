@@ -20,6 +20,8 @@ import (
 	"context"
 	"fmt"
 	"strings"
+
+	vimtypes "github.com/vmware/govmomi/vim25/types"
 )
 
 // NasMountSpec is one NFS export to mount as a datastore on one host. It is
@@ -35,7 +37,7 @@ type NasMountSpec struct {
 	RemotePath string
 	// Type is "nfs3" or "nfs41".
 	Type string
-	// AccessMode is "read" or "readwrite".
+	// AccessMode is the HostMountMode: "read" or "readWrite".
 	AccessMode string
 }
 
@@ -69,7 +71,7 @@ func EnsureNfsDatastore(ctx context.Context, creator NasCreator, spec NasMountSp
 		spec.Type = "nfs41" // the reference's choice (group_vars/all.yml:24-30)
 	}
 	if spec.AccessMode == "" {
-		spec.AccessMode = "readwrite"
+		spec.AccessMode = string(vimtypes.HostMountModeReadWrite)
 	}
 
 	existing, err := creator.Datastores(ctx)
