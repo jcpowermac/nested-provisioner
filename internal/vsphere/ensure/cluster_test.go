@@ -18,7 +18,10 @@ package ensure
 
 import (
 	"context"
+	"fmt"
 	"testing"
+
+	vimtypes "github.com/vmware/govmomi/vim25/types"
 )
 
 func TestEnsureClusterCreatesWithDRSAndHA(t *testing.T) {
@@ -189,5 +192,40 @@ func TestEnsureResourcePoolIsIdempotent(t *testing.T) {
 	}
 	if exists {
 		t.Error("resourcePoolNamed found a pool that does not exist")
+	}
+}
+
+// The Ansible's cluster tuning, asserted field by field (Appendix A row 13):
+// DRS on and fully automated; HA on, admission control off, and the two
+// advanced settings that keep HA quiet on a nested cluster without redundant
+// storage or network (addhosts_vcenter.yml:50-70).
+func TestClusterConfigSpecMatchesTheAnsible(t *testing.T) {
+	spec := clusterConfigSpec()
+
+	if spec.DrsConfig == nil || !*spec.DrsConfig.Enabled {
+		t.Fatal("DRS is not enabled")
+	}
+	if spec.DrsConfig.DefaultVmBehavior != vimtypes.DrsBehaviorFullyAutomated {
+		t.Errorf("DRS default VM behavior = %q, want fullyAutomated", spec.DrsConfig.DefaultVmBehavior)
+	}
+	if spec.DasConfig == nil || !*spec.DasConfig.Enabled {
+		t.Fatal("HA is not enabled")
+	}
+	if spec.DasConfig.HostMonitoring != string(vimtypes.ClusterDasConfigInfoServiceStateEnabled) {
+		t.Errorf("HA host monitoring = %q, want enabled", spec.DasConfig.HostMonitoring)
+	}
+	if spec.DasConfig.AdmissionControlEnabled == nil || *spec.DasConfig.AdmissionControlEnabled {
+		t.Error("admission control is enabled, want the Ansible's no-admission-control")
+	}
+	got := map[string]string{}
+	for _, opt := range spec.DasConfig.Option {
+		if kv, ok := opt.(*vimtypes.OptionValue); ok {
+			got[kv.Key] = fmt.Sprint(kv.Value)
+		}
+	}
+	for _, want := range []string{"das.ignoreInsufficientHbDatastore", "das.ignoreRedundantNetWarning"} {
+		if got[want] != "True" {
+			t.Errorf("HA advanced setting %s = %q, want True", want, got[want])
+		}
 	}
 }

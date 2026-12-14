@@ -143,7 +143,24 @@ func resourcePoolNamed(ctx context.Context, root *object.ResourcePool, name stri
 // cluster that has no redundant storage or network: the Ansible sets exactly these
 // (addhosts_vcenter.yml:50-70).
 func configureCluster(ctx context.Context, cluster *object.ClusterComputeResource) error {
-	spec := vimtypes.ClusterConfigSpecEx{
+	spec := clusterConfigSpec()
+	task, err := cluster.Reconfigure(ctx, &spec, false)
+	if err != nil {
+		return fmt.Errorf("ensure: configure cluster %q: %w", cluster.Name(), err)
+	}
+	if err := task.Wait(ctx); err != nil {
+		return fmt.Errorf("ensure: wait for cluster %q configuration: %w", cluster.Name(), err)
+	}
+	return nil
+}
+
+// clusterConfigSpec is the DRS/HA half of the cluster: what the Ansible set as
+// vmware_cluster_drs and vmware_cluster_ha (addhosts_vcenter.yml:50-70). It is
+// separate from the create so its intent can be asserted without a simulator
+// that models every field, and so the create path stays the plain one vCenter
+// insists on (enabling HA in the create spec is rejected).
+func clusterConfigSpec() vimtypes.ClusterConfigSpecEx {
+	return vimtypes.ClusterConfigSpecEx{
 		DrsConfig: &vimtypes.ClusterDrsConfigInfo{
 			Enabled:           vimtypes.NewBool(true),
 			DefaultVmBehavior: vimtypes.DrsBehaviorFullyAutomated,
@@ -158,14 +175,6 @@ func configureCluster(ctx context.Context, cluster *object.ClusterComputeResourc
 			},
 		},
 	}
-	task, err := cluster.Reconfigure(ctx, &spec, false)
-	if err != nil {
-		return fmt.Errorf("ensure: configure cluster %q: %w", cluster.Name(), err)
-	}
-	if err := task.Wait(ctx); err != nil {
-		return fmt.Errorf("ensure: wait for cluster %q configuration: %w", cluster.Name(), err)
-	}
-	return nil
 }
 
 // EnsureResourcePool converges a resource pool inside a cluster.
