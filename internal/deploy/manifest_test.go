@@ -268,3 +268,25 @@ func TestInstallScriptIsValid(t *testing.T) {
 		t.Fatalf("bash -n deploy/install.sh: %v: %s", err, out)
 	}
 }
+
+// The cluster-build path is a deliverable too: the BuildConfig must keep its
+// Git source and stream output, and the script must stay valid bash.
+func TestBuildConfigAndScript(t *testing.T) {
+	doc, err := os.ReadFile("../../deploy/buildconfig.yaml")
+	if err != nil {
+		t.Fatalf("read buildconfig.yaml: %v", err)
+	}
+	if !strings.Contains(string(doc), "uri: https://github.com/jcpowermac/nested-provisioner.git") {
+		t.Error("buildconfig.yaml lost its git source")
+	}
+	if !strings.Contains(string(doc), "name: nested-provisioner:latest") {
+		t.Error("buildconfig.yaml does not output to the image stream")
+	}
+	cmd := exec.Command("bash", "-n", "../../deploy/build.sh")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("bash -n deploy/build.sh: %v: %s", err, out)
+	}
+	if info, err := os.Stat("../../deploy/build.sh"); err != nil || info.Mode()&0o111 == 0 {
+		t.Error("deploy/build.sh is missing or not executable")
+	}
+}

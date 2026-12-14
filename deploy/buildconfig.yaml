@@ -1,0 +1,58 @@
+# Builds the controller image on the cluster, from the public git repository —
+# `oc start-build` from anywhere rebuilds it, no local docker or registry push.
+#
+#   oc apply -f deploy/buildconfig.yaml
+#   oc start-build nested-provisioner -n vsphere-infra-helpers --follow
+#
+# The output lands in the internal registry's ImageStream `nested-provisioner`,
+# which is what the test cluster's deployment runs. It is NOT a production
+# image store: the build farm's registry is emptyDir-backed, so the image is
+# lost when its pod restarts (docs/handoff.md), and production keeps pulling a
+# pinned quay ref mirrored into the farm (design §13.2). This BuildConfig is
+# the build step; quay is the durability step.
+apiVersion: image.openshift.io/v1
+kind: ImageStream
+metadata:
+  name: nested-provisioner
+  namespace: vsphere-infra-helpers
+spec:
+  lookupPolicy:
+    local: true
+---
+apiVersion: build.openshift.io/v1
+kind: BuildConfig
+metadata:
+  name: nested-provisioner
+  namespace: vsphere-infra-helpers
+  labels:
+    app: nested-provisioner
+spec:
+  runPolicy: Serial
+  source:
+    # Public repository: the build pod clones it server-side. The ref is
+    # main; a rebuild of a specific commit is `oc start-build --from-rev`.
+    type: Git
+    git:
+      uri: https://github.com/jcpowermac/nested-provisioner.git
+      ref: main
+  strategy:
+    type: Docker
+    dockerStrategy:
+      dockerfilePath: Dockerfile
+      # The Dockerfile's GO_IMAGE default is docker.io/golang:1.27; if the farm
+      # rate-limits anonymous docker.io pulls, point it at a mirror by editing
+      # this arg (the Dockerfile accepts any go-toolset that satisfies go.mod).
+      buildArgs:
+        - name: GO_IMAGE
+          value: golang:1.27
+  output:
+    to:
+      kind: ImageStreamTag
+      name: nested-provisioner:latest
+  resources:
+    limits:
+      memory: 4Gi
+      cpu: "2"
+    requests:
+      memory: 1Gi
+      cpu: 500m
