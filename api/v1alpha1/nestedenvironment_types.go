@@ -98,6 +98,13 @@ type NestedEnvironmentSpec struct {
 	// +kubebuilder:default:="Shared"
 	DatastoreSharing string `json:"datastoreSharing,omitempty"`
 
+	// sharedDatastore names the datastore the failure domains share when
+	// datastoreSharing is "Shared": one NFS export, mounted on every nested
+	// host. When it is absent, "Shared" behaves as "Dedicated" does — the
+	// failure domains use the per-host VMFS datastores.
+	// +optional
+	SharedDatastore *SharedDatastoreSpec `json:"sharedDatastore,omitempty"`
+
 	// timeoutSeconds bounds the whole environment, from first reconcile to
 	// Ready. CI steps must wait longer than this (they read it from here).
 	// +optional
@@ -227,6 +234,44 @@ type FailureDomain struct {
 }
 
 // Sizing is the hardware of one nested ESXi host.
+// SharedDatastoreSpec describes the shared datastore to mount on every nested
+// host when datastoreSharing is "Shared".
+type SharedDatastoreSpec struct {
+	// nfs is the NFS export to mount. It is the only shared datastore kind the
+	// reference provisioner creates (create_datastore.yml:55-64).
+	// +required
+	NFS *NFSSpec `json:"nfs"`
+}
+
+// NFSSpec is one NFS export.
+type NFSSpec struct {
+	// server is the NFS server's hostname or IP address.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	Server string `json:"server"`
+
+	// path is the export path on the server, starting with "/".
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:Pattern=`^/.*`
+	Path string `json:"path"`
+
+	// type is the NFS protocol version. The reference mounts nfs41.
+	// +optional
+	// +kubebuilder:validation:Enum:="nfs3";"nfs41"
+	// +kubebuilder:default:="nfs41"
+	Type string `json:"type,omitempty"`
+
+	// access is whether the mount is ReadOnly or ReadWrite. The reference's
+	// nfs_ro variable is never passed to its module (create_datastore.yml:55-64),
+	// so its mounts are read-write; the field exists because the export it
+	// names is advertised as read-only and a mismatch there is worth seeing.
+	// +optional
+	// +kubebuilder:validation:Enum:="ReadOnly";"ReadWrite"
+	// +kubebuilder:default:="ReadWrite"
+	Access string `json:"access,omitempty"`
+}
+
 type Sizing struct {
 	// cpus is the number of vCPUs.
 	// +required

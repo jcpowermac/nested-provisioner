@@ -224,3 +224,48 @@ func TestDeepCopyIsIndependent(t *testing.T) {
 		t.Fatal("DeepCopy shares spec.deploymentTarget.networks with the original")
 	}
 }
+
+func TestSharedDatastoreRoundTrips(t *testing.T) {
+	// The one field that makes datastoreSharing: "Shared" mean something: the
+	// NFS export every host mounts, named in the CR because nothing else knows
+	// where it lives (design Appendix A row 16).
+	env := &NestedEnvironment{}
+	if err := json.Unmarshal([]byte(`{
+		"spec": {
+			"datastoreSharing": "Shared",
+			"sharedDatastore": {
+				"nfs": {
+					"server": "fsf-dal1003h-fz.adn.networklayer.com",
+					"path": "/DSW02SEV2284482_22/data01",
+					"type": "nfs41",
+					"access": "ReadWrite"
+				}
+			}
+		}
+	}`), env); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	nfs := env.Spec.SharedDatastore.NFS
+	if nfs == nil {
+		t.Fatal("sharedDatastore.nfs did not round-trip")
+	}
+	if nfs.Server != "fsf-dal1003h-fz.adn.networklayer.com" || nfs.Path != "/DSW02SEV2284482_22/data01" {
+		t.Errorf("nfs = %+v", nfs)
+	}
+	if nfs.Type != "nfs41" {
+		t.Errorf("type = %q, want nfs41", nfs.Type)
+	}
+	if nfs.Access != "ReadWrite" {
+		t.Errorf("access = %q, want ReadWrite", nfs.Access)
+	}
+
+	out, err := json.Marshal(env)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for _, want := range []string{`"sharedDatastore":{"nfs":{"server":"`, `"path":"/DSW02SEV2284482_22/data01"`, `"type":"nfs41"`, `"access":"ReadWrite"`} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("marshalled JSON lacks %s: %s", want, out)
+		}
+	}
+}

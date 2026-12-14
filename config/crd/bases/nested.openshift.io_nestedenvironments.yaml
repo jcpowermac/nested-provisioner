@@ -299,6 +299,54 @@ spec:
                 - esxi
                 - vcenter
                 type: object
+              sharedDatastore:
+                description: |-
+                  sharedDatastore names the datastore the failure domains share when
+                  datastoreSharing is "Shared": one NFS export, mounted on every nested
+                  host. When it is absent, "Shared" behaves as "Dedicated" does — the
+                  failure domains use the per-host VMFS datastores.
+                properties:
+                  nfs:
+                    description: |-
+                      nfs is the NFS export to mount. It is the only shared datastore kind the
+                      reference provisioner creates (create_datastore.yml:55-64).
+                    properties:
+                      access:
+                        default: ReadWrite
+                        description: |-
+                          access is whether the mount is ReadOnly or ReadWrite. The reference's
+                          nfs_ro variable is never passed to its module (create_datastore.yml:55-64),
+                          so its mounts are read-write; the field exists because the export it
+                          names is advertised as read-only and a mismatch there is worth seeing.
+                        enum:
+                        - ReadOnly
+                        - ReadWrite
+                        type: string
+                      path:
+                        description: path is the export path on the server, starting
+                          with "/".
+                        minLength: 1
+                        pattern: ^/.*
+                        type: string
+                      server:
+                        description: server is the NFS server's hostname or IP address.
+                        minLength: 1
+                        type: string
+                      type:
+                        default: nfs41
+                        description: type is the NFS protocol version. The reference
+                          mounts nfs41.
+                        enum:
+                        - nfs3
+                        - nfs41
+                        type: string
+                    required:
+                    - path
+                    - server
+                    type: object
+                required:
+                - nfs
+                type: object
               sizing:
                 description: |-
                   sizing is the default hardware for every nested host. A host may
