@@ -39,12 +39,11 @@ spec:
     type: Docker
     dockerStrategy:
       dockerfilePath: Dockerfile
-      # The Dockerfile's GO_IMAGE default is docker.io/golang:1.27; if the farm
-      # rate-limits anonymous docker.io pulls, point it at a mirror by editing
-      # this arg (the Dockerfile accepts any go-toolset that satisfies go.mod).
+      # Use Red Hat's ubi9/go-toolset:1.27 so cluster builds never hit docker.io
+      # anonymous pull rate limits.
       buildArgs:
         - name: GO_IMAGE
-          value: golang:1.27
+          value: registry.access.redhat.com/ubi9/go-toolset:1.27
   output:
     to:
       kind: ImageStreamTag

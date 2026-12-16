@@ -1,10 +1,10 @@
 # Build the manager binary.
 #
 # The builder must satisfy go.mod's `go` directive: a lower toolchain fails before
-# compiling anything, which is how this image was broken. GO_IMAGE is overridable
-# because docker.io rate-limits anonymous pulls; a cluster with a mirrored builder
-# (e.g. registry.access.redhat.com/ubi9/go-toolset) passes its own reference.
-ARG GO_IMAGE=golang:1.27
+# compiling anything, which is how this image was broken. Default to Red Hat's
+# ubi9/go-toolset:1.27 so builds never hit docker.io anonymous pull rate limits;
+# GO_IMAGE remains overridable for mirrors.
+ARG GO_IMAGE=registry.access.redhat.com/ubi9/go-toolset:1.27
 FROM ${GO_IMAGE} AS builder
 ARG TARGETOS
 ARG TARGETARCH
