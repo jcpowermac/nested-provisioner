@@ -118,6 +118,28 @@ func TestVAppPropertiesDefaultsTheDomain(t *testing.T) {
 	}
 }
 
+// The appliance is configured with its own SSO domain (VAppProperties), so its
+// admin account is administrator@<domain>. The Secret's username belongs to the
+// *hosting* vCenter, which the appliance has never heard of.
+func TestNestedConfigUsesTheAppliancesSSOAdminAccount(t *testing.T) {
+	e, _ := env()
+	hosting := vsphere.Config{Username: "ci-bot@corp.local", Password: "hunter2"}
+
+	for _, tc := range []struct{ domain, want string }{
+		{"", "administrator@vsphere.local"},
+		{"custom.local", "administrator@custom.local"},
+	} {
+		e.Spec.VCenter.Domain = tc.domain
+		got := nestedConfig(hosting, e)
+		if got.Username != tc.want {
+			t.Errorf("domain %q: Username = %q, want %q", tc.domain, got.Username, tc.want)
+		}
+		if got.Password != "hunter2" {
+			t.Errorf("domain %q: Password = %q, want the Secret's", tc.domain, got.Password)
+		}
+	}
+}
+
 func TestDeploymentOptionDefaults(t *testing.T) {
 	e, _ := env()
 	if got := deploymentOption(e); got != "tiny" {

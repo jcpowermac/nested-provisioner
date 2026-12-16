@@ -79,7 +79,11 @@ func (p *VSphereProvisioner) EnsureVCenter(ctx context.Context, env *v1alpha1.Ne
 	name := env.Name + platform.VCenterVMSuffix
 	spec := OVFSpecFor(env, top, target, name, p.Folder)
 
-	deployed, _, err := vm.DeployFromOvf(ctx, c.Client, c.Finder(), spec)
+	finder, err := c.FinderAt(ctx, target.Datacenter)
+	if err != nil {
+		return Appliance{}, err
+	}
+	deployed, _, err := vm.DeployFromOvf(ctx, c.Client, finder, spec)
 	if err != nil {
 		return Appliance{}, err
 	}
@@ -104,14 +108,10 @@ func (p *VSphereProvisioner) EnsureVCenter(ctx context.Context, env *v1alpha1.Ne
 	}
 	appliance.Address = address
 
-	// An open 443 is not a working API: the VCSA appliance answers the socket
-	// several minutes before vmdir/SSO is up, and the step's installer would fail
-	// later. Ask the API, with credentials, for the same reason the Ansible does
+	// observeAPI is the readiness test, and it probes: an open 443 is not a
+	// working API, so asking once, with credentials, is the whole check
 	// (vcnested.yml:132-141).
-	if err := p.probeAPI(ctx, address, target.Config); err != nil {
-		return appliance, nil
-	}
-	return p.observeAPI(ctx, appliance, target.Config), nil
+	return p.observeAPI(ctx, appliance, nestedConfig(target.Config, env)), nil
 }
 
 // observeAPI asks the appliance's API for an authenticated answer and then reads
@@ -197,10 +197,7 @@ func (p *VSphereProvisioner) DeleteVCenter(ctx context.Context, env *v1alpha1.Ne
 // The passwords are the vCenter credential the Secret already holds, which is
 // what the Ansible did too (NESTED_PASSWORD is the vCenter password).
 func VAppProperties(env *v1alpha1.NestedEnvironment, password string) map[string]string {
-	domain := env.Spec.VCenter.Domain
-	if domain == "" {
-		domain = "vsphere.local"
-	}
+	domain := nestedDomain(env)
 	return map[string]string{
 		"guestinfo.cis.appliance.net.addr.family": "ipv4",
 		"guestinfo.cis.appliance.net.mode":        "dhcp",
@@ -211,6 +208,23 @@ func VAppProperties(env *v1alpha1.NestedEnvironment, password string) map[string
 		"guestinfo.cis.appliance.ssh.enabled":     "True",
 		"domain":                                  domain,
 	}
+}
+
+// nestedDomain is the SSO domain the appliance is configured with.
+func nestedDomain(env *v1alpha1.NestedEnvironment) string {
+	if env.Spec.VCenter.Domain == "" {
+		return "vsphere.local"
+	}
+	return env.Spec.VCenter.Domain
+}
+
+// nestedConfig is the connection to the appliance itself. The password is the
+// hosting vCenter's, but the account is not: the appliance's SSO admin is
+// administrator@<domain>, and the Secret's username is the hosting vCenter's
+// (VAppProperties is what gives the appliance that domain).
+func nestedConfig(cfg vsphere.Config, env *v1alpha1.NestedEnvironment) vsphere.Config {
+	cfg.Username = "administrator@" + nestedDomain(env)
+	return cfg
 }
 
 func deploymentOption(env *v1alpha1.NestedEnvironment) string {
@@ -266,10 +280,11 @@ func (p *VSphereProvisioner) certificate(ctx context.Context, address string) (s
 	ctx, cancel := context.WithTimeout(ctx, vsphere.CACertTimeout)
 	defer cancel()
 
-	client := &http.Client{Transport: &http.Transport{
+	tr := &http.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // the bundle is what becomes trusted
-	}}
-	return certs.FetchCABundle(ctx, baseURL, client)
+	}
+	defer tr.CloseIdleConnections()
+	return certs.FetchCABundle(ctx, baseURL, &http.Client{Transport: tr})
 }
 
 var _ Provisioner = (*VSphereProvisioner)(nil)

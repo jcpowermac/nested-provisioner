@@ -223,7 +223,11 @@ func (f *VSphereFabric) EnsureDatastores(ctx context.Context, env *v1alpha1.Nest
 		if plan.Address == "" {
 			return objects, fmt.Errorf("%w: datastore %q has no host address", ensure.ErrNotReady, plan.Name)
 		}
-		creator, err := f.DatastoreCreator(ctx, c.Finder(), plan.Address)
+		finder, err := c.FinderAt(ctx, plan.Datacenter)
+		if err != nil {
+			return objects, err
+		}
+		creator, err := f.DatastoreCreator(ctx, finder, plan.Address)
 		if err != nil {
 			return objects, err
 		}
@@ -246,6 +250,10 @@ func (f *VSphereFabric) EnsureDatastores(ctx context.Context, env *v1alpha1.Nest
 // ObservedObject for the whole environment, not one per host: status.objects
 // is a map keyed by kind+name, and every host mounts the same name.
 func (f *VSphereFabric) EnsureSharedDatastore(ctx context.Context, env *v1alpha1.NestedEnvironment, top *platform.Topology) ([]v1alpha1.ObservedObject, error) {
+	plans := SharedDatastorePlans(top, HostAddresses(env), env)
+	if len(plans) == 0 {
+		return nil, nil
+	}
 	c, err := f.connect(ctx, env)
 	if err != nil {
 		return nil, err
@@ -253,15 +261,15 @@ func (f *VSphereFabric) EnsureSharedDatastore(ctx context.Context, env *v1alpha1
 	if f.NasCreator == nil {
 		return nil, fmt.Errorf("fabric: no nas creator configured")
 	}
-	plans := SharedDatastorePlans(top, HostAddresses(env), env)
-	if len(plans) == 0 {
-		return nil, nil
-	}
 	for _, plan := range plans {
 		if plan.Address == "" {
 			return nil, fmt.Errorf("%w: host %q has no address yet", ensure.ErrNotReady, plan.Host)
 		}
-		creator, err := f.NasCreator(ctx, c.Finder(), plan.Address)
+		finder, err := c.FinderAt(ctx, top.DatacenterFor(top.FailureDomainOf(plan.Host)))
+		if err != nil {
+			return nil, err
+		}
+		creator, err := f.NasCreator(ctx, finder, plan.Address)
 		if err != nil {
 			return nil, err
 		}
@@ -417,7 +425,11 @@ func (f *VSphereFabric) EnsureTags(ctx context.Context, env *v1alpha1.NestedEnvi
 
 		// The datacenter carries the region; the cluster carries both, which is
 		// what the installer's failure-domain lookup reads.
-		dc, err := c.Finder().Datacenter(ctx, top.DatacenterFor(fd))
+		finder, err := c.FinderAt(ctx, top.DatacenterFor(fd))
+		if err != nil {
+			return objects, fmt.Errorf("fabric: datacenter %q for tags: %w", top.DatacenterFor(fd), err)
+		}
+		dc, err := finder.Datacenter(ctx, top.DatacenterFor(fd))
 		if err != nil {
 			return objects, fmt.Errorf("fabric: datacenter %q for tags: %w", top.DatacenterFor(fd), err)
 		}
@@ -425,7 +437,7 @@ func (f *VSphereFabric) EnsureTags(ctx context.Context, env *v1alpha1.NestedEnvi
 			return objects, err
 		}
 		if i, ok := clusterIndexFor(top, fd); ok {
-			cluster, err := c.Finder().ClusterComputeResource(ctx, top.Clusters[i])
+			cluster, err := finder.ClusterComputeResource(ctx, top.Clusters[i])
 			if err != nil {
 				return objects, fmt.Errorf("fabric: cluster %q for tags: %w", top.Clusters[i], err)
 			}
@@ -472,6 +484,10 @@ func (f *VSphereFabric) DeleteStep(ctx context.Context, env *v1alpha1.NestedEnvi
 		return err
 	}
 
+	// Each lookup below is relative to a nested datacenter, so it takes its own
+	// finder: the connection's shared finder is never pinned (design §14.2).
+	var finder *find.Finder
+
 	switch step {
 	case "host groups":
 		for _, plan := range HostGroupPlans(topOf(scope), nil) {
@@ -485,7 +501,13 @@ func (f *VSphereFabric) DeleteStep(ctx context.Context, env *v1alpha1.NestedEnvi
 		return nil
 	case "portgroups":
 		for _, plan := range PortGroupPlans(topOf(scope)) {
-			if err := ensure.DeletePortGroup(ctx, c.Client, c.Finder(), plan.Name); err != nil {
+			if finder, err = c.FinderAt(ctx, plan.Datacenter); err != nil {
+				if ensure.IsNotFound(err) {
+					continue // the datacenter is gone, so its portgroups are too
+				}
+				return err
+			}
+			if err := ensure.DeletePortGroup(ctx, c.Client, finder, plan.Name); err != nil {
 				return err
 			}
 		}
@@ -495,8 +517,10 @@ func (f *VSphereFabric) DeleteStep(ctx context.Context, env *v1alpha1.NestedEnvi
 			if plan.Address == "" {
 				continue
 			}
-			finder, err := c.FinderAt(ctx, plan.Datacenter)
-			if err != nil {
+			if finder, err = c.FinderAt(ctx, plan.Datacenter); err != nil {
+				if ensure.IsNotFound(err) {
+					continue // the datacenter is gone, so its switch is too
+				}
 				return err
 			}
 			network, err := finder.Network(ctx, DvsName(plan.Datacenter))
@@ -523,7 +547,13 @@ func (f *VSphereFabric) DeleteStep(ctx context.Context, env *v1alpha1.NestedEnvi
 		}
 	case "dvswitch":
 		for _, plan := range DvsPlans(topOf(scope)) {
-			if err := ensure.DeleteDvs(ctx, c.Client, c.Finder(), plan.Name); err != nil {
+			if finder, err = c.FinderAt(ctx, plan.Datacenter); err != nil {
+				if ensure.IsNotFound(err) {
+					continue // the datacenter is gone, so its switch is too
+				}
+				return err
+			}
+			if err := ensure.DeleteDvs(ctx, c.Client, finder, plan.Name); err != nil {
 				return err
 			}
 		}
@@ -542,7 +572,13 @@ func (f *VSphereFabric) DeleteStep(ctx context.Context, env *v1alpha1.NestedEnvi
 			if plan.Address == "" {
 				continue
 			}
-			if err := ensure.DeleteHost(ctx, c.Client, c.Finder(), plan.Address); err != nil {
+			if finder, err = c.FinderAt(ctx, plan.Datacenter); err != nil {
+				if ensure.IsNotFound(err) {
+					continue // the datacenter is gone, so its hosts are too
+				}
+				return err
+			}
+			if err := ensure.DeleteHost(ctx, c.Client, finder, plan.Address); err != nil {
 				return err
 			}
 		}
@@ -558,6 +594,15 @@ func (f *VSphereFabric) DeleteStep(ctx context.Context, env *v1alpha1.NestedEnvi
 				return err
 			}
 		}
+		// The nested vCenter is ephemeral: the fabric is the last thing torn down
+		// in it, so its client must not outlive the pass. Invalidate logs the
+		// session out and stops the keepalive goroutine now instead of leaving
+		// both for the cache TTL (design §14.10).
+		cfg, err := f.nestedConfig(ctx, env)
+		if err != nil {
+			return err
+		}
+		f.Cache.Invalidate(cfg)
 	}
 	return nil
 }
@@ -566,27 +611,39 @@ func (f *VSphereFabric) DeleteStep(ctx context.Context, env *v1alpha1.NestedEnvi
 // nothing in the nested vCenter to tear down.
 var errNoNestedVCenter = errors.New("fabric: nested vCenter is not known")
 
-// connect returns a client for the *nested* vCenter, from status.vcenter. The
-// credentials are the same Secret the appliance was deployed with.
+// connect returns a client for the *nested* vCenter, from status.vcenter.
 func (f *VSphereFabric) connect(ctx context.Context, env *v1alpha1.NestedEnvironment) (*vsphere.Client, error) {
 	if f.Cache == nil {
 		return nil, fmt.Errorf("fabric: no vCenter cache configured")
 	}
-	if env.Status.VCenter == nil || env.Status.VCenter.Address == "" {
-		return nil, errNoNestedVCenter
-	}
-	// The nested vCenter authenticates with the same administrator credential the
-	// appliance was configured with, which comes from the same Secret.
-	target, err := vsphere.ResolveFor(ctx, f.Client, env)
+	cfg, err := f.nestedConfig(ctx, env)
 	if err != nil {
 		return nil, err
 	}
+	return f.Cache.Get(ctx, cfg)
+}
+
+// nestedConfig is the connection to the *nested* vCenter: its address from
+// status.vcenter, and the same administrator credential the appliance was
+// configured with. Only the password comes from the Secret: its username is the
+// *hosting* vCenter's, and the nested SSO admin is administrator@<domain>, with
+// the domain VAppProperties configured (default vsphere.local).
+func (f *VSphereFabric) nestedConfig(ctx context.Context, env *v1alpha1.NestedEnvironment) (vsphere.Config, error) {
+	if env.Status.VCenter == nil || env.Status.VCenter.Address == "" {
+		return vsphere.Config{}, errNoNestedVCenter
+	}
+	target, err := vsphere.ResolveFor(ctx, f.Client, env)
+	if err != nil {
+		return vsphere.Config{}, err
+	}
 	cfg := target.Config
 	cfg.URL = "https://" + env.Status.VCenter.Address + "/sdk"
-	if env.Spec.VCenter.Domain != "" {
-		cfg.Username = "administrator@" + env.Spec.VCenter.Domain
+	domain := env.Spec.VCenter.Domain
+	if domain == "" {
+		domain = "vsphere.local"
 	}
-	return f.Cache.Get(ctx, cfg)
+	cfg.Username = "administrator@" + domain
+	return cfg, nil
 }
 
 func (f *VSphereFabric) hostUsername() string {

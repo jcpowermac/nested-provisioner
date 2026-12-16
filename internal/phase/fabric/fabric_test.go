@@ -18,17 +18,25 @@ package fabric
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	neturl "net/url"
 	"reflect"
 	"testing"
 
+	"github.com/vmware/govmomi/simulator"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/jcpowermac/nested-provisioner/api/v1alpha1"
 	"github.com/jcpowermac/nested-provisioner/internal/controller"
 	"github.com/jcpowermac/nested-provisioner/internal/platform"
+	"github.com/jcpowermac/nested-provisioner/internal/vsphere"
 	"github.com/jcpowermac/nested-provisioner/internal/vsphere/ensure"
 )
 
@@ -278,5 +286,141 @@ func TestReconcileRequeuesWhenAnObjectIsNotReadyYet(t *testing.T) {
 	}
 	if len(res.Objects) == 0 {
 		t.Error("Reconcile dropped what it had already observed")
+	}
+}
+
+// nestedUser is the SSO admin the appliance is configured with, and the only
+// account the nested vCenter below accepts: a connection that reuses the hosting
+// vCenter's username from the Secret is refused, as it is in production.
+const nestedUser = "administrator@vsphere.local"
+
+// credentialClient is the Secret the environment names. Its username is the
+// *hosting* vCenter's, which is the point of these tests.
+func credentialClient(t *testing.T, e *v1alpha1.NestedEnvironment) client.Client {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(scheme); err != nil {
+		t.Fatalf("scheme: %v", err)
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: e.Spec.CredentialsSecret.Name, Namespace: e.Namespace},
+		Data: map[string][]byte{
+			"vc.username": []byte("ci-bot@corp.local"),
+			"vc.password": []byte("hunter2"),
+		},
+	}
+	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
+}
+
+// startNestedVCSim brings up a nested vCenter and the fabric that tears it down.
+func startNestedVCSim(t *testing.T) (*v1alpha1.NestedEnvironment, *platform.Topology, *VSphereFabric) {
+	t.Helper()
+	m := simulator.VPX()
+	if err := m.Create(); err != nil {
+		t.Fatalf("vcsim model: %v", err)
+	}
+	m.Service.Listen = &neturl.URL{User: neturl.UserPassword(nestedUser, "hunter2")}
+	m.Service.TLS = &tls.Config{}
+	srv := m.Service.NewServer()
+	t.Cleanup(srv.Close)
+
+	e, top := env()
+	e.Status.VCenter = &v1alpha1.ObservedVCenter{Address: srv.URL.Host}
+	f := &VSphereFabric{
+		Client: credentialClient(t, e),
+		Cache:  vsphere.NewCache(vsphere.CacheOptions{}),
+	}
+	t.Cleanup(func() { f.Cache.Close(context.Background()) })
+	return e, top, f
+}
+
+// The nested vCenter's admin is administrator@<domain>, the account the appliance
+// was configured with; the Secret's username is the hosting vCenter's and must
+// never reach it.
+func TestNestedConfigUsesTheAppliancesSSOAdmin(t *testing.T) {
+	e, _ := env()
+	e.Status.VCenter = &v1alpha1.ObservedVCenter{Address: "10.0.0.9:443"}
+	f := &VSphereFabric{Client: credentialClient(t, e)}
+
+	for _, tc := range []struct{ domain, want string }{
+		{"", "administrator@vsphere.local"},
+		{"custom.local", "administrator@custom.local"},
+	} {
+		e.Spec.VCenter.Domain = tc.domain
+		cfg, err := f.nestedConfig(context.Background(), e)
+		if err != nil {
+			t.Fatalf("nestedConfig: %v", err)
+		}
+		if cfg.Username != tc.want {
+			t.Errorf("domain %q: Username = %q, want %q", tc.domain, cfg.Username, tc.want)
+		}
+		if cfg.Password != "hunter2" {
+			t.Errorf("domain %q: Password = %q, want the Secret's", tc.domain, cfg.Password)
+		}
+		if cfg.URL != "https://10.0.0.9:443/sdk" {
+			t.Errorf("domain %q: URL = %q, want the appliance's", tc.domain, cfg.URL)
+		}
+	}
+}
+
+// Teardown is retried and the nested vCenter may be gone already, so every step
+// must tolerate a datacenter that is not there — including the lookups that would
+// otherwise need one to be pinned to.
+func TestDeleteStepToleratesANestedVCenterThatIsAlreadyGone(t *testing.T) {
+	e, top, f := startNestedVCSim(t)
+	scope := &controller.DeleteScope{Environment: e.Name, Topology: top}
+
+	// The teardown order, so the datacenters step runs last as it does in Delete.
+	for _, step := range []string{
+		"host groups", "tags", "portgroups", "dvs host", "dvswitch",
+		"shared datastore", "datastores", "host config", "hosts", "clusters", "datacenters",
+	} {
+		if err := f.DeleteStep(context.Background(), e, scope, step); err != nil {
+			t.Errorf("DeleteStep(%q) on a nested vCenter with nothing in it: %v", step, err)
+		}
+	}
+}
+
+// The nested vCenter is ephemeral: the fabric is the last thing torn down in it,
+// so its client must not outlive the pass, or the session and keepalive goroutine
+// leak for the whole cache TTL (design §14.10).
+func TestDeleteStepDropsTheNestedClientAfterTheDatacenters(t *testing.T) {
+	e, top, f := startNestedVCSim(t)
+	ctx := context.Background()
+	scope := &controller.DeleteScope{Environment: e.Name, Topology: top}
+
+	c, err := f.connect(ctx, e)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	if _, err := ensure.EnsureDatacenter(ctx, c.Client, c.Finder(), "cidatacenter-nested-0"); err != nil {
+		t.Fatalf("EnsureDatacenter: %v", err)
+	}
+	// Every other step finds the datacenter it needs and its objects gone.
+	for _, step := range []string{"dvswitch", "hosts", "clusters"} {
+		if err := f.DeleteStep(ctx, e, scope, step); err != nil {
+			t.Fatalf("DeleteStep(%q): %v", step, err)
+		}
+	}
+	switch err := f.DeleteStep(ctx, e, scope, "datacenters"); {
+	case err != nil:
+		t.Fatalf("DeleteStep(datacenters): %v", err)
+	}
+	if got := f.Cache.Len(); got != 0 {
+		t.Errorf("the cache still holds %d nested clients after the datacenters step", got)
+	}
+
+	// Gone, not just unlinked from the cache.
+	cfg, err := f.nestedConfig(ctx, e)
+	if err != nil {
+		t.Fatalf("nestedConfig: %v", err)
+	}
+	fresh, err := vsphere.New(ctx, cfg)
+	if err != nil {
+		t.Fatalf("reconnect: %v", err)
+	}
+	defer fresh.Logout(context.Background())
+	if _, err := fresh.FinderAt(ctx, "cidatacenter-nested-0"); err == nil {
+		t.Error("the nested datacenter still exists after its delete step")
 	}
 }
