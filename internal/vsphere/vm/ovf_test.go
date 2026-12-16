@@ -18,9 +18,13 @@ package vm
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/vmware/govmomi/find"
 	"github.com/vmware/govmomi/ovf"
@@ -235,6 +239,155 @@ func TestDeployFromOvfReportsADescriptorFailure(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("DeployFromOvf succeeded with an unreachable descriptor")
+	}
+}
+
+// The finder a caller has is shared with every other reconcile, so it must not be
+// pinned here: this deploy needs a finder of its own, pinned to the spec's
+// datacenter. An unpinned one also cannot look a VM up by name at all ("please
+// specify a datacenter"), which is what the old code fed its idempotency check.
+func TestDeployFromOvfUsesItsOwnFinder(t *testing.T) {
+	c, _ := startVCSimWithFolder(t)
+	ctx := context.Background()
+	descriptor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(minimalOVF))
+	}))
+	t.Cleanup(descriptor.Close)
+
+	unpinned := find.NewFinder(c.Client, false)
+	if _, err := unpinned.VirtualMachine(ctx, "anything"); err == nil {
+		t.Fatal("the finder started out pinned, so the test proves nothing")
+	}
+
+	spec := OVFSpec{
+		Name: "esxi-template", OVFURL: descriptor.URL + "/esxi.ovf",
+		Folder: "vm/nested", Datacenter: "DC0", Cluster: "DC0_C0",
+	}
+	vmObj, created, err := DeployFromOvf(ctx, c.Client, unpinned, spec)
+	if err != nil {
+		t.Fatalf("DeployFromOvf with an unpinned finder: %v", err)
+	}
+	if !created || vmObj == nil || vmObj.Name() != spec.Name {
+		t.Fatalf("deployed %v (created=%v), want %q", vmObj, created, spec.Name)
+	}
+
+	// A pinned finder resolves a cluster by bare name; an unpinned one cannot.
+	if _, err := unpinned.ClusterComputeResource(ctx, "DC0_C0"); err == nil {
+		t.Fatal("DeployFromOvf pinned the caller's finder")
+	}
+}
+
+// A remote download occupies /tmp until its temp file is removed after the import,
+// and the appliance is 8.4GB against a 30GiB emptyDir: the number of downloads
+// that hold a temp file at once has to be bounded, not just the number running.
+func TestFetchArchiveBoundsConcurrentDownloads(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(minimalOVF))
+	}))
+	t.Cleanup(server.Close)
+	spec := OVFSpec{Name: "esxi-template", OVFURL: server.URL + "/esxi.ova"}
+
+	const callers = 4
+	var (
+		mu    sync.Mutex
+		held  int
+		peak  int
+		paths []string
+		errs  []error
+	)
+	release := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			path, cleanup, err := fetchArchive(context.Background(), spec)
+			if err != nil {
+				mu.Lock()
+				errs = append(errs, err)
+				mu.Unlock()
+				return
+			}
+			mu.Lock()
+			held++
+			peak = max(peak, held)
+			paths = append(paths, path)
+			mu.Unlock()
+			<-release
+			cleanup()
+			mu.Lock()
+			held--
+			mu.Unlock()
+		}()
+	}
+
+	// Wait for the bound to be reached, then leave the waiters long enough to get
+	// past it if the semaphore were not there.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		mu.Lock()
+		got := held
+		mu.Unlock()
+		if got == cap(ovfDownloadSem) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d downloads hold a temp file, want %d", got, cap(ovfDownloadSem))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond)
+	mu.Lock()
+	got := peak
+	mu.Unlock()
+	if got != maxConcurrentOVFDownloads {
+		t.Errorf("peak concurrent downloads = %d, want %d", got, maxConcurrentOVFDownloads)
+	}
+
+	close(release)
+	wg.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(errs) > 0 {
+		t.Fatalf("fetchArchive: %v", errs[0])
+	}
+	if peak > cap(ovfDownloadSem) {
+		t.Errorf("peak concurrent downloads = %d, want at most %d", peak, cap(ovfDownloadSem))
+	}
+	for _, path := range paths {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("temp file %q survived its cleanup: %v", path, err)
+		}
+	}
+}
+
+// A reconcile that is cancelled must not sit waiting for someone else's slot: the
+// whole wait is bounded by the context, not by the import ahead of it.
+func TestFetchArchiveGivesUpWaitingForASlotWhenCancelled(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(minimalOVF))
+	}))
+	t.Cleanup(server.Close)
+	spec := OVFSpec{Name: "esxi-template", OVFURL: server.URL + "/esxi.ova"}
+
+	for i := 0; i < cap(ovfDownloadSem); i++ {
+		_, cleanup, err := fetchArchive(context.Background(), spec)
+		if err != nil {
+			t.Fatalf("fill slot %d: %v", i, err)
+		}
+		defer cleanup()
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	_, _, err := fetchArchive(ctx, spec)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("fetchArchive with a cancelled context = %v, want context.Canceled", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("waiting for a slot took %s after the context was cancelled", elapsed)
 	}
 }
 

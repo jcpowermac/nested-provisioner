@@ -108,7 +108,12 @@ func (p *VSphereProvisioner) EnsureFolder(ctx context.Context, env *v1alpha1.Nes
 	if datacenter == "" {
 		return fmt.Errorf("vms: deploymentTarget names no datacenter")
 	}
-	if _, err := ensure.EnsureFolder(ctx, c.Client, c.Finder(), datacenter, platform.FolderName); err != nil {
+	// This datacenter's own finder: the shared one is never pinned (session.go).
+	finder, err := c.FinderAt(ctx, datacenter)
+	if err != nil {
+		return err
+	}
+	if _, err := ensure.EnsureFolder(ctx, c.Client, finder, datacenter, platform.FolderName); err != nil {
 		return err
 	}
 	return nil
@@ -133,12 +138,19 @@ func (p *VSphereProvisioner) EnsureHost(ctx context.Context, env *v1alpha1.Neste
 		return Host{}, err
 	}
 
+	// Pinned to the hosting datacenter: the shared finder has none, and every name
+	// lookup below fails with "please specify a datacenter" without one.
+	finder, err := c.FinderAt(ctx, target.Datacenter)
+	if err != nil {
+		return Host{}, err
+	}
+
 	// The cluster is the only thing that knows which hardware versions its ESXi
 	// hosts support, so ask it instead of pinning a constant — but the guest
 	// ESXi is the ceiling: a vCenter 9 cluster defaults to vmx-22, which only an
 	// ESXi 9.0 guest can run, and an over-versioned nested host fails VMFS
 	// creation with a blank "host configuration" fault (found live).
-	version, err := ensure.ClusterHardwareVersion(ctx, c.Finder(), target.Cluster)
+	version, err := ensure.ClusterHardwareVersion(ctx, finder, target.Cluster)
 	if err != nil {
 		return Host{}, err
 	}
@@ -146,7 +158,7 @@ func (p *VSphereProvisioner) EnsureHost(ctx context.Context, env *v1alpha1.Neste
 	logf.FromContext(ctx).V(1).Info("resolved the host hardware version",
 		"cluster", target.Cluster, "clusterDefault", version, "version", spec.Version)
 
-	cloned, _, err := p.deployHost(ctx, c.Client, c.Finder(), env, target, spec)
+	cloned, _, err := p.deployHost(ctx, c.Client, finder, env, target, spec)
 	if err != nil {
 		return Host{}, p.maybeAuth(ctx, cfg, err)
 	}
@@ -195,9 +207,10 @@ func (p *VSphereProvisioner) deployHost(ctx context.Context, rt *vim25.Client, f
 	if err == nil {
 		return deployed, created, nil
 	}
-	// Only a missing template falls back: a permission or connectivity error must
-	// surface, not turn into a second, slower failure.
-	if !strings.Contains(err.Error(), "not found") {
+	// Only a missing template falls back to the OVF: the clone error chain also
+	// carries a missing folder, cluster, datastore or network, and a permission or
+	// connectivity failure must surface instead of becoming a second, slower one.
+	if !templateAbsent(ctx, f, spec.TemplatePath) {
 		return nil, false, err
 	}
 	ovfSpec := vm.OVFSpec{
@@ -218,6 +231,14 @@ func (p *VSphereProvisioner) deployHost(ctx context.Context, rt *vim25.Client, f
 		},
 	}
 	return vm.DeployFromOvf(ctx, rt, f, ovfSpec)
+}
+
+// templateAbsent reports whether the template is missing from the inventory. It is
+// asked of the finder rather than of the clone's error, which also carries a
+// missing folder, cluster, datastore or network.
+func templateAbsent(ctx context.Context, f *find.Finder, templatePath string) bool {
+	_, err := f.VirtualMachine(ctx, templatePath)
+	return vmIsNotFound(err)
 }
 
 // DeleteHost removes one ESXi host by name. A host that is already gone is

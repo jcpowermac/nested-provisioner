@@ -25,6 +25,25 @@ IMAGE="${IMAGE:-}"
 
 oc apply -f "$CRD"
 
+# Wait for the CRD to be Established before the controller starts watching: a
+# stale CRD silently strips unknown fields like spec.sharedDatastore out of
+# applied CRs (found live). Starting the pod against one loses those fields, so
+# this fails the run instead.
+established=""
+for _ in $(seq 1 30); do
+	if [[ "$(oc get crd nestedenvironments.nested.openshift.io \
+		-o jsonpath='{.status.conditions[?(@.type=="Established")].status}' 2>/dev/null)" == "True" ]]; then
+		established=yes
+		break
+	fi
+	sleep 2
+done
+if [[ -z "$established" ]]; then
+	echo "ERROR: CRD nestedenvironments.nested.openshift.io is not Established after 60s:" \
+		"the controller would watch a stale schema, so nothing was deployed" >&2
+	exit 1
+fi
+
 # With an IMAGE override, substitute it into the streamed manifest so a re-run
 # with the same IMAGE is a no-op: oc set image after the apply would round-trip
 # through deploy.yaml's pinned ref and restart the pod on every GitOps apply.
@@ -34,15 +53,6 @@ if [[ -n "$IMAGE" ]]; then
 else
 	oc apply -f deploy.yaml
 fi
-
-# Wait for the CRD to be Established before touching any CR or starting checks.
-for _ in $(seq 1 30); do
-	if [[ "$(oc get crd nestedenvironments.nested.openshift.io \
-		-o jsonpath='{.status.conditions[?(@.type=="Established")].status}')" == "True" ]]; then
-		break
-	fi
-	sleep 2
-done
 
 oc rollout status deploy/nested-provisioner -n "$NS" --timeout=300s
 

@@ -42,6 +42,28 @@ import (
 // and a short timeout here fails a deploy that was going to work.
 const fetchTimeout = 2 * time.Hour
 
+// maxConcurrentOVFDownloads bounds how many remote appliances are on disk at once.
+// A download occupies /tmp until its temp file is removed, which is after the
+// import, and the vCenter OVA is 8.4GB against a 30GiB emptyDir: four at once
+// (--max-concurrent-reconciles=8, four hosts per environment) evicts the pod. Two
+// is 16.8GB, inside the limit.
+const maxConcurrentOVFDownloads = 2
+
+// ovfDownloadSem holds one slot per remote download in flight, its temp file
+// included. A variable so a test can observe the bound.
+var ovfDownloadSem = make(chan struct{}, maxConcurrentOVFDownloads)
+
+// acquireOVFDownloadSlot takes a download slot, or gives up when the context ends:
+// a cancelled reconcile must not sit here waiting for someone else's import.
+func acquireOVFDownloadSlot(ctx context.Context) (func(), error) {
+	select {
+	case ovfDownloadSem <- struct{}{}:
+		return func() { <-ovfDownloadSem }, nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("ovf: waiting for a free download slot: %w", ctx.Err())
+	}
+}
+
 // OVFSpec is everything needed to deploy one appliance from an OVF.
 type OVFSpec struct {
 	// Name is the VM name and the idempotency key.
@@ -82,7 +104,11 @@ type OVFSpec struct {
 // function) fails with "not well-formed (invalid token)" on every real OVA.
 //
 // Returns created=true only when this call deployed it.
-func DeployFromOvf(ctx context.Context, c *vim25.Client, f *find.Finder, spec OVFSpec) (*object.VirtualMachine, bool, error) {
+//
+// The finder argument is ignored: this function makes its own, pinned to
+// spec.Datacenter, because pinning one shared with other reconciles is a data race
+// with their lookups, and an unpinned one cannot look a VM up by name at all.
+func DeployFromOvf(ctx context.Context, c *vim25.Client, _ *find.Finder, spec OVFSpec) (*object.VirtualMachine, bool, error) {
 	// The manager's logger, not stdlib log: one format, and level-filterable.
 	log := logf.FromContext(ctx).WithName("ovf")
 
@@ -92,6 +118,19 @@ func DeployFromOvf(ctx context.Context, c *vim25.Client, f *find.Finder, spec OV
 	if strings.TrimSpace(spec.OVFURL) == "" {
 		return nil, false, fmt.Errorf("ovf: ovfURL is required for %q", spec.Name)
 	}
+
+	f := find.NewFinder(c, true)
+	var dc *object.Datacenter
+	var err error
+	if strings.TrimSpace(spec.Datacenter) == "" {
+		dc, err = f.DefaultDatacenter(ctx)
+	} else {
+		dc, err = f.Datacenter(ctx, spec.Datacenter)
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("ovf: datacenter for %q: %w", spec.Name, err)
+	}
+	f.SetDatacenter(dc)
 
 	if existing, err := f.VirtualMachine(ctx, spec.Name); err == nil {
 		if err := adoptExisting(ctx, existing, spec.Owner, spec.Lease, spec.JobNamespace); err != nil {
@@ -124,12 +163,6 @@ func DeployFromOvf(ctx context.Context, c *vim25.Client, f *find.Finder, spec OV
 		return nil, false, err
 	}
 	defer cleanup()
-
-	dc, err := f.Datacenter(ctx, spec.Datacenter)
-	if err != nil {
-		return nil, false, fmt.Errorf("ovf: datacenter %q: %w", spec.Datacenter, err)
-	}
-	f.SetDatacenter(dc)
 
 	folder, err := f.Folder(ctx, spec.Folder)
 	if err != nil {
@@ -238,11 +271,30 @@ func DeployFromOvf(ctx context.Context, c *vim25.Client, f *find.Finder, spec OV
 // fetchArchive makes the appliance readable from the local filesystem and returns
 // the path to use plus a cleanup function.
 func fetchArchive(ctx context.Context, spec OVFSpec) (string, func(), error) {
-	cleanup := func() {}
+	noop := func() {}
 	if !importer.IsRemotePath(spec.OVFURL) {
-		return spec.OVFURL, cleanup, nil
+		return spec.OVFURL, noop, nil
 	}
 
+	release, err := acquireOVFDownloadSlot(ctx)
+	if err != nil {
+		return "", noop, err
+	}
+	path, err := downloadArchive(ctx, spec)
+	if err != nil {
+		release()
+		return "", noop, err
+	}
+	// The slot is held until the temp file is gone, not until the download ends:
+	// the file is what occupies /tmp while the import reads it.
+	return path, func() {
+		os.Remove(path)
+		release()
+	}, nil
+}
+
+// downloadArchive copies a remote appliance into a temp file and returns its path.
+func downloadArchive(ctx context.Context, spec OVFSpec) (string, error) {
 	client := spec.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: fetchTimeout}
@@ -252,15 +304,15 @@ func fetchArchive(ctx context.Context, spec OVFSpec) (string, func(), error) {
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, spec.OVFURL, nil)
 	if err != nil {
-		return "", cleanup, fmt.Errorf("ovf: %q: %w", spec.OVFURL, err)
+		return "", fmt.Errorf("ovf: %q: %w", spec.OVFURL, err)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", cleanup, fmt.Errorf("ovf: download %q: %w", spec.OVFURL, err)
+		return "", fmt.Errorf("ovf: download %q: %w", spec.OVFURL, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", cleanup, fmt.Errorf("ovf: download %q: status %d", spec.OVFURL, resp.StatusCode)
+		return "", fmt.Errorf("ovf: download %q: status %d", spec.OVFURL, resp.StatusCode)
 	}
 
 	ext := ".ova"
@@ -269,7 +321,7 @@ func fetchArchive(ctx context.Context, spec OVFSpec) (string, func(), error) {
 	}
 	tmp, err := os.CreateTemp("", "nested-provisioner-*"+ext)
 	if err != nil {
-		return "", cleanup, fmt.Errorf("ovf: temp file: %w", err)
+		return "", fmt.Errorf("ovf: temp file: %w", err)
 	}
 	// Nothing used to be logged for the whole of this: half an hour of silence
 	// for the appliance, which reads exactly like a hang.
@@ -282,13 +334,13 @@ func fetchArchive(ctx context.Context, spec OVFSpec) (string, func(), error) {
 	}); err != nil {
 		tmp.Close()
 		os.Remove(tmp.Name())
-		return "", cleanup, fmt.Errorf("ovf: write %q: %w", spec.OVFURL, err)
+		return "", fmt.Errorf("ovf: write %q: %w", spec.OVFURL, err)
 	}
 	if err := tmp.Close(); err != nil {
 		os.Remove(tmp.Name())
-		return "", cleanup, fmt.Errorf("ovf: close %q: %w", spec.OVFURL, err)
+		return "", fmt.Errorf("ovf: close %q: %w", spec.OVFURL, err)
 	}
-	return tmp.Name(), func() { os.Remove(tmp.Name()) }, nil
+	return tmp.Name(), nil
 }
 
 // archiveEntry returns what the archive reader should be asked to open: the

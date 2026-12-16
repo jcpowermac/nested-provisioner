@@ -238,6 +238,58 @@ func TestCloneSpecForRequiresAPlacement(t *testing.T) {
 	}
 }
 
+// Only the template's absence may fall back to deploying from the OVF. The finder
+// is asked directly because the clone's error chain also carries a missing folder,
+// cluster, datastore or network, which must surface as itself.
+func TestTemplateAbsentIsAboutTheTemplateOnly(t *testing.T) {
+	_, f := startReclaimVCSim(t)
+	ctx := context.Background()
+
+	templates, err := f.VirtualMachineList(ctx, "*")
+	if err != nil || len(templates) == 0 {
+		t.Fatalf("VMs in DC0: %v (%d)", err, len(templates))
+	}
+	if !templateAbsent(ctx, f, "Nested_ESXi7.0u3q_Appliance_Template_v1-DC0_C0") {
+		t.Error("a missing template was not reported absent, so the OVF fallback never runs")
+	}
+	if templateAbsent(ctx, f, templates[0].Name()) {
+		t.Error("an existing template was reported absent: every clone failure would fall back to the OVF")
+	}
+}
+
+// The hosting placement is looked up through a finder of its own: the connection's
+// shared finder has no datacenter, and pinning that one here is a data race with
+// every other reconcile using the same vCenter.
+func TestEnsureHostDoesNotPinTheSharedFinder(t *testing.T) {
+	server, _ := startReclaimVCSim(t)
+	p := reclaimProvisioner(t, server)
+	e, top := env()
+	e.Spec.DeploymentTarget.Server = server
+	e.Spec.DeploymentTarget.Datacenter = "DC0"
+	e.Spec.DeploymentTarget.ComputeCluster = "DC0_C0"
+	e.Spec.DeploymentTarget.Datastore = ""
+	e.Spec.DeploymentTarget.Networks = nil
+	// No template and an appliance nothing serves: the host cannot exist yet, and
+	// the run fails where the OVF deploy tries to fetch it.
+	e.Spec.Media.ESXi.OVFURL = "http://127.0.0.1:1/esxi.ova"
+
+	ctx := context.Background()
+	if _, err := p.EnsureHost(ctx, e, top, top.Hosts[0]); err == nil {
+		t.Fatal("EnsureHost succeeded with no template and no appliance")
+	} else if strings.Contains(err.Error(), "please specify a datacenter") {
+		t.Fatalf("EnsureHost looked a host up through a finder with no datacenter: %v", err)
+	}
+
+	c, err := p.connect(ctx, e)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	// Pinned to DC0, DC0_C0 resolves by bare name; unpinned, it cannot.
+	if _, err := c.Finder().ClusterComputeResource(ctx, "DC0_C0"); err == nil {
+		t.Fatal("EnsureHost pinned the connection's shared finder")
+	}
+}
+
 // The job namespace is copied from the CR's label onto every host, because it is
 // the sweep's second gate: a VM that does not record it can never be reclaimed.
 func TestCloneSpecForRecordsTheJobNamespace(t *testing.T) {
