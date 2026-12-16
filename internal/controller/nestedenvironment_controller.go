@@ -314,11 +314,14 @@ func (r *Reconciler) finalize(ctx context.Context, env *v1alpha1.NestedEnvironme
 		// — not the block's start — is what the annotation holds: storing the start
 		// made the second pass compute a start of now-30m and expire at once.
 		deadline := r.now().Add(teardownGrace)
+		parsedOK := false
 		if v, ok := env.Annotations[TeardownDeadlineAnnotation]; ok {
 			if parsed, err := time.Parse(time.RFC3339, v); err == nil {
 				deadline = parsed
+				parsedOK = true
 			}
-		} else {
+		}
+		if !parsedOK {
 			base := env.DeepCopy()
 			if env.Annotations == nil {
 				env.Annotations = map[string]string{}

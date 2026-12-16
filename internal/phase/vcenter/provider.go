@@ -261,7 +261,11 @@ func (p *VSphereProvisioner) probeAPI(ctx context.Context, address string, cfg v
 	if err != nil {
 		return err
 	}
-	defer client.Logout(context.Background())
+	defer func() {
+		logoutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		client.Logout(logoutCtx)
+	}()
 
 	// An authenticated session proves SSO is up and the credentials work, which
 	// is what the Ansible's vmware_about_info proved.

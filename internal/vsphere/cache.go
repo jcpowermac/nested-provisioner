@@ -148,11 +148,22 @@ func (c *Cache) Get(ctx context.Context, cfg Config) (*Client, error) {
 
 	c.mu.Lock()
 	// Another goroutine may have connected while we were dialling; keep one and
-	// drop this one, on our own clock rather than a caller's.
-	if e, ok := c.entries[key]; ok && c.now().Before(e.expires) {
-		c.mu.Unlock()
-		logout(client)
-		return e.client, nil
+	// drop this one, on our own clock rather than a caller's. Singleflight
+	// waiters all receive the same client pointer, so never log out e.client.
+	if e, ok := c.entries[key]; ok {
+		if c.now().Before(e.expires) {
+			c.mu.Unlock()
+			if e.client != client {
+				logout(client)
+			}
+			return e.client, nil
+		}
+		if e.client != client {
+			c.retired = append(c.retired, retiredEntry{
+				client:      e.client,
+				logoutAfter: c.now().Add(c.retireGrace),
+			})
+		}
 	}
 	c.entries[key] = &cacheEntry{client: client, expires: c.now().Add(c.ttl)}
 	c.mu.Unlock()
@@ -227,10 +238,16 @@ func (c *Cache) Close(ctx context.Context) {
 	retired := c.retired
 	c.retired = nil
 	c.mu.Unlock()
+	logoutCtx := ctx
+	if logoutCtx == nil || logoutCtx.Err() != nil {
+		var cancel context.CancelFunc
+		logoutCtx, cancel = context.WithTimeout(context.Background(), logoutTimeout)
+		defer cancel()
+	}
 	for _, e := range entries {
-		e.client.Logout(ctx)
+		e.client.Logout(logoutCtx)
 	}
 	for _, r := range retired {
-		r.client.Logout(ctx)
+		r.client.Logout(logoutCtx)
 	}
 }

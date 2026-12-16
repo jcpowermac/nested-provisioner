@@ -297,6 +297,9 @@ func upgradeDvsIfStale(ctx context.Context, rt soap.RoundTripper, dvs *object.Di
 	if err := dvs.Properties(ctx, dvs.Reference(), []string{"config"}, &props); err != nil {
 		return false, fmt.Errorf("ensure: config of dvswitch %q: %w", dvs.Name(), err)
 	}
+	if props.Config == nil {
+		return false, nil
+	}
 	current := props.Config.GetDVSConfigInfo().ProductInfo.Version
 	if !dvsNeedsUpgrade(current, target) {
 		return false, nil

@@ -18,6 +18,7 @@ package vsphere
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 )
@@ -219,5 +220,41 @@ func TestCacheCloseLogsOutRetiredClients(t *testing.T) {
 	c.Close(context.Background())
 	if _, err := old.Finder().Datacenter(context.Background(), "DC0"); err == nil {
 		t.Fatal("Close left a retired client logged in")
+	}
+}
+
+// Concurrent callers that coalesce on one singleflight receive the same *Client
+// pointer; the second caller must not log out the shared session.
+func TestCacheConcurrentGetDoesNotLogoutSharedClient(t *testing.T) {
+	cfg := cfgFor(t, startVCSim(t))
+	c := NewCache(CacheOptions{TTL: time.Minute})
+	defer c.Close(context.Background())
+
+	const callers = 8
+	clients := make([]*Client, callers)
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := range callers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			clients[idx], errs[idx] = c.Get(context.Background(), cfg)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("caller %d Get: %v", i, err)
+		}
+		if clients[i] != clients[0] {
+			t.Fatalf("caller %d got a different client instance", i)
+		}
+	}
+	if _, err := clients[0].Finder().Datacenter(context.Background(), "DC0"); err != nil {
+		t.Fatalf("shared client was logged out after concurrent Get: %v", err)
 	}
 }
