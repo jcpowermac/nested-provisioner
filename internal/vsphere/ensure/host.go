@@ -75,7 +75,7 @@ func EnsureHost(ctx context.Context, rt soap.RoundTripper, f *find.Finder, spec 
 		name = spec.Address
 	}
 
-	dc, err := DatacenterByName(ctx, f, spec.Datacenter)
+	f, dc, err := finderAt(ctx, rt, spec.Datacenter)
 	if err != nil {
 		return false, fmt.Errorf("ensure: datacenter %q: %w", spec.Datacenter, err)
 	}
@@ -187,17 +187,26 @@ func hostThumbprint(ctx context.Context, address string) (string, error) {
 // check, so no trust exists until it is passed on.
 func tlsThumbprint(ctx context.Context, hostPort string) (string, error) {
 	dialer := &net.Dialer{Timeout: 15 * time.Second}
+	// DialContext, and a deadline around the whole exchange, because the handshake
+	// is the part that hangs: a peer that accepts the TCP connection and then says
+	// nothing leaves tls.DialWithDialer blocked forever, and a reconcile with it.
+	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	//nolint:gosec // the peer is not trusted yet; this call establishes the pin.
-	conn, err := tls.DialWithDialer(dialer, "tcp", hostPort, &tls.Config{
+	conn, err := (&tls.Dialer{NetDialer: dialer, Config: &tls.Config{
 		InsecureSkipVerify: true,
 		MinVersion:         tls.VersionTLS12,
-	})
+	}}).DialContext(dialCtx, "tcp", hostPort)
 	if err != nil {
 		return "", err
 	}
 	defer conn.Close()
 
-	certs := conn.ConnectionState().PeerCertificates
+	tlsConn, ok := conn.(*tls.Conn)
+	if !ok {
+		return "", fmt.Errorf("no TLS connection to %s: %T", hostPort, conn)
+	}
+	certs := tlsConn.ConnectionState().PeerCertificates
 	if len(certs) == 0 {
 		return "", fmt.Errorf("no peer certificate from %s", hostPort)
 	}

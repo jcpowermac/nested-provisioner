@@ -54,7 +54,8 @@ func DeleteDatacenter(ctx context.Context, rt soap.RoundTripper, f *find.Finder,
 // DeleteCluster removes a nested cluster, by name or by the full path the spec
 // gave.
 func DeleteCluster(ctx context.Context, rt soap.RoundTripper, f *find.Finder, datacenter, name, fullPath string) error {
-	if _, err := DatacenterByName(ctx, f, datacenter); err != nil {
+	f, _, err := finderAt(ctx, rt, datacenter)
+	if err != nil {
 		if IsNotFound(err) {
 			return nil
 		}
@@ -223,7 +224,8 @@ func DeleteDvsHostMember(ctx context.Context, dvs *object.DistributedVirtualSwit
 
 // DeleteHostGroup removes a DRS host group.
 func DeleteHostGroup(ctx context.Context, rt soap.RoundTripper, f *find.Finder, datacenter, clusterName, name string) error {
-	if _, err := DatacenterByName(ctx, f, datacenter); err != nil {
+	f, _, err := finderAt(ctx, rt, datacenter)
+	if err != nil {
 		if IsNotFound(err) {
 			return nil
 		}
@@ -277,10 +279,13 @@ func waitOrGone(ctx context.Context, task *object.Task, what string) error {
 
 // isAlreadyGone reports the faults vSphere returns when the object a task was
 // operating on has disappeared: benign on a retried teardown.
+//
+// "ResourceInUse" is deliberately not one of them: it means the object is still
+// there and something holds it, so the teardown has not succeeded and the pass
+// has to report it rather than forget the object.
 func isAlreadyGone(err error) bool {
 	msg := err.Error()
 	return strings.Contains(msg, "ManagedObjectNotFound") ||
 		strings.Contains(msg, "was not found") ||
-		strings.Contains(msg, "has already been deleted") ||
-		strings.Contains(msg, "ResourceInUse")
+		strings.Contains(msg, "has already been deleted")
 }

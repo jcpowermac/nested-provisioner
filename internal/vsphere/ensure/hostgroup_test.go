@@ -26,9 +26,7 @@ import (
 func TestEnsureHostGroupCreates(t *testing.T) {
 	c, f := startVCSim(t)
 	ctx := context.Background()
-	if _, err := DatacenterByName(ctx, f, "DC0"); err != nil {
-		t.Fatalf("datacenter: %v", err)
-	}
+	pinDatacenter(t, f, "DC0")
 	hosts, err := f.HostSystemList(ctx, "*")
 	if err != nil || len(hosts) < 2 {
 		t.Fatalf("hosts: %v (%d)", err, len(hosts))
@@ -51,9 +49,7 @@ func TestEnsureHostGroupCreates(t *testing.T) {
 func TestEnsureHostGroupIsIdempotent(t *testing.T) {
 	c, f := startVCSim(t)
 	ctx := context.Background()
-	if _, err := DatacenterByName(ctx, f, "DC0"); err != nil {
-		t.Fatalf("datacenter: %v", err)
-	}
+	pinDatacenter(t, f, "DC0")
 	hosts, err := f.HostSystemList(ctx, "*")
 	if err != nil || len(hosts) < 1 {
 		t.Fatalf("hosts: %v (%d)", err, len(hosts))

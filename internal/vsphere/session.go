@@ -66,26 +66,30 @@ type Client struct {
 	finder *find.Finder
 }
 
-// Finder is the cached inventory finder for this connection.
-//
-// It is shared and its datacenter is whatever the last caller set, so anything
-// that looks an object up by name must go through FinderAt instead: without a
-// datacenter, a name lookup fails with "please specify a datacenter".
+// Finder is the cached inventory finder for this connection. It is read-only: it
+// is shared by every reconcile using this client, so it must not be pinned to a
+// datacenter. Pinning is a write, and two reconciles doing it at once is a data
+// race with a lookup in the other's datacenter. Anything that looks an object up
+// by name takes its own finder from FinderAt.
 func (c *Client) Finder() *find.Finder {
 	return c.finder
 }
 
-// FinderAt returns the shared finder pinned to one datacenter.
+// FinderAt returns a finder of its own pinned to one datacenter. Each call gets
+// a new Finder, so two reconciles can work in different datacenters at the same
+// time; without a datacenter, a name lookup fails with "please specify a
+// datacenter".
 func (c *Client) FinderAt(ctx context.Context, datacenter string) (*find.Finder, error) {
 	if strings.TrimSpace(datacenter) == "" {
 		return nil, fmt.Errorf("vsphere: a datacenter is required to look objects up by name")
 	}
-	dc, err := c.finder.Datacenter(ctx, datacenter)
+	f := find.NewFinder(c.Client, true)
+	dc, err := f.Datacenter(ctx, datacenter)
 	if err != nil {
 		return nil, fmt.Errorf("vsphere: datacenter %q: %w", datacenter, err)
 	}
-	c.finder.SetDatacenter(dc)
-	return c.finder, nil
+	f.SetDatacenter(dc)
+	return f, nil
 }
 
 // New connects and logs in. The caller must Logout.

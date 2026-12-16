@@ -132,7 +132,9 @@ func maxHardwareVersionForESXi(esxi string) (string, bool) {
 		minor = nums[1]
 	}
 	update := 0
-	if rest, ok := strings.CutPrefix(s[end:], "u"); ok {
+	// The update suffix is not case stable: a real ESXi reports "8.0U2c" from the
+	// host and "8.0u2" from the ISO, and both are the same build.
+	if rest, ok := strings.CutPrefix(strings.ToLower(s[end:]), "u"); ok {
 		digits := ""
 		for _, r := range rest {
 			if r < '0' || r > '9' {

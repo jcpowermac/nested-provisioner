@@ -20,10 +20,13 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // vcsim fabricates a host for AddStandaloneHost, so the create path and the
@@ -71,9 +74,7 @@ func TestEnsureHostRejectsAnUnknownCluster(t *testing.T) {
 func TestEnsureHostIsIdempotentForAnExistingHost(t *testing.T) {
 	c, f := startVCSim(t)
 	ctx := context.Background()
-	if _, err := DatacenterByName(ctx, f, "DC0"); err != nil {
-		t.Fatalf("datacenter: %v", err)
-	}
+	pinDatacenter(t, f, "DC0")
 	// The stock model already has hosts; take one by its inventory name.
 	hosts, err := f.HostSystemList(ctx, "*")
 	if err != nil || len(hosts) == 0 {
@@ -117,4 +118,50 @@ func TestTLSThumbprintFormat(t *testing.T) {
 	if len(got) != 59 || strings.Count(got, ":") != 19 {
 		t.Errorf("thumbprint %q is not 20 colon-separated pairs", got)
 	}
+}
+
+// A peer that accepts the connection and then says nothing is what a hung ESXi
+// looks like from here, and the TLS handshake is where that waits. The context has
+// to bound it: a reconcile must not sit on a host that never answers.
+func TestTLSThumbprintHonoursTheContext(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			// Accept, then never speak: the client waits in the handshake.
+			t.Cleanup(func() { conn.Close() })
+		}
+	}()
+	hostPort := ln.Addr().String()
+
+	t.Run("cancelled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		start := time.Now()
+		if _, err := tlsThumbprint(ctx, hostPort); !errors.Is(err, context.Canceled) {
+			t.Fatalf("tlsThumbprint = %v, want context.Canceled", err)
+		}
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Fatalf("tlsThumbprint took %v with a cancelled context", elapsed)
+		}
+	})
+
+	t.Run("deadline", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		if _, err := tlsThumbprint(ctx, hostPort); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("tlsThumbprint = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed := time.Since(start); elapsed > 10*time.Second {
+			t.Fatalf("tlsThumbprint took %v against a silent peer: the handshake is not bounded", elapsed)
+		}
+	})
 }

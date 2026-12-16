@@ -29,6 +29,7 @@ import (
 func TestEnsureDvsCreatesWithJumboFrames(t *testing.T) {
 	c, f := startVCSim(t)
 	ctx := context.Background()
+	pinDatacenter(t, f, "DC0")
 
 	created, err := EnsureDvs(ctx, c.Client, f, DVSSpec{
 		Datacenter: "DC0", Name: "dvSwitch-nested-cidatacenter-nested-0", MTU: 9000, Version: "6.6.0",
@@ -47,6 +48,7 @@ func TestEnsureDvsCreatesWithJumboFrames(t *testing.T) {
 func TestEnsureDvsIsIdempotent(t *testing.T) {
 	c, f := startVCSim(t)
 	ctx := context.Background()
+	pinDatacenter(t, f, "DC0")
 	spec := DVSSpec{Datacenter: "DC0", Name: "dvSwitch-nested-0", MTU: 9000}
 
 	if _, err := EnsureDvs(ctx, c.Client, f, spec); err != nil {
@@ -64,6 +66,7 @@ func TestEnsureDvsIsIdempotent(t *testing.T) {
 func TestEnsureDvsDefaultsMTUAndUplinks(t *testing.T) {
 	c, f := startVCSim(t)
 	ctx := context.Background()
+	pinDatacenter(t, f, "DC0")
 
 	if _, err := EnsureDvs(ctx, c.Client, f, DVSSpec{Datacenter: "DC0", Name: "dv-default"}); err != nil {
 		t.Fatalf("EnsureDvs with defaults: %v", err)
@@ -73,6 +76,7 @@ func TestEnsureDvsDefaultsMTUAndUplinks(t *testing.T) {
 func TestEnsureDvsValidatesInput(t *testing.T) {
 	c, f := startVCSim(t)
 	ctx := context.Background()
+	pinDatacenter(t, f, "DC0")
 
 	cases := map[string]DVSSpec{
 		"name":       {Datacenter: "DC0"},
@@ -93,6 +97,7 @@ func TestEnsureDvsValidatesInput(t *testing.T) {
 func TestEnsureDvsPortGroupCreates(t *testing.T) {
 	c, f := startVCSim(t)
 	ctx := context.Background()
+	pinDatacenter(t, f, "DC0")
 
 	if _, err := EnsureDvs(ctx, c.Client, f, DVSSpec{Datacenter: "DC0", Name: "dvSwitch-nested-0", MTU: 9000}); err != nil {
 		t.Fatalf("EnsureDvs: %v", err)
@@ -116,6 +121,7 @@ func TestEnsureDvsPortGroupCreates(t *testing.T) {
 func TestEnsureDvsPortGroupRefusesANameCollision(t *testing.T) {
 	c, f := startVCSim(t)
 	ctx := context.Background()
+	pinDatacenter(t, f, "DC0")
 	if _, err := EnsureDvs(ctx, c.Client, f, DVSSpec{Datacenter: "DC0", Name: "dvSwitch-nested-0"}); err != nil {
 		t.Fatalf("EnsureDvs: %v", err)
 	}
@@ -131,6 +137,7 @@ func TestEnsureDvsPortGroupRefusesANameCollision(t *testing.T) {
 func TestEnsureDvsPortGroupIsIdempotent(t *testing.T) {
 	c, f := startVCSim(t)
 	ctx := context.Background()
+	pinDatacenter(t, f, "DC0")
 	if _, err := EnsureDvs(ctx, c.Client, f, DVSSpec{Datacenter: "DC0", Name: "dvSwitch-nested-0"}); err != nil {
 		t.Fatalf("EnsureDvs: %v", err)
 	}
@@ -150,6 +157,7 @@ func TestEnsureDvsPortGroupIsIdempotent(t *testing.T) {
 func TestEnsureDvsPortGroupValidatesInput(t *testing.T) {
 	c, f := startVCSim(t)
 	ctx := context.Background()
+	pinDatacenter(t, f, "DC0")
 
 	if _, err := EnsureDvsPortGroup(ctx, c.Client, f, PortGroupSpec{Switch: "s"}); err == nil {
 		t.Error("EnsureDvsPortGroup accepted a missing name")
@@ -170,6 +178,7 @@ func TestEnsureDvsPortGroupValidatesInput(t *testing.T) {
 func TestEnsureDvsPortGroupIsUntaggedNotTrunk(t *testing.T) {
 	c, f := startVCSim(t)
 	ctx := context.Background()
+	pinDatacenter(t, f, "DC0")
 	if _, err := EnsureDvs(ctx, c.Client, f, DVSSpec{Datacenter: "DC0", Name: "dvSwitch-nested-0"}); err != nil {
 		t.Fatalf("EnsureDvs: %v", err)
 	}
@@ -204,6 +213,7 @@ func TestEnsureDvsPortGroupIsUntaggedNotTrunk(t *testing.T) {
 func TestEnsureDvsSetsTheMTU(t *testing.T) {
 	c, f := startVCSim(t)
 	ctx := context.Background()
+	pinDatacenter(t, f, "DC0")
 	if _, err := EnsureDvs(ctx, c.Client, f, DVSSpec{Datacenter: "DC0", Name: "dvSwitch-mtu", MTU: 9000}); err != nil {
 		t.Fatalf("EnsureDvs: %v", err)
 	}
@@ -234,6 +244,7 @@ func TestEnsureDvsSetsTheMTU(t *testing.T) {
 func TestEnsureDvsHostMemberJoinsTheHost(t *testing.T) {
 	c, f := startVCSim(t)
 	ctx := context.Background()
+	pinDatacenter(t, f, "DC0")
 	if _, err := EnsureDvs(ctx, c.Client, f, DVSSpec{Datacenter: "DC0", Name: "dvSwitch-nested-0", MTU: 9000}); err != nil {
 		t.Fatalf("EnsureDvs: %v", err)
 	}
@@ -257,6 +268,7 @@ func TestEnsureDvsHostMemberJoinsTheHost(t *testing.T) {
 func TestDeleteDvsHostMemberToleratesANonMember(t *testing.T) {
 	c, f := startVCSim(t)
 	ctx := context.Background()
+	pinDatacenter(t, f, "DC0")
 	if _, err := EnsureDvs(ctx, c.Client, f, DVSSpec{Datacenter: "DC0", Name: "dvSwitch-nested-0"}); err != nil {
 		t.Fatalf("EnsureDvs: %v", err)
 	}
@@ -399,11 +411,7 @@ func TestDvsHostReconfigureSpecCarriesTheConfigVersion(t *testing.T) {
 func TestEnsureDvsDoesNotPinAProductVersion(t *testing.T) {
 	c, f := startVCSim(t)
 	ctx := context.Background()
-	dc, err := f.Datacenter(ctx, "DC0")
-	if err != nil {
-		t.Fatalf("datacenter: %v", err)
-	}
-	f.SetDatacenter(dc)
+	pinDatacenter(t, f, "DC0")
 
 	versionOf := func(name string) string {
 		found, err := f.Network(ctx, name)

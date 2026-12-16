@@ -55,7 +55,8 @@ func EnsureHostGroup(ctx context.Context, rt soap.RoundTripper, f *find.Finder, 
 		return false, fmt.Errorf("ensure: host group %q needs at least one host", spec.Name)
 	}
 
-	if _, err := DatacenterByName(ctx, f, spec.Datacenter); err != nil {
+	f, _, err := finderAt(ctx, rt, spec.Datacenter)
+	if err != nil {
 		return false, fmt.Errorf("ensure: datacenter %q: %w", spec.Datacenter, err)
 	}
 	cluster, err := f.ClusterComputeResource(ctx, spec.Cluster)

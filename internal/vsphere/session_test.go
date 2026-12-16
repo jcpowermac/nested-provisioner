@@ -18,7 +18,9 @@ package vsphere
 
 import (
 	"context"
+	"fmt"
 	"net/url"
+	"sync"
 	"testing"
 
 	"github.com/vmware/govmomi/simulator"
@@ -28,8 +30,15 @@ import (
 // cluster, hosts, datastores) and returns its SDK URL.
 func startVCSim(t *testing.T) string {
 	t.Helper()
+	return startVCSimWithDatacenters(t, 1)
+}
+
+// startVCSimWithDatacenters is startVCSim with a choice of how many datacenters
+// the inventory holds, for the tests that need more than one to look at.
+func startVCSimWithDatacenters(t *testing.T, datacenters int) string {
+	t.Helper()
 	m := simulator.VPX()
-	m.Datacenter = 1
+	m.Datacenter = datacenters
 	m.Cluster = 1
 	m.Host = 2
 	m.Machine = 0
@@ -84,6 +93,70 @@ func TestNewConnectsToVCenter(t *testing.T) {
 	// missing rather than pretending it is there.
 	if c.REST == nil && c.RESTErr == nil {
 		t.Error("REST is nil but RESTErr does not explain it")
+	}
+}
+
+// FinderAt hands out a finder per call instead of pinning the one the connection
+// shares: two reconciles in different datacenters must not see each other's, and
+// the shared finder must be left alone. The test runs under -race, which is the
+// point of it: the old FinderAt wrote c.finder while every other reconcile read
+// it.
+func TestFinderAtIsolatesConcurrentDatacenters(t *testing.T) {
+	cfg := cfgFor(t, startVCSimWithDatacenters(t, 2))
+	ctx := context.Background()
+	c, err := New(ctx, cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer c.Logout(ctx)
+
+	// The shared finder is not pinned to anything, and must stay that way.
+	shared := c.Finder()
+	if _, err := shared.ClusterComputeResource(ctx, "DC0_C0"); err == nil {
+		t.Fatal("the shared finder resolved a cluster without a datacenter: something pinned it")
+	}
+
+	const goroutines = 8
+	const lookups = 5
+	var wg sync.WaitGroup
+	errs := make(chan error, goroutines)
+	for i := 0; i < goroutines; i++ {
+		dc := fmt.Sprintf("DC%d", i%2)
+		wg.Add(1)
+		go func(dc string) {
+			defer wg.Done()
+			for j := 0; j < lookups; j++ {
+				f, err := c.FinderAt(ctx, dc)
+				if err != nil {
+					errs <- fmt.Errorf("FinderAt(%q): %w", dc, err)
+					return
+				}
+				// Its own datacenter's cluster is visible ...
+				if _, err := f.ClusterComputeResource(ctx, dc+"_C0"); err != nil {
+					errs <- fmt.Errorf("FinderAt(%q) cannot see its own cluster: %w", dc, err)
+					return
+				}
+				// ... and the other datacenter's is not: each finder is pinned to the
+				// datacenter it asked for.
+				other := "DC0"
+				if dc == "DC0" {
+					other = "DC1"
+				}
+				if _, err := f.ClusterComputeResource(ctx, other+"_C0"); err == nil {
+					errs <- fmt.Errorf("FinderAt(%q) resolved %s_C0: the finders are not isolated", dc, other)
+					return
+				}
+			}
+		}(dc)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+
+	if _, err := shared.ClusterComputeResource(ctx, "DC0_C0"); err == nil {
+		t.Fatal("FinderAt pinned the shared finder to a datacenter")
 	}
 }
 

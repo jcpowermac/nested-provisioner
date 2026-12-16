@@ -33,9 +33,7 @@ import (
 func TestRescanHbaRefreshesTheHostInventory(t *testing.T) {
 	_, f := startVCSim(t)
 	ctx := context.Background()
-	if _, err := DatacenterByName(ctx, f, "DC0"); err != nil {
-		t.Fatalf("datacenter: %v", err)
-	}
+	pinDatacenter(t, f, "DC0")
 	host, err := HostSystemOf(ctx, f, "DC0_C0_H0")
 	if err != nil {
 		t.Fatalf("host: %v", err)
@@ -176,9 +174,7 @@ func TestAutoStartMatchesDetectsEveryDifference(t *testing.T) {
 func TestEnsureHostNotInMaintenanceExitsAndIsIdempotent(t *testing.T) {
 	_, f := startVCSim(t)
 	ctx := context.Background()
-	if _, err := DatacenterByName(ctx, f, "DC0"); err != nil {
-		t.Fatalf("datacenter: %v", err)
-	}
+	pinDatacenter(t, f, "DC0")
 	host, err := HostSystemOf(ctx, f, "DC0_C0_H0")
 	if err != nil {
 		t.Fatalf("host: %v", err)
@@ -230,9 +226,7 @@ func inMaintenance(t *testing.T, ctx context.Context, host *object.HostSystem) b
 func TestEnsureHostVmotionFailsWhenTheHostOffersNoVmotionNicType(t *testing.T) {
 	_, f := startVCSim(t)
 	ctx := context.Background()
-	if _, err := DatacenterByName(ctx, f, "DC0"); err != nil {
-		t.Fatalf("datacenter: %v", err)
-	}
+	pinDatacenter(t, f, "DC0")
 	host, err := HostSystemOf(ctx, f, "DC0_C0_H0")
 	if err != nil {
 		t.Fatalf("host: %v", err)

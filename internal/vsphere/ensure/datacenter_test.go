@@ -48,6 +48,18 @@ func startVCSim(t *testing.T) (*govmomi.Client, *find.Finder) {
 	return c, find.NewFinder(c.Client, false)
 }
 
+// pinDatacenter pins the one finder a test reuses across lookups, which is safe
+// because the test owns it. Production code never does this: the connection's
+// Finder is shared, so each Ensure/Delete takes an isolated one from finderAt.
+func pinDatacenter(t *testing.T, f *find.Finder, name string) {
+	t.Helper()
+	dc, err := DatacenterByName(context.Background(), f, name)
+	if err != nil {
+		t.Fatalf("datacenter %q: %v", name, err)
+	}
+	f.SetDatacenter(dc)
+}
+
 func TestEnsureDatacenterCreates(t *testing.T) {
 	c, f := startVCSim(t)
 	ctx := context.Background()
@@ -121,6 +133,7 @@ func TestEnsureDatacenterRejectsEmptyName(t *testing.T) {
 func TestEnsureFolderCreatesUnderTheDatacenter(t *testing.T) {
 	c, f := startVCSim(t)
 	ctx := context.Background()
+	pinDatacenter(t, f, "DC0")
 
 	created, err := EnsureFolder(ctx, c.Client, f, "DC0", "nested")
 	if err != nil {
@@ -129,8 +142,8 @@ func TestEnsureFolderCreatesUnderTheDatacenter(t *testing.T) {
 	if !created {
 		t.Fatal("EnsureFolder reported created=false for a missing folder")
 	}
-	// The VM folder must be under <datacenter>/vm, not the inventory root. The
-	// finder is pinned to DC0 by the call above, so "vm/nested" is the check.
+	// The VM folder must be under <datacenter>/vm, not the inventory root, so
+	// "vm/nested" is the check against a finder pinned to DC0.
 	if _, err := f.Folder(ctx, "vm/nested"); err != nil {
 		t.Fatalf("folder is not under DC0/vm: %v", err)
 	}

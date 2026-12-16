@@ -27,6 +27,7 @@ import (
 func TestEnsureClusterCreatesWithDRSAndHA(t *testing.T) {
 	c, f := startVCSim(t)
 	ctx := context.Background()
+	pinDatacenter(t, f, "DC0")
 
 	created, err := EnsureCluster(ctx, c.Client, f, ClusterSpec{Datacenter: "DC0", Name: "cicluster-nested-0"})
 	if err != nil {
@@ -100,6 +101,7 @@ func TestEnsureClusterResolvesByFullPath(t *testing.T) {
 func TestEnsureResourcePoolCreatesAndIsIdempotent(t *testing.T) {
 	c, f := startVCSim(t)
 	ctx := context.Background()
+	pinDatacenter(t, f, "DC0")
 
 	if _, err := EnsureCluster(ctx, c.Client, f, ClusterSpec{Datacenter: "DC0", Name: "cicluster-nested-0", ResourcePool: "ipi-ci-clusters"}); err != nil {
 		t.Fatalf("EnsureCluster with pool: %v", err)
@@ -128,9 +130,7 @@ func TestEnsureResourcePoolCreatesAndIsIdempotent(t *testing.T) {
 
 func TestEnsureResourcePoolRequiresAName(t *testing.T) {
 	c, f := startVCSim(t)
-	if _, err := DatacenterByName(context.Background(), f, "DC0"); err != nil {
-		t.Fatalf("datacenter: %v", err)
-	}
+	pinDatacenter(t, f, "DC0")
 	cluster, err := f.ClusterComputeResource(context.Background(), "DC0_C0")
 	if err != nil {
 		t.Fatalf("cluster: %v", err)

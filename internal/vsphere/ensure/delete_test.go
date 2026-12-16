@@ -18,11 +18,13 @@ package ensure
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/vmware/govmomi"
 	"github.com/vmware/govmomi/property"
 	"github.com/vmware/govmomi/vim25/mo"
+	"github.com/vmware/govmomi/vim25/soap"
 	vimtypes "github.com/vmware/govmomi/vim25/types"
 )
 
@@ -31,6 +33,7 @@ import (
 func TestDeleteFunctionsTolerateMissingObjects(t *testing.T) {
 	c, f := startVCSim(t)
 	ctx := context.Background()
+	pinDatacenter(t, f, "DC0")
 
 	if err := DeleteDatacenter(ctx, c.Client, f, "no-such-dc"); err != nil {
 		t.Errorf("DeleteDatacenter: %v", err)
@@ -49,11 +52,31 @@ func TestDeleteFunctionsTolerateMissingObjects(t *testing.T) {
 	}
 }
 
-// vcsim accepts a datacenter Destroy but does not remove it from the inventory,
-// so this asserts only that the call completes without error; the post-condition
-// needs the leased run. The teardown contract that matters (retried deletes are
-// safe) is covered by TestDeleteFunctionsTolerateMissingObjects.
+// vcsim accepts a datacenter Destroy but only removes an empty one: it answers
+// ResourceInUse while the datacenter still holds a cluster, which a real vCenter
+// does not do. So the teardown contract asserted here is the empty datacenter's;
+// the post-condition needs the leased run. The contract that matters for retried
+// deletes is covered by TestDeleteFunctionsTolerateMissingObjects.
 func TestDeleteDatacenterCompletesAgainstVCSim(t *testing.T) {
+	c, f := startVCSim(t)
+	ctx := context.Background()
+
+	if _, err := EnsureDatacenter(ctx, c.Client, f, "cdatacenter-nested-0"); err != nil {
+		t.Fatalf("EnsureDatacenter: %v", err)
+	}
+	if err := DeleteDatacenter(ctx, c.Client, f, "cdatacenter-nested-0"); err != nil {
+		t.Fatalf("DeleteDatacenter: %v", err)
+	}
+	// A second delete must still be a no-op.
+	if err := DeleteDatacenter(ctx, c.Client, f, "cdatacenter-nested-0"); err != nil {
+		t.Fatalf("second DeleteDatacenter: %v", err)
+	}
+}
+
+// A datacenter that still holds a cluster has not been deleted, whatever the
+// fault's wording: reporting it is what makes the next pass retry instead of
+// recording the object as gone.
+func TestDeleteDatacenterReportsResourceInUse(t *testing.T) {
 	c, f := startVCSim(t)
 	ctx := context.Background()
 
@@ -65,12 +88,12 @@ func TestDeleteDatacenterCompletesAgainstVCSim(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("EnsureCluster: %v", err)
 	}
-	if err := DeleteDatacenter(ctx, c.Client, f, "cdatacenter-nested-0"); err != nil {
-		t.Fatalf("DeleteDatacenter: %v", err)
+	err := DeleteDatacenter(ctx, c.Client, f, "cdatacenter-nested-0")
+	if err == nil {
+		t.Fatal("DeleteDatacenter reported success for a datacenter it did not remove")
 	}
-	// A second delete must still be a no-op.
-	if err := DeleteDatacenter(ctx, c.Client, f, "cdatacenter-nested-0"); err != nil {
-		t.Fatalf("second DeleteDatacenter: %v", err)
+	if !strings.Contains(err.Error(), "ResourceInUse") {
+		t.Fatalf("DeleteDatacenter error = %q, want the ResourceInUse fault", err)
 	}
 }
 
@@ -172,9 +195,7 @@ func TestDeleteHostDoesNotReenterMaintenanceMode(t *testing.T) {
 func TestDeleteHostGroupRemovesTheGroup(t *testing.T) {
 	c, f := startVCSim(t)
 	ctx := context.Background()
-	if _, err := DatacenterByName(ctx, f, "DC0"); err != nil {
-		t.Fatalf("datacenter: %v", err)
-	}
+	pinDatacenter(t, f, "DC0")
 	hosts, err := f.HostSystemList(ctx, "*")
 	if err != nil || len(hosts) == 0 {
 		t.Fatalf("hosts: %v", err)
@@ -190,5 +211,18 @@ func TestDeleteHostGroupRemovesTheGroup(t *testing.T) {
 	// A second delete is a no-op.
 	if err := DeleteHostGroup(ctx, c.Client, f, "DC0", "DC0_C0", "zone-1"); err != nil {
 		t.Fatalf("second DeleteHostGroup: %v", err)
+	}
+}
+
+// "ResourceInUse" is the opposite of gone: the object is still there and
+// something holds it. Swallowing it made a blocked teardown record the object as
+// removed while vCenter still had it.
+func TestIsAlreadyGoneDoesNotTreatResourceInUseAsGone(t *testing.T) {
+	err := soap.WrapVimFault(&vimtypes.ResourceInUse{Type: "Datastore", Name: "ds-1"})
+	if !strings.Contains(err.Error(), "ResourceInUse") {
+		t.Fatalf("test fault reads %q, want it to name ResourceInUse", err)
+	}
+	if isAlreadyGone(err) {
+		t.Fatalf("isAlreadyGone(%v) = true: an object still in use has not gone", err)
 	}
 }

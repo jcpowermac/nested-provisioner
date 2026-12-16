@@ -24,6 +24,7 @@ import (
 
 	"github.com/vmware/govmomi/find"
 	"github.com/vmware/govmomi/object"
+	"github.com/vmware/govmomi/vim25"
 	"github.com/vmware/govmomi/vim25/soap"
 )
 
@@ -82,12 +83,12 @@ func EnsureFolder(ctx context.Context, rt soap.RoundTripper, f *find.Finder, dat
 	if strings.TrimSpace(datacenter) == "" {
 		return false, fmt.Errorf("ensure: datacenter is required to place folder %q", name)
 	}
-	if _, err := DatacenterByName(ctx, f, datacenter); err != nil {
+	// The finder below is this datacenter's own, so inventory paths are relative
+	// to it and the caller's finder is left alone.
+	f, _, err := finderAt(ctx, rt, datacenter)
+	if err != nil {
 		return false, fmt.Errorf("ensure: datacenter %q: %w", datacenter, err)
 	}
-
-	// The finder is pinned to this datacenter by DatacenterByName, so inventory
-	// paths below are relative to it.
 	folderPath := "vm/" + name
 	if _, err := f.Folder(ctx, folderPath); err == nil {
 		return false, nil
@@ -127,11 +128,32 @@ func IsNotFound(err error) bool {
 }
 
 // DatacenterByName returns the datacenter or a not-found error from the finder.
+//
+// It does not pin the finder it is given: the finder may be shared, and pinning
+// it is a write another reconcile is racing with. A caller that needs lookups
+// relative to the datacenter takes an isolated finder from finderAt.
 func DatacenterByName(ctx context.Context, f *find.Finder, name string) (*object.Datacenter, error) {
-	dc, err := f.Datacenter(ctx, name)
-	if err != nil {
-		return nil, err
+	return f.Datacenter(ctx, name)
+}
+
+// finderAt returns a finder of its own pinned to datacenter, plus the datacenter
+// itself for the calls that need the object rather than a lookup.
+//
+// A fresh Finder, not the caller's: the finders handed in here are typically the
+// connection's shared one, and SetDatacenter on it races every other reconcile
+// using that connection. So the caller's finder is deliberately not consulted,
+// and since govmomi exposes no client from a Finder, the round tripper comes
+// along to build the new one.
+func finderAt(ctx context.Context, rt soap.RoundTripper, datacenter string) (*find.Finder, *object.Datacenter, error) {
+	client, ok := rt.(*vim25.Client)
+	if !ok {
+		return nil, nil, fmt.Errorf("ensure: a vim25 client is required to scope a finder, got %T", rt)
 	}
-	f.SetDatacenter(dc)
-	return dc, nil
+	pinned := find.NewFinder(client, true)
+	dc, err := DatacenterByName(ctx, pinned, datacenter)
+	if err != nil {
+		return nil, nil, err
+	}
+	pinned.SetDatacenter(dc)
+	return pinned, dc, nil
 }

@@ -83,7 +83,7 @@ func EnsureDvs(ctx context.Context, rt soap.RoundTripper, f *find.Finder, spec D
 		spec.Uplinks = 1
 	}
 
-	dc, err := DatacenterByName(ctx, f, spec.Datacenter)
+	f, dc, err := finderAt(ctx, rt, spec.Datacenter)
 	if err != nil {
 		return false, fmt.Errorf("ensure: datacenter %q: %w", spec.Datacenter, err)
 	}
@@ -390,7 +390,8 @@ func EnsureDvsPortGroup(ctx context.Context, rt soap.RoundTripper, f *find.Finde
 		return false, fmt.Errorf("ensure: portgroup %q has an out-of-range VLAN %d", spec.Name, spec.VLAN)
 	}
 
-	if _, err := DatacenterByName(ctx, f, spec.Datacenter); err != nil {
+	f, _, err := finderAt(ctx, rt, spec.Datacenter)
+	if err != nil {
 		return false, fmt.Errorf("ensure: datacenter %q: %w", spec.Datacenter, err)
 	}
 

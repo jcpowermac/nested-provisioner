@@ -58,9 +58,9 @@ func EnsureCluster(ctx context.Context, rt soap.RoundTripper, f *find.Finder, sp
 		return false, fmt.Errorf("ensure: datacenter is required for cluster %q", spec.Name)
 	}
 
-	// Pin the finder to the datacenter first: every other lookup below is
-	// relative to it, and the finder refuses cluster lookups without one.
-	dc, err := DatacenterByName(ctx, f, spec.Datacenter)
+	// Every lookup below is relative to the datacenter, so it gets a finder of its
+	// own instead of pinning the caller's shared one.
+	f, dc, err := finderAt(ctx, rt, spec.Datacenter)
 	if err != nil {
 		return false, fmt.Errorf("ensure: datacenter %q: %w", spec.Datacenter, err)
 	}

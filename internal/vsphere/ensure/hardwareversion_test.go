@@ -118,6 +118,12 @@ func TestHardwareVersionAtMost(t *testing.T) {
 		{"vmx-22", "banana", "vmx-22"},
 		// Build metadata is ignored.
 		{"vmx-22", "8.0u2c-23825572", "vmx-21"},
+		// The update suffix is not case stable: vsphere reports "8.0U3" where an
+		// ISO name says "8.0u3", and both are the same build.
+		{"vmx-22", "8.0U2c", "vmx-21"},
+		{"vmx-22", "8.0U3", "vmx-21"},
+		{"vmx-19", "7.0U1", "vmx-18"},
+		{"vmx-22", "6.7U2", "vmx-15"},
 	}
 	for _, c := range cases {
 		if got := HardwareVersionAtMost(c.want, c.esxi); got != c.expect {
