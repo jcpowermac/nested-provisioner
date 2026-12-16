@@ -44,6 +44,19 @@ import (
 	"github.com/jcpowermac/nested-provisioner/internal/platform"
 )
 
+// fabricPhaseName and vcenterPhaseName are the two phases that bracket the nested
+// appliance in teardown: fabric deletes inside the nested vCenter, vcenter destroys
+// the appliance VM. Named here rather than imported because those packages import
+// this one.
+const (
+	fabricPhaseName  = "fabric"
+	vcenterPhaseName = "vcenter"
+)
+
+// statusPatchTimeout bounds the status write, which runs on a context of its own so
+// an expired convergence deadline cannot stop the failure being published.
+const statusPatchTimeout = 15 * time.Second
+
 // Reconciler converges NestedEnvironments by running its phases in order.
 type Reconciler struct {
 	client.Client
@@ -245,7 +258,8 @@ func (r *Reconciler) finalize(ctx context.Context, env *v1alpha1.NestedEnvironme
 	scope := &DeleteScope{Environment: env.Name, OwnerLabel: OwnerLabel, Topology: top}
 
 	var failures, skipped []string
-	vmsReclaimed := false
+	failed := map[string]bool{}
+	succeeded := map[string]bool{}
 	for i := len(r.Phases) - 1; i >= 0; i-- {
 		phase := r.Phases[i]
 		err := phase.Delete(ctx, env, scope)
@@ -263,11 +277,21 @@ func (r *Reconciler) finalize(ctx context.Context, env *v1alpha1.NestedEnvironme
 			// status names, not a bug.
 			log.Info("teardown blocked", "phase", phase.Name(), "error", err.Error())
 			failures = append(failures, fmt.Sprintf("%s: %v", phase.Name(), err))
+			failed[phase.Name()] = true
 			continue
 		}
-		if phase.Name() == vmPhaseName {
-			vmsReclaimed = true
-		}
+		succeeded[phase.Name()] = true
+	}
+
+	// A fabric-only failure is moot once the appliance that serves it and every host
+	// VM are confirmed destroyed through the hosting vCenter: fabric deletes inside
+	// the nested vCenter, whose VM is gone, so retrying it can only fail against a
+	// dead address and would wedge teardown for the whole grace period. Both
+	// successes are required — a fake or partial phase set keeps the old behaviour.
+	if len(failed) == 1 && failed[fabricPhaseName] && succeeded[vcenterPhaseName] && succeeded[vmPhaseName] {
+		log.Info("teardown ignoring a fabric failure: the nested vCenter and its hosts were destroyed through the hosting vCenter",
+			"environment", env.Name, "error", failures[0])
+		failures = nil
 	}
 
 	// The phases are ordered fabric, then vcenter, then vms, so the nested
@@ -276,7 +300,7 @@ func (r *Reconciler) finalize(ctx context.Context, env *v1alpha1.NestedEnvironme
 	// reclaims the capacity (design §8). One refused fabric step must not leave the
 	// appliance powered on and the lease held for nothing.
 	parts := append(append([]string{}, skipped...), failures...)
-	if vmsReclaimed && len(parts) > 0 {
+	if succeeded[vmPhaseName] && len(parts) > 0 {
 		parts = append(parts, "the VMs were reclaimed through the hosting vCenter")
 	}
 	remainder := strings.Join(parts, "; ")
@@ -285,25 +309,27 @@ func (r *Reconciler) finalize(ctx context.Context, env *v1alpha1.NestedEnvironme
 		// Name what teardown left behind, so a human can act on it: the object goes
 		// away after the grace period whether or not anything could reach it.
 		message := remainder + "; the remainder is the label sweep's or a human's to reclaim"
-		// Record when the block started, so the finalizer can be released after
-		// a bounded grace period instead of wedging the namespace forever.
-		blockedSince := r.now()
+		// Stamp the moment the finalizer may be released, so it is released after a
+		// bounded grace period instead of wedging the namespace forever. The deadline
+		// — not the block's start — is what the annotation holds: storing the start
+		// made the second pass compute a start of now-30m and expire at once.
+		deadline := r.now().Add(teardownGrace)
 		if v, ok := env.Annotations[TeardownDeadlineAnnotation]; ok {
 			if parsed, err := time.Parse(time.RFC3339, v); err == nil {
-				blockedSince = parsed.Add(-teardownGrace)
+				deadline = parsed
 			}
 		} else {
 			base := env.DeepCopy()
 			if env.Annotations == nil {
 				env.Annotations = map[string]string{}
 			}
-			env.Annotations[TeardownDeadlineAnnotation] = r.now().Format(time.RFC3339)
+			env.Annotations[TeardownDeadlineAnnotation] = deadline.Format(time.RFC3339)
 			if err := r.Patch(ctx, env, client.MergeFrom(base)); err != nil {
 				return ctrl.Result{RequeueAfter: blockRequeue}, nil
 			}
 		}
 
-		if r.now().Sub(blockedSince) > teardownGrace {
+		if !r.now().Before(deadline) {
 			log.Info("releasing finalizer after teardown grace period; the remainder is the label sweep's or a human's",
 				"environment", env.Name, "remainder", remainder)
 		} else {
@@ -334,7 +360,12 @@ func (r *Reconciler) updateStatus(ctx context.Context, env, base *v1alpha1.Neste
 	if equality.Semantic.DeepEqual(base.Status, env.Status) {
 		return nil
 	}
-	if err := r.Status().Patch(ctx, env, client.MergeFrom(base)); err != nil {
+	// The pass may have failed because its own convergence deadline expired, which
+	// leaves ctx already canceled; WithoutCancel keeps its values (log fields) and a
+	// fresh short timeout gives the patch room to land.
+	statusCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusPatchTimeout)
+	defer cancel()
+	if err := r.Status().Patch(statusCtx, env, client.MergeFrom(base)); err != nil {
 		return fmt.Errorf("patch status: %w", err)
 	}
 	return nil

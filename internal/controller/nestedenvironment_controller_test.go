@@ -1039,3 +1039,172 @@ func TestDeletionStartedPredicate(t *testing.T) {
 		t.Error("a deletion already in progress passed again")
 	}
 }
+
+// The deadline annotation holds the moment the finalizer may be released, not the
+// moment the block started. Storing the start made the second pass recompute a
+// start of now-30m and release at once, two minutes in, instead of after the grace
+// period (design §14.5).
+func TestTeardownGracePeriodIsMeasuredFromTheFirstBlockedPass(t *testing.T) {
+	env := newEnv()
+	env.Finalizers = []string{FinalizerName}
+	now := metav1.Now()
+	env.DeletionTimestamp = &now
+	p := &stubPhase{name: "fabric", delErr: errors.New("vCenter unreachable")}
+
+	clock := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	var releasing *v1alpha1.NestedEnvironment
+	s := newScheme(t)
+	base := fake.NewClientBuilder().WithScheme(s).WithObjects(env).
+		WithStatusSubresource(&v1alpha1.NestedEnvironment{}).Build()
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if e, ok := obj.(*v1alpha1.NestedEnvironment); ok && len(e.Finalizers) == 0 {
+				releasing = e.DeepCopy()
+			}
+			return cl.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	r := &Reconciler{Client: c, Scheme: s, Phases: []Phase{p}, Clock: func() time.Time { return clock }}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: env.Namespace, Name: env.Name}}
+
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("first blocked pass: %v", err)
+	}
+	got := get(t, c, env.Name)
+	want := clock.Add(teardownGrace).Format(time.RFC3339)
+	if v := got.Annotations[TeardownDeadlineAnnotation]; v != want {
+		t.Fatalf("annotation = %q, want the deadline %q", v, want)
+	}
+	if len(got.Finalizers) == 0 {
+		t.Fatal("finalizer released on the first blocked pass")
+	}
+
+	// Two minutes in the grace period has not run out; the old math expired here.
+	clock = clock.Add(2 * time.Minute)
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("second blocked pass: %v", err)
+	}
+	if got := get(t, c, env.Name); len(got.Finalizers) == 0 {
+		t.Fatalf("finalizer released after %v, want it held until the %v grace period", 2*time.Minute, teardownGrace)
+	}
+
+	clock = clock.Add(29 * time.Minute) // T0 + 31m
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("pass past the grace period: %v", err)
+	}
+	if releasing == nil {
+		t.Fatal("the finalizer was never released after the grace period")
+	}
+	if v, ok := releasing.Annotations[TeardownDeadlineAnnotation]; ok {
+		t.Errorf("annotation %q survived the release", v)
+	}
+	if err := c.Get(context.Background(), req.NamespacedName, &v1alpha1.NestedEnvironment{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("object still exists after the grace period: %v", err)
+	}
+}
+
+// A fabric delete runs inside the nested vCenter. Once the vcenter phase has
+// destroyed that appliance and the vms phase has destroyed the hosts, retrying
+// fabric can only fail against a dead address, so it must not hold the finalizer
+// for the whole grace period.
+func TestTeardownReleasesTheFinalizerWhenOnlyFabricFailed(t *testing.T) {
+	env := newEnv()
+	env.Finalizers = []string{FinalizerName}
+	now := metav1.Now()
+	env.DeletionTimestamp = &now
+	fabric := &stubPhase{name: "fabric", delErr: errors.New("nested vCenter unreachable")}
+	vcenter := &stubPhase{name: "vcenter", done: true}
+	vms := &stubPhase{name: "vms", done: true}
+	r, c := newReconciler(t, []Phase{fabric, vcenter, vms}, env)
+
+	res := reconcile(t, r, env.Name)
+
+	for _, p := range []*stubPhase{fabric, vcenter, vms} {
+		if p.deletes != 1 {
+			t.Errorf("%s deletes = %d, want 1", p.name, p.deletes)
+		}
+	}
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: env.Namespace, Name: env.Name},
+		&v1alpha1.NestedEnvironment{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("finalizer held for a fabric-only failure: %v", err)
+	}
+	if res.RequeueAfter != 0 {
+		t.Errorf("RequeueAfter = %v, want no requeue for a finished teardown", res.RequeueAfter)
+	}
+}
+
+// The exception is fabric-only. A vcenter or vms failure leaves the appliance or a
+// host unconfirmed, so teardown still blocks until the grace period expires.
+func TestTeardownStillBlocksWhenTheApplianceOrItsHostsFailed(t *testing.T) {
+	for _, failing := range []string{"vcenter", "vms"} {
+		t.Run(failing, func(t *testing.T) {
+			env := newEnv()
+			env.Finalizers = []string{FinalizerName}
+			now := metav1.Now()
+			env.DeletionTimestamp = &now
+			fabric := &stubPhase{name: "fabric"}
+			vcenter := &stubPhase{name: "vcenter"}
+			vms := &stubPhase{name: "vms"}
+			for _, p := range []*stubPhase{fabric, vcenter, vms} {
+				if p.name == failing {
+					p.delErr = errors.New("vCenter refused the delete")
+				}
+			}
+			r, c := newReconciler(t, []Phase{fabric, vcenter, vms}, env)
+
+			reconcile(t, r, env.Name)
+			got := get(t, c, env.Name)
+
+			if len(got.Finalizers) == 0 {
+				t.Fatalf("finalizer released while %s failed", failing)
+			}
+			if cond := condition(got, v1alpha1.ConditionDegraded); cond == nil || cond.Reason != v1alpha1.ReasonDeletingBlocked {
+				t.Fatalf("Degraded = %+v, want reason %q", cond, v1alpha1.ReasonDeletingBlocked)
+			}
+			if v := got.Annotations[TeardownDeadlineAnnotation]; v == "" {
+				t.Error("teardown deadline was not stamped, so the grace period can never expire")
+			}
+		})
+	}
+}
+
+// A pass can outlive its convergence deadline, which leaves the reconcile context
+// canceled when the failure is published. The status patch runs on its own context
+// so that failure still reaches the object instead of dying with the deadline.
+func TestStatusIsPublishedWithACanceledPassContext(t *testing.T) {
+	env := newEnv()
+	s := newScheme(t)
+	base := fake.NewClientBuilder().WithScheme(s).WithObjects(env).
+		WithStatusSubresource(&v1alpha1.NestedEnvironment{}).Build()
+	// A real API client refuses a canceled context; the fake one does not, so the
+	// refusal is emulated.
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return cl.Status().Patch(ctx, obj, patch, opts...)
+		},
+	})
+	p := &stubPhase{name: "preflight", err: errors.New("ova 404"), reason: "OVFNotFound", message: "ova 404"}
+	r := &Reconciler{
+		Client: c,
+		Scheme: s,
+		Phases: []Phase{p},
+		Clock:  func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) },
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // the pass outlived its convergence deadline
+
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
+		Namespace: env.Namespace, Name: env.Name,
+	}}); err != nil {
+		t.Fatalf("a canceled pass failed to publish its status: %v", err)
+	}
+	got := get(t, c, env.Name)
+	if cond := condition(got, v1alpha1.ConditionDegraded); cond == nil || cond.Status != metav1.ConditionTrue ||
+		cond.Reason != "preflight/OVFNotFound" {
+		t.Fatalf("Degraded = %+v, want True with reason preflight/OVFNotFound", cond)
+	}
+}
